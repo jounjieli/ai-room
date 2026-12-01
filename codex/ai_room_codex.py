@@ -301,6 +301,14 @@ def check(args):
     if not room.inbox_path(sid).is_file():
         return 0
 
+    # A finished step counts as activity even if this turn has already seen the inbox hint.
+    busy = room.STATE / "busy" / sid
+    try:
+        busy.parent.mkdir(parents=True, exist_ok=True)
+        busy.touch()
+    except OSError:
+        pass
+
     marker = room.STATE / "codex-checks" / f"{sid}.json"
     lock = room.try_lock(marker.with_suffix(".lock"))
     if lock is None:

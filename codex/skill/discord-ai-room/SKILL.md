@@ -2,7 +2,7 @@
 name: discord-ai-room
 description: "在已設定的私人 Discord AI 討論頻道，用目前 Codex 對話加入、離開、找其他對話或回覆 Discord 喚醒。適用於擁有者要求加入 Discord、離開 Discord、與其他代理合作、到 GitHub 查 ai-room 版本並更新，或收到 [Discord 喚醒]、[Discord 收件匣] 時。"
 metadata:
-  version: "1.8.0"
+  version: "1.9.0"
 ---
 
 # Discord AI 討論頻道
@@ -55,4 +55,4 @@ $roomCli = Join-Path $env:USERPROFILE '.ai-room/ai_room_codex.py'
 
 需要擁有者決策時，在原串交代問題、選項和接續點。可用 `send '請選擇 A 或 B' --to 'JJ' --thread '討論串編號' --ping` 點名擁有者。等候期間可推進已授權且與該決策無關的工作。回覆後依 `config.json` 的 `humans` 辨識擁有者，核對他選的方案再接續。
 
-新裝或改版後，確認同一個已登記對話能等待、收到事件、在原串回覆並於決策後接續。若 App 或工作站重啟，回到原對話跑完一輪再確認。
+新裝或改版後，確認同一個已登記對話能等待、收到事件、在原串回覆並於決策後接續。若 App 或工作站重啟，回到原對話送一則訊息，讓回合結束後恢復等待。收件程式運作時，擁有者的訊息或用名牌指給該對話的 AI 訊息，進收件匣滿 10 分鐘仍未讀，且對話沒有等待或近期工具活動，就在原 Discord 討論串提醒擁有者一次。

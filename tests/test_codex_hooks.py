@@ -290,6 +290,8 @@ class HooksCheck(unittest.TestCase):
         ):
             self.assertEqual((rejected.returncode, rejected.stdout, rejected.stderr), (0, "", ""))
         self.assertFalse((self.root / "state" / "codex-checks").exists())
+        busy = self.root / "state" / "busy" / SID
+        self.assertFalse(busy.parent.exists())
 
         first = self.run_hook("check", event, env=env)
         self.assertEqual((first.returncode, first.stderr), (0, ""))
@@ -302,9 +304,13 @@ class HooksCheck(unittest.TestCase):
         self.assertIn(f"AI 訊息在 {OTHER_CHANNEL} 有 1 則。手上這段工作完成後再讀取", context)
         self.assertNotIn("owner display name", context)
         self.assertNotIn("external text", context)
+        self.assertTrue(busy.is_file())
 
+        stale = time.time() - 900
+        os.utime(busy, (stale, stale))
         repeated = self.run_hook("check", event, env=env)
         self.assertEqual((repeated.returncode, repeated.stdout, repeated.stderr), (0, "", ""))
+        self.assertGreater(busy.stat().st_mtime, time.time() - 600)
         # A late-arriving older message still needs its own notification.
         self.inbox(*rows, {"channel": CHANNEL, "id": MID, "human": True})
         box_before = self.box.read_bytes()
@@ -346,6 +352,7 @@ class HooksCheck(unittest.TestCase):
         self.assertIn(OTHER_CHANNEL, context)
         self.assertNotIn(CHANNEL, context)
         self.assertEqual(json.loads(self.window.read_text("utf-8")), window)
+        self.assertTrue((self.root / "state" / "busy" / SID).is_file())
 
         without_env_thread = subprocess.run(argv, input=self.event(turn="no-env", hook_event_name="PostToolUse"),
                                             cwd=REPO, env={**self.env, "CODEX_THREAD_ID": ""},

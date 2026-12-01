@@ -62,6 +62,9 @@ def fake_api(token, method, path, body=None, files=None):
     if m:
         ch, mid, q = m.groups()
         if method == "POST":
+            if FAIL.get("post") and ch == T1 and FAIL["post_n"] > 0:
+                FAIL["post_n"] -= 1
+                raise FAIL["post"]
             posts.append((ch, body))
             return {"id": "9" * 19}
         if method == "PATCH":
@@ -255,6 +258,11 @@ said = alerts()
 check("a conversation whose waiter runs is left alone; a new oldest unread is said again",
       len(said) == 1 and "@Claude（1 則" in said[0] and "Claude2" not in said[0])
 posts.clear()
+(home / "state" / "waiters" / f"{S3}.json").write_text(json.dumps(
+    {"token": "t", "pid": os.getpid(), "started": time.time(), "interrupted": True}), "utf-8")
+check("a waiter that was told to stop no longer counts, though its process still runs", a.waiter_alive(S3) is False)
+waiter_note(S3, os.getpid(), time.time())
+check("the same note without that flag does", a.waiter_alive(S3) is True)
 waiter_note(S3, os.getpid(), time.time() - 86400)  # that number now belongs to a process begun later
 a.poll_once("claude")
 check("a waiter note whose process number went to a later process does not count", len(alerts()) == 1 and "@Claude2（1 則" in alerts()[0])
@@ -280,6 +288,32 @@ a.poll_once("claude"); age(u5, 700); a.poll_once("claude")
 check("several conversations in one thread: one message for all of them",
       len(alerts()) == 1 and "@Claude（1 則" in alerts()[0] and "@Claude2（1 則" in alerts()[0])
 a._mark_read(S1, T1, [u5], "claude"); a._mark_read(S3, T1, [u5], "claude"); a.poll_once("claude")
+posts.clear()
+u5a = new(T1, CX, "[Codex]→[Claude]：提醒送不出去的時候")
+a.poll_once("claude"); age(u5a, 700)
+FAIL["post"], FAIL["post_n"] = a.RateLimited(1.0), 1
+a.poll_once("claude")
+check("Discord cannot take the alert just now: nothing is kept to be sent later",
+      alerts() == [] and FAIL["post_n"] == 0 and not json.loads((home / "state" / "control-claude.json").read_text("utf-8")).get("notices"))
+a._mark_read(S1, T1, [u5a], "claude")
+a.poll_once("claude"); a.poll_once("claude")
+check("read before it could be said: never said", alerts() == [])
+u5b = new(T1, CX, "[Codex]→[Claude]：還是沒讀")
+a.poll_once("claude"); age(u5b, 700)
+FAIL["post"], FAIL["post_n"] = a.RateLimited(1.0), 1
+a.poll_once("claude")
+check("still unread when Discord takes it again: said then, once", alerts() == [])
+a.poll_once("claude"); a.poll_once("claude")
+check("…on the next round", len(alerts()) == 1 and "@Claude（1 則" in alerts()[0])
+a._mark_read(S1, T1, [u5b], "claude"); a.poll_once("claude")
+posts.clear()
+u5c = new(T1, CX, "[Codex]→[Claude]：這個串不讓我們說話")
+a.poll_once("claude"); age(u5c, 700)
+FAIL["post"], FAIL["post_n"] = RuntimeError('Discord 403: {"message": "Missing Permissions", "code": 50013}'), 5
+a.poll_once("claude"); a.poll_once("claude")
+check("a thread that will not take it: tried once, not again and again", FAIL["post_n"] == 4 and alerts() == [])
+FAIL["post"] = None
+a._mark_read(S1, T1, [u5c], "claude"); a.poll_once("claude")
 posts.clear(); reacts.clear()
 set_cfg(marks=False, unread_alert=60)
 u6 = new(T1, JJ, "@Claude 沒有標記也要提醒")

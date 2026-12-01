@@ -1423,7 +1423,7 @@ def poll_once(side):
         except Exception:
             pass
         try:
-            _unread_alerts(token, cfg, ctl, marks, sessions)
+            _unread_alerts(token, cfg, marks, sessions)
         except Exception:
             pass
     finally:
@@ -1708,10 +1708,14 @@ def _notice(token, cfg, ctl, channel, key, text):
         _tell(token, cfg, ctl, channel, text)
 
 
-def _tell(token, cfg, ctl, channel, text):
+def _to_owner(cfg, text):
     humans = [str(h) for h in (cfg.get("humans") or [])]
-    body = {"content": (f"[{cfg.get('machine', '本機')}-系統]→[JJ]：{text} " + " ".join(f"<@{h}>" for h in humans))[:1990],
+    return {"content": (f"[{cfg.get('machine', '本機')}-系統]→[JJ]：{text} " + " ".join(f"<@{h}>" for h in humans))[:1990],
             "allowed_mentions": {"parse": [], "users": humans}}
+
+
+def _tell(token, cfg, ctl, channel, text):
+    body = _to_owner(cfg, text)
     try:
         api(token, "POST", f"/channels/{channel}/messages", body)
     except Exception:
@@ -1781,6 +1785,8 @@ def waiter_alive(sid):
     """Is a waiter of this conversation running right now? Its note names its process and when it
     wrote the note; a later process that happens to get the same number began after that."""
     note = read_json(STATE / "waiters" / f"{sid}.json", {})
+    if note.get("interrupted"):
+        return False  # told to stop (Codex's interrupt hook): its process may linger a moment, it no longer waits
     try:
         pid, noted = int(note.get("pid") or 0), float(note.get("started") or 0)
     except (TypeError, ValueError):
@@ -1795,12 +1801,14 @@ def _attending(sid, within):
     return waiter_alive(sid) or _worked_since(sid, time.time() - within)
 
 
-def _unread_alerts(token, cfg, ctl, marks, sessions):
+def _unread_alerts(token, cfg, marks, sessions):
     """Tell the owner, once, about mail that has lain unread for `unread_alert` seconds (config,
     default UNREAD_ALERT; 0 turns this off) while its conversation is neither waiting nor working.
     Only his own messages and AI messages written to that conversation by its tag count. Said in
     the thread the mail is in, one message for all conversations concerned there; not said again
-    until the oldest unread message there is a different one."""
+    until the oldest unread message there is a different one.
+    An alert Discord cannot take just now is not kept to be sent later (by then the mail may have
+    been read): it is given up and judged afresh on the next round."""
     try:
         after = float(cfg.get("unread_alert", UNREAD_ALERT) or 0)
     except (TypeError, ValueError):
@@ -1824,14 +1832,26 @@ def _unread_alerts(token, cfg, ctl, marks, sessions):
             continue
         if sid not in attending:
             attending[sid] = _attending(sid, after)
-        if not attending[sid] and _claim(f"unread-{sid}-{ch}-{mid}"):
-            due.setdefault(ch, []).append(f"@{labels[sid]}（{n} 則，最早的等了 {int((now - t) // 60)} 分鐘）")
+        key = f"unread-{sid}-{ch}-{mid}"
+        if not attending[sid] and _claim(key):
+            due.setdefault(ch, []).append((key, f"@{labels[sid]}（{n} 則，最早的等了 {int((now - t) // 60)} 分鐘）"))
     machine = cfg.get("machine", "這台")
+    limited = False
     for ch, rows in due.items():
-        _tell(token, cfg, ctl, ch,
-              f"{machine} 有對話還沒讀這裡給它的訊息：{'、'.join(rows)}。它現在沒有在等訊息"
-              "（常見原因：重開機或重開 App 之後還沒跑過、等待時間到了、卡在確認框、一個步驟跑很久）。"
-              "到那個對話送一句話，它就會讀。")
+        if not limited:
+            try:
+                api(token, "POST", f"/channels/{ch}/messages", _to_owner(
+                    cfg, f"{machine} 有對話還沒讀這裡給它的訊息：{'、'.join(row for _, row in rows)}。它現在沒有在等訊息"
+                         "（常見原因：重開機或重開 App 之後還沒跑過、等待時間到了、卡在確認框、一個步驟跑很久）。"
+                         "到那個對話送一句話，它就會讀。"))
+                continue
+            except RateLimited:
+                limited = True  # nothing more this round
+            except Exception as exc:
+                if _gone(exc):
+                    continue  # this thread will not take it, now or later: said as far as we can
+        for key, _ in rows:
+            _unclaim(key)
 
 
 def interval(side):
