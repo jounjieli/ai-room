@@ -89,10 +89,11 @@ check("registers the commands for this server only", sent and sent[0][0] == "PUT
       and [o["name"] for o in sent[0][2][5]["options"]] == ["對象", "內容"])
 
 # commands that act: an ordinary message in the channel, and only when every computer is told to trust it
-def invoke(name, options=None, user=JJ, kind=2):
+def invoke(name, options=None, user=JJ, kind=2, where=None):
     sent.clear()
     data = {"name": name, "options": [{"name": k, "value": v, **({"focused": True} if kind == 4 else {})} for k, v in (options or {}).items()]}
-    mgr.handle("tok", cfg, CL, {"type": kind, "id": "910", "token": "itok3", "channel_id": T1, "data": data, "member": {"user": {"id": user}}})
+    where = where or {"guild_id": "1", "channel_id": T1, "channel": {"id": T1, "parent_id": MAIN}}
+    mgr.handle("tok", cfg, CL, {"type": kind, "id": "910", "token": "itok3", **where, "data": data, "member": {"user": {"id": user}}})
     return sent
 
 invoke("停")
@@ -106,7 +107,21 @@ check("/繼續 posts exactly the switch", sent[0][2]["data"]["content"] == "!繼
 invoke("叫", {"對象": "PC2-訓練", "內容": "開始第二輪"})
 check("/叫 a conversation that has a tag role: a real role mention", sent[0][2]["data"] == {"content": "<@&778> 開始第二輪", "allowed_mentions": {"parse": [], "roles": ["778"]}})
 invoke("叫", {"對象": "Codex", "內容": "看一下"})
-check("/叫 one without a role: its tag as text", sent[0][2]["data"]["content"] == "@Codex 看一下")
+check("/叫 one without a role: the header form, exactly one recipient", sent[0][2]["data"]["content"] == "[JJ]→[Codex]：看一下")
+invoke("叫", {"對象": "Codex", "內容": "@Claude 你也看一下"})
+check("text that starts with another tag cannot add a recipient", a.parse_header(sent[0][2]["data"]["content"]) == ("JJ", ["Codex"]))
+invoke("停", where={"guild_id": "1", "channel_id": "555", "channel": {"id": "555", "parent_id": None}})
+answers = [x for x in sent if x[0] == "POST" and "/callback" in x[1]]
+check("used in another channel of the server: refused privately, nothing posted there",
+      len(answers) == 1 and answers[0][2]["data"].get("flags") == 64 and "私人頻道" in answers[0][2]["data"]["content"])
+invoke("停", where={"guild_id": "999", "channel_id": MAIN, "channel": {"id": MAIN}})
+check("used in another server: refused", sent[0][2]["data"].get("flags") == 64)
+invoke("繼續", where={"guild_id": "1", "channel_id": MAIN, "channel": {"id": MAIN}})
+check("used in the private channel itself: fine", sent[0][2]["data"]["content"] == "!繼續")
+cfg.pop("relay_bots"); (home / "config.json").write_text(json.dumps(cfg), "utf-8")
+invoke("停")
+check("trust taken away in config.json takes effect at the next command, no restart", sent[0][2]["data"].get("flags") == 64 and "relay_bots" in sent[0][2]["data"]["content"])
+cfg["relay_bots"] = [CL]; (home / "config.json").write_text(json.dumps(cfg), "utf-8")
 invoke("叫", {"對象": "沒這個人", "內容": "x"})
 check("/叫 an unknown tag is refused privately", sent[0][2]["data"].get("flags") == 64 and "名冊上沒有" in sent[0][2]["data"]["content"])
 invoke("叫", {"對象": "pc2"}, kind=4)

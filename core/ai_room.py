@@ -626,9 +626,13 @@ def cmd_read(args):
     msgs = api(token, "GET", f"/channels/{channel}/messages?limit={max(1, min(100, args.limit))}")
     if msgs:
         _mark_read(_session_quiet(args), channel, [m["id"] for m in msgs])
+    cfg = config()
     for m in reversed(msgs):
         author = m.get("author", {})
         name = author.get("global_name") or author.get("username", "?")
+        said = _as_owner(m, cfg) if m.get("type") == 20 else None
+        if said:  # a slash command of the owner, carried by a trusted bot: these are his words
+            name, author = f"{said['author'].get('username')}（本人，由 {name} 的斜線指令代發）", said["author"]
         atts = m.get("attachments") or []
         att = f" +{len(atts)}附件" if atts else ""
         text = (m.get("content") or "").replace("\r", "").replace("\n", " ⏎ ")

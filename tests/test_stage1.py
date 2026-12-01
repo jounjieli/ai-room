@@ -38,7 +38,8 @@ def idat(t, k):
 
 
 def msg(i, author, content, typ=0):
-    return {"id": str(i), "author": {"id": author, "username": author}, "content": content, "type": typ}
+    return {"id": str(i), "author": {"id": author, "username": author}, "content": content, "type": typ,
+            "timestamp": "2026-01-01T00:00:00.000000+00:00"}
 
 
 def fake_api(token, method, path, body=None, files=None):
@@ -434,4 +435,10 @@ check("/叫 through the helper reaches the conversation even while stopped, like
 msgs[MAIN].append(slash(idat(now, 4006), CL, "!繼續"))
 a.poll_once("claude")
 check("/繼續 through the helper resumes", ctl().get("stop") is False and any(i.get("n") for i in a.take_inbox(S1)))
+import contextlib, io
+shown = io.StringIO()
+r = A(); r.side = "claude"; r.thread = "main"; r.limit = 5; r.session = None
+with contextlib.redirect_stdout(shown):
+    a.cmd_read(r)
+check("read shows a relayed command as the owner's own words, naming the bot that carried it", "本人，由" in shown.getvalue() and "斜線指令代發" in shown.getvalue())
 print("ALL OK" if ok else "SOME FAILED")

@@ -264,7 +264,26 @@ def act(token, cfg, app, name, options):
     role = _tags(token).get(label)
     if role:  # a real role mention: only that conversation, on whichever computer it lives
         return {"content": f"<@&{role}> {text}"[:1990], "allowed_mentions": {"parse": [], "roles": [role]}}, None
-    return {"content": f"@{label} {text}"[:1990], "allowed_mentions": {"parse": []}}, None
+    # no role for this tag: the header form names exactly one recipient, whatever the text says
+    return {"content": f"[JJ]→[{label}]：{text}"[:1990], "allowed_mentions": {"parse": []}}, None
+
+
+def in_room(token, cfg, it):
+    """Was the command used in the private channel or one of its threads? Commands that post
+    are refused anywhere else, so nothing is ever said in another channel of the server."""
+    if str(it.get("guild_id") or "") != str(cfg.get("guild")):
+        return False
+    ch = it.get("channel") or {}
+    cid = str(it.get("channel_id") or ch.get("id") or "")
+    if cid == str(cfg.get("main")):
+        return True
+    parent = ch.get("parent_id")
+    if parent is None:
+        try:
+            parent = (room.api(token, "GET", f"/channels/{cid}") or {}).get("parent_id")
+        except Exception:
+            return False
+    return str(parent) == str(cfg.get("main"))
 
 
 def handle(token, cfg, app, it):
@@ -272,6 +291,7 @@ def handle(token, cfg, app, it):
     seconds), then replace it with the real answer, shown only to the person who asked.
     A command that acts: one ordinary message in the channel."""
     try:
+        cfg = room.config() or cfg  # who is trusted is read afresh every time, not once at start
         data = it.get("data") or {}
         name = data.get("name", "")
         options = {o.get("name"): o.get("value") for o in (data.get("options") or [])}
@@ -288,6 +308,11 @@ def handle(token, cfg, app, it):
             room.api(token, "POST", base, {"type": 4, "data": {"content": "這些指令只有 JJ 能用。", "flags": EPHEMERAL}})
             return
         if name in SWITCHES or name == "叫":
+            if not in_room(token, cfg, it):
+                room.api(token, "POST", base, {"type": 4, "data": {
+                    "content": "這個指令會在頻道裡發訊息，請到 AI 討論的私人頻道或它底下的討論串裡用。", "flags": EPHEMERAL}})
+                log(f"refused /{name} outside the room")
+                return
             message, why = act(token, cfg, app, name, options)
             room.api(token, "POST", base, {"type": 4, "data": message or {"content": why, "flags": EPHEMERAL}})
             log(f"posted /{name}" if message else f"refused /{name}")
