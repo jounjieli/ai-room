@@ -1,0 +1,236 @@
+#!/usr/bin/env python
+"""Compare the installed Discord AI room programs with this repository, and update them.
+
+    python tools/install.py --side codex --check    compare only, change nothing
+    python tools/install.py --side codex            back up what is there, then install
+    python tools/install.py --side claude [--check] [--with-manager]
+
+What it touches: the programs and the skill, nothing else.
+What it never touches: config.json, registry.json, local.md, state/, tokens, hooks.json, settings.json.
+
+It also says whether this computer's Codex hooks.json still matches the hook template of this
+version. It never edits hooks.json: that, and asking JJ to trust the changed hook, stay manual
+(README, "更新掛勾").
+
+Either every file is replaced or none is: if one cannot be written, the ones already replaced are
+put back from the backup. The installed version is recorded per side, because Claude and Codex
+on one computer are updated separately (they share only the core, ai_room.py).
+
+Exit code: 0 = done or nothing to do, 1 = stopped (it says why).
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+ROOM = Path(os.environ.get("AI_ROOM_HOME") or Path.home() / ".ai-room")
+CODEX = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+CLAUDE = Path(os.environ.get("CLAUDE_HOME") or Path.home() / ".claude")
+RECORD = ROOM / "installed.json"
+HOOKS_TEMPLATE = "codex/hooks.template.json"
+
+
+def sha(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest().upper()
+
+
+def plan(side, with_manager=False):
+    """[(file in the repository, where it is installed)]"""
+    out = [("core/ai_room.py", ROOM / "ai_room.py")]
+    if side == "codex":
+        out += [("codex/ai_room_codex.py", ROOM / "ai_room_codex.py"),
+                ("codex/codex_hook.cmd", ROOM / "codex_hook.cmd"),
+                ("codex/skill/discord-ai-room/SKILL.md", CODEX / "skills" / "discord-ai-room" / "SKILL.md")]
+    else:
+        out += [("claude/skill/discord-ai-room/SKILL.md", CLAUDE / "skills" / "discord-ai-room" / "SKILL.md")]
+        if with_manager or (ROOM / "ai_room_manager.py").exists():
+            out += [("manager/ai_room_manager.py", ROOM / "ai_room_manager.py")]
+    return out
+
+
+def check_sums(needed):
+    """Why this checkout must not be installed, or "" if it is sound. The list has to exist, be
+    well formed, cover everything about to be installed, and every listed file has to match."""
+    sums = REPO / "SHA256SUMS"
+    if not sums.exists():
+        return "找不到 SHA256SUMS。"
+    listed = {}
+    for n, line in enumerate(sums.read_text("utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        m = re.fullmatch(r"([0-9A-Fa-f]{64})\s+\*?(\S.*)", line.strip())
+        if not m:
+            return f"SHA256SUMS 第 {n} 行格式不對。"
+        listed[m.group(2).strip()] = m.group(1).upper()
+    missing = [rel for rel in needed if rel not in listed]
+    if missing:
+        return "SHA256SUMS 沒有列到這些要用的檔案：" + "、".join(missing)
+    bad = [rel for rel, want in listed.items() if not (REPO / rel).is_file() or sha(REPO / rel) != want]
+    if bad:
+        return "這些檔案跟 SHA256SUMS 不符，可能沒抓完整或被改過：" + "、".join(bad)
+    return ""
+
+
+def hooks_state():
+    """(matches, what to tell the reader) for this computer's Codex hooks.json against the
+    template of this version: same command shape and timeout for every event in the template."""
+    try:
+        template = json.loads((REPO / HOOKS_TEMPLATE).read_text("utf-8"))["hooks"]
+    except (OSError, ValueError, KeyError):
+        return False, "讀不到這一版的掛勾範本。"
+    path = CODEX / "hooks.json"
+    try:
+        mine = json.loads(path.read_text("utf-8-sig")).get("hooks") or {}
+    except (OSError, ValueError, AttributeError):
+        return False, f"讀不到 {path}，沒辦法確認掛勾。"
+    wrong = []
+    for event, groups in template.items():
+        for want in (h for g in groups for h in g.get("hooks", [])):
+            shape = re.escape(want.get("command", ""))
+            for mark in ("__CMD_EXE__", "__AI_ROOM_DIR__", "__PYTHON_EXE__"):
+                shape = shape.replace(re.escape(mark), ".+?")
+            found = [h for g in (mine.get(event) or []) for h in g.get("hooks", [])
+                     if re.fullmatch(shape, h.get("command", "")) and h.get("timeout") == want.get("timeout")]
+            if not found:
+                wrong.append(event)
+    if wrong:
+        return False, "這台的 hooks.json 跟這一版的範本不一樣：" + "、".join(sorted(set(wrong))) + "。"
+    return True, "這台的 hooks.json 跟這一版的範本一致。"
+
+
+def commit():
+    try:
+        r = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
+                           capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def differing(side, with_manager=False):
+    return [(REPO / rel, dest, rel) for rel, dest in plan(side, with_manager)
+            if not dest.exists() or sha(dest) != sha(REPO / rel)]
+
+
+def replace_all(todo):
+    """Replace every file or none. Returns the backup folder (or None when nothing existed)."""
+    backup = ROOM / "backup" / time.strftime("%Y%m%d-%H%M%S")
+    staged, done = [], []
+    try:
+        for src, dest, rel in todo:  # everything is copied next to its place first
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + ".new")
+            shutil.copy2(src, tmp)
+            staged.append(tmp)
+        for src, dest, rel in todo:
+            if dest.exists():
+                backup.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dest, backup / rel.replace("/", "__"))
+        for src, dest, rel in todo:
+            had = dest.exists()
+            os.replace(dest.with_name(dest.name + ".new"), dest)
+            done.append((dest, rel, had))
+    except OSError as exc:
+        for dest, rel, had in done:  # put back what was already replaced
+            try:
+                if had:
+                    shutil.copy2(backup / rel.replace("/", "__"), dest)
+                else:
+                    dest.unlink()
+            except OSError:
+                pass
+        for tmp in staged:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise RuntimeError(f"{type(exc).__name__}: {exc}")
+    return backup if backup.exists() else None
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+    ap = argparse.ArgumentParser(description="Check / update the Discord AI room programs from this repository")
+    ap.add_argument("--side", choices=["codex", "claude"], required=True)
+    ap.add_argument("--check", action="store_true", help="compare only")
+    ap.add_argument("--with-manager", action="store_true", help="claude side: also install the always-on helper")
+    args = ap.parse_args(argv)
+    other = "claude" if args.side == "codex" else "codex"
+
+    version = (REPO / "VERSION").read_text("utf-8").strip()
+    record = {}
+    try:
+        record = json.loads(RECORD.read_text("utf-8"))
+    except (OSError, ValueError):
+        pass
+    sides = record.get("sides") if isinstance(record.get("sides"), dict) else {}
+    print(f"版本庫：{version}" + (f"（{commit()}）" if commit() else ""))
+    print(f"這台 {args.side} 這一邊裝的：{(sides.get(args.side) or {}).get('version', '沒有紀錄（第一次用這個工具，或是手動裝的）')}")
+
+    needed = [rel for rel, _ in plan(args.side, args.with_manager)] + ["VERSION"]
+    if args.side == "codex":
+        needed.append(HOOKS_TEMPLATE)
+    why = check_sums(needed)
+    if why:
+        print("停：" + why)
+        return 1
+
+    todo = differing(args.side, args.with_manager)
+    for rel, dest in plan(args.side, args.with_manager):
+        state = "沒裝" if not dest.exists() else ("相同" if sha(dest) == sha(REPO / rel) else "不同")
+        print(f"  {state}  {rel}  →  {dest}")
+    print("  （ai_room.py 是 Claude 和 Codex 共用的核心：換它，同一台的另一邊也會跟著用新的。）")
+
+    hooks_ok, hooks_text = (True, "")
+    if args.side == "codex":
+        hooks_ok, hooks_text = hooks_state()
+        print("掛勾：" + hooks_text + ("" if hooks_ok else
+              "裝完程式後請照 README 的「更新掛勾」做，並請 JJ 到 Codex「設定 → 掛勾」重新信任。這個工具不會改 hooks.json。"))
+
+    if args.check:
+        print(f"要更新的檔案：{len(todo)} 個。這次只比對，沒有改任何東西。" if todo else "程式都是最新的，不用更新。")
+    elif not todo:
+        print("程式都是最新的，沒有改任何東西。")
+    else:
+        try:
+            backup = replace_all(todo)
+        except RuntimeError as exc:
+            print(f"停：換檔案時失敗（{exc}）。已經換掉的都放回原樣了，這台還是更新前的狀態。")
+            return 1
+        print(f"已更新 {len(todo)} 個檔案。" + (f"舊檔備份在 {backup}" if backup else ""))
+        print("等待 Discord 的程式下一次啟動就會用新版：讓對話跑完一輪即可。")
+        if any(rel.startswith("manager/") for _, _, rel in todo):
+            print("常駐程式要重開才會用新版：結束正在跑的 ai_room_manager.py，再用 pythonw 啟動一次。")
+
+    if not args.check:
+        sides[args.side] = {"version": version, "commit": commit(), "when": time.strftime("%Y-%m-%d %H:%M:%S")}
+        if args.side == "codex":
+            sides["codex"]["hooks_match"] = hooks_ok
+        ROOM.mkdir(parents=True, exist_ok=True)
+        RECORD.write_text(json.dumps({"sides": sides}, ensure_ascii=False, indent=1), "utf-8")
+
+    # the other side on this computer is a separate update
+    other_installed = (ROOM / "ai_room_codex.py").exists() if other == "codex" else (CLAUDE / "skills" / "discord-ai-room" / "SKILL.md").exists()
+    if other_installed:
+        left = [rel for _, _, rel in differing(other)]
+        if left:
+            print(f"另外：這台的 {other} 那一邊還有 {len(left)} 個檔跟版本庫不同（{'、'.join(left)}），"
+                  f"要另外用 --side {other} 更新。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

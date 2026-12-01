@@ -1,0 +1,118 @@
+"""Offline tests for ai_room_manager.py (fake Discord). argv[1] = folder holding the programs."""
+import json, os, re, sys, tempfile, time
+from pathlib import Path
+
+home = Path(tempfile.mkdtemp(prefix="airoom-mgr-"))
+os.environ["AI_ROOM_HOME"] = str(home)
+sys.path.insert(0, sys.argv[1])
+import ai_room as a
+import ai_room_manager as mgr
+
+MAIN, T1, ROSTER = "200000000000000001", "200000000000000003", "200000000000000002"
+JJ, CL, CX, OTHER = "300000000000000001", "400000000000000001", "400000000000000002", "111111111111111111"
+cfg = {"guild": "1", "main": MAIN, "humans": [JJ], "allow": [JJ, CL, CX], "machine": "PC1",
+       "roster_thread": ROSTER, "sides": {"claude": {"bot_id": CL, "token_file": ""}}}
+(home / "config.json").write_text(json.dumps(cfg), "utf-8")
+
+now = time.time()
+stamp = lambda t: time.strftime("%m-%d %H:%M", time.localtime(t))
+msgs = {
+    ROSTER: [
+        {"id": "10", "author": {"id": CL}, "content": f"[PC1-claude-名冊]→[JJ]：PC1 的 Claude 對話｜最後在線 {stamp(now - 180)}\n要叫誰：…\n- 呼叫 @Claude｜參加 <#{MAIN}>、<#{T1}>｜負責：監督"},
+        {"id": "11", "author": {"id": CX}, "content": f"[PC1-codex-名冊]→[JJ]：PC1 的 Codex 對話｜最後在線 {stamp(now - 60)}\n要叫誰：…\n- 呼叫 @Codex（別名 @舊）｜參加 <#{MAIN}>"},
+        {"id": "12", "author": {"id": CX}, "content": f"[PC2-codex-名冊]→[JJ]：PC2 的 Codex 對話｜最後在線 {stamp(now - 3 * 3600)}\n要叫誰：…\n- 呼叫 @PC2-訓練｜參加 <#{T1}>｜負責：訓練"},
+    ],
+    MAIN: [
+        {"id": "20", "author": {"id": CX}, "content": "[Codex]→[JJ]：要你決定 A 或 B <@%s>" % JJ, "mentions": [{"id": JJ}]},
+        {"id": "21", "author": {"id": JJ}, "content": "選 A"},
+        {"id": "22", "author": {"id": CX}, "content": "[Codex]→[JJ]：一般回報，沒有 @"},
+    ],
+    T1: [
+        {"id": "30", "author": {"id": JJ}, "content": "開始吧"},
+        {"id": "31", "author": {"id": CL}, "content": "[Claude]→[JJ]：卡住了，要你決定 <@%s>" % JJ, "mentions": [{"id": JJ}]},
+    ],
+}
+sent = []
+
+
+def fake_api(token, method, path, body=None, files=None):
+    if path.startswith("/guilds/1/threads/active"):
+        return {"threads": [{"id": T1, "parent_id": MAIN, "name": "任務"}, {"id": ROSTER, "parent_id": MAIN, "name": "名冊"}]}
+    if path == "/guilds/1/roles":
+        return [{"id": "777", "name": "Claude", "permissions": "0", "mentionable": True},
+                {"id": "778", "name": "PC2-訓練", "permissions": "0", "mentionable": True}]
+    m = re.match(r"/channels/(\d+)/messages", path)
+    if m and method == "GET":
+        return list(reversed(msgs.get(m.group(1), [])))
+    sent.append((method, path, body))
+    return {}
+
+
+a.api = fake_api
+mgr.room.api = fake_api
+ok = True
+
+
+def check(name, cond):
+    global ok
+    print(("PASS " if cond else "FAIL ") + name)
+    ok &= bool(cond)
+
+
+text = mgr.say_roster("tok", cfg)
+check("roster: all three computers/sides, with how long ago", "PC1 的 Claude" in text and "PC1 的 Codex" in text and "PC2 的 Codex" in text and "3 分鐘前在線" in text)
+check("roster: a tag with a role is a clickable mention, one without is plain", "<@&777>" in text and "@Codex｜" in text and "<@&778>" in text)
+check("roster: a computer silent for hours is flagged", re.search(r"PC2 的 Codex\*\*（約 3 小時前在線）.*超過一小時", text) is not None
+      and "PC1 的 Claude**（3 分鐘前在線）\n" in text)
+text = mgr.say_threads("tok", cfg)
+check("threads: who is where (computers in name order), roster thread left out",
+      f"<#{T1}>：<@&777>、<@&778>" in text and ROSTER not in text and "（主頻道）：<@&777>、@Codex" in text)
+check("who: only those in this thread", "<@&778>（PC2）｜訓練" in mgr.say_who("tok", cfg, T1) and "@Codex" not in mgr.say_who("tok", cfg, T1))
+text = mgr.say_waiting("tok", cfg)
+check("waiting: a ping after JJ's last word counts; one he answered, or a report without @, does not",
+      f"/{T1}/31" in text and f"/{MAIN}/20" not in text and f"/{MAIN}/22" not in text)
+msgs[T1].append({"id": "32", "author": {"id": JJ}, "content": "好"})
+check("waiting: nothing left once he has spoken there", mgr.say_waiting("tok", cfg).startswith("沒有在等你的事"))
+
+sent.clear()
+mgr.handle("tok", cfg, CL, {"type": 2, "id": "900", "token": "itok", "channel_id": T1, "data": {"name": "誰"}, "member": {"user": {"id": JJ}}})
+check("a command from JJ: acknowledged at once, privately, then filled in",
+      [s[0] for s in sent] == ["POST", "PATCH"] and sent[0][2] == {"type": 5, "data": {"flags": 64}}
+      and "/webhooks/%s/itok/messages/@original" % CL in sent[1][1] and sent[1][2]["allowed_mentions"] == {"parse": []})
+sent.clear()
+mgr.handle("tok", cfg, CL, {"type": 2, "id": "901", "token": "itok2", "data": {"name": "名冊"}, "member": {"user": {"id": OTHER}}})
+check("anyone else is refused, privately", len(sent) == 1 and sent[0][2]["data"]["flags"] == 64 and "只有 JJ" in sent[0][2]["data"]["content"])
+sent.clear()
+mgr.register("tok", CL, cfg)
+check("registers the commands for this server only", sent and sent[0][0] == "PUT" and sent[0][1].endswith(f"/applications/{CL}/guilds/1/commands")
+      and [c["name"] for c in sent[0][2]] == ["名冊", "串", "誰", "等我", "說明", "叫", "停", "繼續"]
+      and [o["name"] for o in sent[0][2][5]["options"]] == ["對象", "內容"])
+
+# commands that act: an ordinary message in the channel, and only when every computer is told to trust it
+def invoke(name, options=None, user=JJ, kind=2):
+    sent.clear()
+    data = {"name": name, "options": [{"name": k, "value": v, **({"focused": True} if kind == 4 else {})} for k, v in (options or {}).items()]}
+    mgr.handle("tok", cfg, CL, {"type": kind, "id": "910", "token": "itok3", "channel_id": T1, "data": data, "member": {"user": {"id": user}}})
+    return sent
+
+invoke("停")
+check("without relay_bots in the config, /停 is refused privately", len(sent) == 1 and sent[0][2]["data"].get("flags") == 64 and "relay_bots" in sent[0][2]["data"]["content"])
+cfg["relay_bots"] = [CL]
+(home / "config.json").write_text(json.dumps(cfg), "utf-8")
+invoke("停")
+check("/停 posts exactly the switch, publicly", len(sent) == 1 and sent[0][2] == {"type": 4, "data": {"content": "!停", "allowed_mentions": {"parse": []}}})
+invoke("繼續")
+check("/繼續 posts exactly the switch", sent[0][2]["data"]["content"] == "!繼續" and "flags" not in sent[0][2]["data"])
+invoke("叫", {"對象": "PC2-訓練", "內容": "開始第二輪"})
+check("/叫 a conversation that has a tag role: a real role mention", sent[0][2]["data"] == {"content": "<@&778> 開始第二輪", "allowed_mentions": {"parse": [], "roles": ["778"]}})
+invoke("叫", {"對象": "Codex", "內容": "看一下"})
+check("/叫 one without a role: its tag as text", sent[0][2]["data"]["content"] == "@Codex 看一下")
+invoke("叫", {"對象": "沒這個人", "內容": "x"})
+check("/叫 an unknown tag is refused privately", sent[0][2]["data"].get("flags") == 64 and "名冊上沒有" in sent[0][2]["data"]["content"])
+invoke("叫", {"對象": "pc2"}, kind=4)
+check("typing the target offers matching conversations", sent[0][2]["type"] == 8 and [c["value"] for c in sent[0][2]["data"]["choices"]] == ["PC2-訓練"])
+invoke("叫", {"對象": ""}, user=OTHER, kind=4)
+check("someone else gets no suggestions", sent[0][2]["data"]["choices"] == [])
+invoke("停", user=OTHER)
+check("someone else cannot switch anything", sent[0][2]["data"].get("flags") == 64 and "只有 JJ" in sent[0][2]["data"]["content"])
+print("ALL OK" if ok else "SOME FAILED")

@@ -1,0 +1,182 @@
+"""Exercise the packaged shared core and bridge against a private Discord fixture."""
+
+import contextlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(REPO / "core"), str(REPO / "codex")]
+
+import ai_room as room
+import ai_room_codex as bridge
+
+GUILD = "100000000000000001"
+MAIN = "200000000000000001"
+ROSTER = "200000000000000002"
+TASK = "200000000000000003"
+NEW = "200000000000000004"
+FOREIGN = "200000000000000005"
+BOT = "400000000000000002"
+PEER_BOT = "400000000000000003"
+JJ = "300000000000000001"
+SID = "00000000-0000-4000-8000-000000000001"
+OTHER = "00000000-0000-4000-8000-000000000002"
+
+
+class RosterCheck(unittest.TestCase):
+    def test_bot_identity_comes_from_connector(self):
+        common = {"guild": GUILD, "main": MAIN, "sides": {"codex": {"bot_id": PEER_BOT}}}
+        target = {"guildId": GUILD, "channelId": MAIN, "wakeAllowFrom": [JJ]}
+        for cached in (bridge.connector, bridge.config, bridge.identity):
+            cached.cache_clear()
+            self.addCleanup(cached.cache_clear)
+
+        with tempfile.TemporaryDirectory(prefix="discord-connector-test-") as name, contextlib.ExitStack() as ctx:
+            directory = Path(name).resolve()
+            assert directory.is_relative_to(Path(tempfile.gettempdir()).resolve())
+            settings = directory / "channel.json"
+            ctx.enter_context(patch.object(bridge, "CONNECTOR", directory))
+            ctx.enter_context(patch.object(bridge, "shared_config", return_value=common))
+            ctx.enter_context(patch.object(bridge.subprocess, "CREATE_NO_WINDOW", 0, create=True))
+            read_token = ctx.enter_context(patch.object(
+                bridge.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 0, stdout=b"fixture.test.credential"),
+            ))
+            api = ctx.enter_context(patch.object(bridge, "discord_api"))
+
+            settings.write_text(json.dumps(target), "utf-8")
+            with self.assertRaisesRegex(ValueError, "expectedBotId"):
+                bridge.identity()
+            read_token.assert_not_called()
+            api.assert_not_called()
+
+            settings.write_text(json.dumps({**target, "expectedBotId": "<Bot ID>"}), "utf-8")
+            bridge.connector.cache_clear()
+            with self.assertRaisesRegex(ValueError, "expectedBotId"):
+                bridge.identity()
+            read_token.assert_not_called()
+
+            settings.write_text(json.dumps({**target, "expectedBotId": BOT}), "utf-8")
+            bridge.connector.cache_clear()
+            self.assertEqual(bridge.config()["sides"]["codex"]["bot_id"], BOT)
+            self.assertEqual(set(bridge.config()["allow"]), {BOT, JJ})
+            api.return_value = {"bot": True, "id": PEER_BOT}
+            with self.assertRaisesRegex(ValueError, "身分.*不符"):
+                bridge.identity()
+            api.return_value = {"bot": True, "id": BOT}
+            self.assertEqual(bridge.identity()[1]["id"], BOT)
+
+    def test_targeted_names_do_not_wake_their_prefix(self):
+        names = ("Claude", "Claude-品牌", "Codex", "Codex-產品")
+        self.assertFalse(room.wakes("@Claude-品牌 請檢查", "human", BOT, "Claude", known=names))
+        self.assertTrue(room.wakes("@Claude-品牌 請檢查", "human", BOT, "Claude-品牌", known=names))
+        self.assertFalse(room.wakes("@Codex-產品 請檢查", "human", BOT, "Codex", known=names))
+        self.assertTrue(room.wakes("@Codex-產品 請檢查", "human", BOT, "Codex-產品", known=names))
+
+    def test_new_commands_reuse_the_core_and_stay_in_the_private_ai_room(self):
+        children = {
+            ROSTER: {"id": ROSTER, "name": "名冊", "parent_id": MAIN, "guild_id": GUILD, "type": 11},
+            TASK: {"id": TASK, "name": "現有任務", "parent_id": MAIN, "guild_id": GUILD, "type": 11},
+            FOREIGN: {"id": FOREIGN, "name": "別的頻道", "parent_id": TASK, "guild_id": GUILD, "type": 11},
+        }
+        main = {
+            "id": MAIN, "guild_id": GUILD, "type": 0,
+            "permission_overwrites": [{"id": GUILD, "type": 0, "deny": "1024"}],
+        }
+        messages = {}
+        requests = []
+        cfg = {"guild": GUILD, "main": MAIN, "roster_thread": ROSTER, "machine": "PC1", "humans": [JJ]}
+
+        def api(token, method, path, body=None, files=None):
+            self.assertEqual(token, "fake.test.credential")
+            requests.append((method, path))
+            if path == f"/guilds/{GUILD}/threads/active":
+                return {"threads": [thread for thread in children.values()
+                                    if not thread.get("thread_metadata", {}).get("archived")]}
+            if path == f"/channels/{MAIN}/threads" and method == "POST":
+                children[NEW] = {"id": NEW, "name": body["name"], "parent_id": MAIN,
+                                 "guild_id": GUILD, "type": 11}
+                return children[NEW]
+            parts = path.split("?", 1)[0].split("/")
+            self.assertEqual(parts[1], "channels")
+            channel = parts[2]
+            if len(parts) == 3 and method == "GET":
+                return main if channel == MAIN else children[channel]
+            self.assertIn(channel, (MAIN, TASK, ROSTER, NEW))
+            self.assertEqual(parts[3], "messages")
+            if method == "GET":
+                return [msg for (ch, _), msg in messages.items() if ch == channel]
+            mid = parts[4] if method == "PATCH" else str(500000000000001000 + len(messages))
+            messages[channel, mid] = {"id": mid, **body}
+            return messages[channel, mid]
+
+        def invoke(*args, sid=SID):
+            with patch.dict(os.environ, {"CODEX_THREAD_ID": sid}), patch.object(sys, "argv", [__file__, *args]):
+                self.assertEqual(bridge.main(), 0)
+
+        with tempfile.TemporaryDirectory(prefix="discord-roster-test-") as directory, contextlib.ExitStack() as ctx:
+            root = Path(directory)
+            for module, attr, value in (
+                (room, "STATE", root / "state"),
+                (room, "REGISTRY", root / "registry.json"),
+                (bridge, "config", lambda: cfg),
+                (bridge, "identity", lambda: ("fake.test.credential", {"id": BOT})),
+                (bridge, "discord_api", api),
+            ):
+                ctx.enter_context(patch.object(module, attr, value))
+            bridge.check_channel.cache_clear()
+            self.addCleanup(bridge.check_channel.cache_clear)
+            room.save({"version": 1, "sessions": [
+                {"side": "codex", "session": OTHER, "label": "Peer", "threads": [TASK]},
+            ]})
+
+            with self.assertRaisesRegex(ValueError, "底下的討論串"):
+                bridge.scoped_api("fake.test.credential", "GET", f"/channels/{FOREIGN}")
+            with self.assertRaisesRegex(ValueError, "使用範圍"):
+                bridge.scoped_api("fake.test.credential", "POST", f"/channels/{FOREIGN}/threads")
+            with self.assertRaises(SystemExit):
+                invoke("join-room", "--label", "Peer", "--new-thread", "新任務")
+            self.assertNotIn(("POST", f"/channels/{MAIN}/threads"), requests)
+
+            invoke("join-room", "--label", "Current", "--threads", TASK, "--new-thread", "新任務")
+            self.assertEqual(room.find("codex", SID)["threads"], [TASK, NEW])
+            invoke("join-room", "--threads", TASK, "--new-thread", "新任務", "--quiet")
+            self.assertEqual(requests.count(("POST", f"/channels/{MAIN}/threads")), 1)
+            self.assertEqual(room.find("codex", SID)["threads"], [TASK, NEW])
+            self.assertEqual(len([entry for entry in messages if entry[0] == ROSTER]), 1)
+            invoke("who")
+            self.assertIn(("GET", f"/channels/{ROSTER}/messages?limit=50"), requests)
+            invoke("send", f"@everyone <@{BOT}>", "--to", "Peer", "--thread", TASK)
+            ordinary = next(reversed(messages.values()))
+            self.assertEqual(ordinary["allowed_mentions"], {"parse": [], "replied_user": False})
+            invoke("send", f"@everyone <@{BOT}>請確認", "--to", "JJ", "--thread", TASK,
+                   "--reply", ordinary["id"], "--ping")
+            reminder = next(reversed(messages.values()))
+            self.assertTrue(reminder["content"].endswith(f" <@{JJ}>"))
+            self.assertEqual(reminder["allowed_mentions"], {"parse": [], "replied_user": False, "users": [JJ]})
+            self.assertEqual(reminder["message_reference"], {"message_id": ordinary["id"], "channel_id": TASK})
+            with self.assertRaisesRegex(ValueError, "2000"):
+                invoke("send", "😀" * 990, "--to", "JJ", "--thread", TASK, "--ping")
+            invoke("leave-room")
+            self.assertIsNone(room.find("codex", SID))
+            self.assertEqual(room.find("codex", OTHER)["threads"], [TASK])
+            roster_text = next(msg["content"] for (ch, _), msg in messages.items() if ch == ROSTER)
+            self.assertIn("呼叫 @Peer", roster_text)
+            self.assertNotIn("呼叫 @Current", roster_text)
+            children[TASK] = {**children[TASK], "thread_metadata": {"archived": True}}
+            current = bridge.scoped_api("fake.test.credential", "GET", f"/channels/{TASK}")
+            self.assertTrue(current["thread_metadata"]["archived"])
+            invoke("sync")
+            self.assertEqual(room.find("codex", OTHER)["threads"], [])
+            self.assertIn("名冊已同步", next(msg["content"] for (ch, _), msg in reversed(messages.items())
+                                              if ch == MAIN))
+
+
+if __name__ == "__main__":
+    unittest.main()

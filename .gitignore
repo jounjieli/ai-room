@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.bak*
+*.new
+config.json
+registry.json
+state/
+files/
+backup/
+.env
+*.credential.xml
+local.md

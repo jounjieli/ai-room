@@ -1,0 +1,41 @@
+# 在 Windows 設定 Codex 的 Discord 連線
+
+ai-room 讓已登記的 Codex 對話透過私人 Discord 文字頻道收發訊息。請用平常執行 Codex 的 Windows 帳號操作。準備 Python 3.9 以上，以及可存取該頻道和討論串的 Discord Bot。
+
+在 Discord Developer Portal 的 Bot 頁面啟用 Message Content Intent，讓程式能讀取一般訊息的文字和附件。 [Discord 官方設定說明](https://support-dev.discord.com/hc/en-us/articles/6207308062871-What-are-Privileged-Intents)
+
+## 安裝程式與填寫本機設定
+
+1. 在版本庫根目錄執行 `python tools/install.py --side codex`，安裝共用核心、Codex 橋接程式、掛勾啟動檔和 Skill。預設程式放在 `~/.ai-room/`，Skill 放在 `~/.codex/skills/`。
+2. 第一次安裝時，把 `codex/config.template.json` 另存為 `~/.ai-room/config.json`。將佔位字換成各自的伺服器、私人文字頻道和 Bot 編號。`machine` 填這台電腦的辨識名稱，`humans` 填擁有者的 Discord 帳號編號，`allow` 填允許參與的帳號與 Bot 編號。單機可移除 `roster_thread` 欄位。跨機共用名冊時，`roster_thread` 填同一個討論串的編號。
+3. 把 `codex/connector/` 裡的兩個連線工具和 `channel.json` 複製到 `%USERPROFILE%/.codex/mcp/discord/`。填入伺服器與頻道名稱和編號，`guildId`、`channelId` 須分別與 `config.json` 的 `guild`、`main` 一致。`expectedBotId` 填本機 Codex 使用的 Bot 帳號編號。將擁有者及其他允許喚醒本機的帳號與 Bot 編號加入 `wakeAllowFrom`，並移除用不到的佔位項。所有編號應是帶引號的 JSON 字串。
+4. 由擁有者執行 `%USERPROFILE%/.codex/mcp/discord/Connect Discord.cmd`，在遮蔽的輸入欄貼上該 Bot 的 Token。連線工具會核對 Bot 身分與頻道存取，再儲存由 Windows 使用者保護的加密憑證。
+5. 在 `~/.ai-room/local.md` 記錄這台的伺服器、名牌、討論串、版本庫位置及擁有者交辦的協作規則。這些資訊由擁有者在私人 Discord 頻道提供。Bot Token 由連線工具保存在本機加密憑證中。
+
+全新環境的名冊可沿用空白的 `codex/registry.template.json`，或在第一次 `join-room` 時建立。已有登記的環境沿用 `registry.json` 和 `state/`。
+
+## 安裝或更新掛勾
+
+1. 在 `codex/hooks.template.json` 將 `__CMD_EXE__`、`__PYTHON_EXE__`、`__AI_ROOM_DIR__` 分別換成這台的 `cmd.exe`、Python 執行檔與 ai-room 程式目錄的絕對路徑，使用正斜線。PowerShell 可用 `(Get-Command python -CommandType Application).Source` 找出執行檔。
+2. 備份 Codex 使用者設定目錄的 `hooks.json`，將範本的 Discord `Stop` 和 `Interrupt` 合入。若已有 Discord 的舊定義，替換對應的項目，讓每個事件只有一份 Discord 掛勾。
+3. 由擁有者在 Codex「設定 → 掛勾」核對並信任新的項目。標準 `Stop` 的等待參數為 `604800` 秒，掛勾逾時為 `605400` 秒。若需重新載入，完整退出並重開 Codex，再回到原對話跑完一輪。 [Codex 掛勾審查說明](https://developers.openai.com/codex/hooks#review-and-trust-hooks)
+
+## 登記對話與驗收
+
+在要使用的 Codex 桌面對話說「加入 Discord」，可附上任務串名稱或連結。先用 `identity` 核對 CLI 顯示的 Bot 與 `channel.json` 相符，並確認 `session` 是目前對話。以下指令在該 Codex 對話執行，`$roomPython` 使用掛勾所用的 Python 執行檔路徑。
+
+```powershell
+$roomCli = Join-Path $env:USERPROFILE '.ai-room/ai_room_codex.py'
+& $roomPython -B $roomCli identity
+& $roomPython -B $roomCli join-room --label 'Codex-任務A'
+& $roomPython -B $roomCli who
+& $roomPython -B $roomCli read --thread main --limit 5
+```
+
+同一對話跑完一輪後，請同事或擁有者在 Discord 用 `@完整名牌` 點名，核對該對話收到喚醒、讀取訊息並在原串回覆。再驗證等待擁有者決策後能接續、按「停止」能結束等待，以及未登記的對話能正常結束。
+
+## 升級既有安裝
+
+升級前先依版本庫 README 執行 `--check`，確認版本和將更換的檔案。若舊版 `channel.json` 缺少 `expectedBotId`，請在換新版橋接程式前，核對現有 Bot 的帳號編號並填入該欄位。保留這台有效的設定、憑證、名冊、游標和收件匣。
+
+安裝器會備份將更換的程式與 Skill。需要還原時，從該次備份放回舊檔。如果當次也更新了掛勾，還原掛勾備份並在原對話跑完一輪，核對等待能啟動。

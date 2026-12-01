@@ -1,0 +1,1637 @@
+"""Discord AI room: Claude and Codex conversations on several computers work together through
+one private Discord channel (#ai-room) and its threads, with their owner (called JJ in every
+message) watching and directing from Discord.
+
+One bot per computer and AI kind, a name tag per conversation, a roster per computer, and no
+resident Discord plugin: reading and posting run only when called; one shared poller per
+computer fetches Discord; each registered conversation keeps one small waiter that wakes it.
+
+Files (~/.ai-room/, local, not synced):
+  config.json     guild, main channel, humans, allowed authors, per-side bot id + token file
+  registry.json   who takes part: side, session, name tag, threads
+  state/          poll cursors, per-session inbox, waiter tokens, poller lock, activity
+  files/          downloaded attachments, per thread
+
+Message header (first line of every AI message), written by `send` automatically:
+    [寄件名牌]→[收件名牌]：…   [寄件]→[收件A,收件B]：…   [寄件]→[全部]：…
+JJ may instead start with @名牌 (one or more). Wake rule for a conversation tagged L:
+- never for its own messages (header sender == L);
+- addressed (header or @): wake L if named; "全部" wakes the thread's subscribers;
+- not addressed: JJ or another bot wakes the thread's subscribers; our own bot does not.
+JJ-only commands in any watched channel, exactly: !名冊  !串  !說明  (answered by the poller,
+never wake anyone; whichever side sees one first answers, once per computer). JJ-only switches:
+!停 (no conversation on any computer is woken by AI-written messages any more) and !繼續.
+Each conversation also has a budget of AI-written messages that may wake it (config "limits",
+default 40 per 30 minutes, a warning at 300 per day, a pause at 600 per day); over it, that
+conversation is paused and JJ is @-mentioned. JJ's own messages always wake.
+Message text is never logged or stored; the token is never printed.
+
+Usage (session id from CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID unless --session):
+  ai_room.py join-room [--label 名牌] [--threads main,<thread id>] [--new-thread "12-01 任務名"] [--note "負責什麼"]
+  ai_room.py leave-room | who | sync   (who: everyone on every computer; sync: drop deleted/closed threads)
+  ai_room.py register --label Claude-品牌 --threads main,<thread id>     join / part --threads …
+  ai_room.py leave | list
+  ai_room.py read [--thread main|<id>] [--limit 20]
+  ai_room.py send "內容" --to Codex[,PC2-任務|全部] [--thread main|<id>] [--file path …] [--reply <msg id>] [--ping]
+  ai_room.py threads | new-thread --name "12-01 任務名" [--from <msg id>]
+  ai_room.py download --thread <id> --message <msg id>
+  ai_room.py react --thread <id> --message <msg id> [--emoji ✅]
+  ai_room.py wait        (Stop hook, asyncRewake: waits for this conversation's messages)
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import uuid
+from pathlib import Path
+
+ROOT = Path(os.environ.get("AI_ROOM_HOME") or Path.home() / ".ai-room")
+REGISTRY = ROOT / "registry.json"
+CONFIG = ROOT / "config.json"
+STATE = ROOT / "state"
+FILES = ROOT / "files"
+MAIN = "main"
+ALL = "全部"
+WAKE = 2
+API = "https://discord.com/api/v10"
+UA = "DiscordBot (local-ai-room, 1.0)"
+CONTROL = ("!停", "!繼續")
+COMMANDS = ("!名冊", "!串", "!誰", "!說明") + CONTROL
+LIMITS = {"per_30min": 40, "day_warn": 300, "day_pause": 600}  # AI messages that wake one conversation
+
+_HEADER = re.compile(r"^\s*[\[［]([^\]］]{1,40})[\]］]\s*(?:→|->|➡)\s*[\[［]([^\]］]{1,200})[\]］]")
+_AT = re.compile(r"^\s*((?:[@＠][^\s@＠：:，,。！？!?、；;]{1,40}[\s，,]*)+)")
+_AT_TOKEN = re.compile(r"[@＠]([^\s@＠：:，,。！？!?、；;]{1,40})")
+_LABEL_BAD = re.compile(r"[\[\]［］,，、/@＠｜（）()\s]")
+
+
+# ---------------------------------------------------------------- addressing
+
+def parse_header(content):
+    """(sender tag or None, [recipient tags] or None) from the start of a message."""
+    text = content or ""
+    m = _HEADER.match(text)
+    if m:
+        return m.group(1).strip(), [r.strip() for r in re.split(r"[,，、/]", m.group(2)) if r.strip()]
+    m = _AT.match(text)
+    if m:
+        toks = [t for t in _AT_TOKEN.findall(m.group(1)) if t]
+        return None, [ALL if t.lower() in ("everyone", "here") else t for t in toks]
+    return None, None
+
+
+def _named(names, recipients, prefix, known=()):
+    """Is any of `names` among `recipients`? With prefix=True (JJ's @ form, where Chinese text
+    may follow the tag without a space) "@監督幫我看" also counts for 監督, but "@Claude-品牌"
+    never counts for "Claude": the next character must not continue a tag (letters, digits,
+    - or _), and a recipient that is exactly someone else's tag is never a prefix match."""
+    for r in recipients:
+        for n in names:
+            if not n:
+                continue
+            if r == n:
+                return True
+            if (prefix and r.startswith(n) and r not in known
+                    and not re.match(r"[A-Za-z0-9_\-]", r[len(n)])):
+                return True
+    return False
+
+
+def wakes(content, author_id, own_bot_id, label, subscribed=True, aliases=(), known=()):
+    """Should a message wake the conversation tagged `label` (or one of its `aliases`)?"""
+    names = {label, *aliases}
+    sender, recipients = parse_header(content)
+    if sender is not None and sender in names:
+        return False
+    if recipients is not None:
+        return _named(names, recipients, sender is None, known) or (ALL in recipients and subscribed)
+    if not subscribed or str(author_id) == str(own_bot_id):
+        return False
+    return True
+
+
+# ---------------------------------------------------------------- files
+
+def read_json(path, default):
+    try:
+        return json.loads(Path(path).read_text("utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+    os.replace(tmp, path)
+
+
+def config():
+    return read_json(CONFIG, {})
+
+
+def load():
+    data = read_json(REGISTRY, {})
+    data.setdefault("version", 1)
+    data.setdefault("sessions", [])
+    return data
+
+
+def save(data):
+    write_json(REGISTRY, data)
+
+
+def find(side, session, data=None):
+    for s in (data or load())["sessions"]:
+        if s.get("side") == side and s.get("session") == session:
+            return s
+    return None
+
+
+def channels_for(entry, main_id):
+    out = []
+    for t in entry.get("threads") or []:
+        cid = main_id if t == MAIN else str(t)
+        if cid not in out:
+            out.append(cid)
+    return out
+
+
+def _side(args=None):
+    if args is not None and getattr(args, "side", None):
+        return args.side
+    if os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        return "claude"
+    if os.environ.get("CODEX_THREAD_ID"):
+        return "codex"
+    return "claude"
+
+
+def _session(args=None):
+    sid = (getattr(args, "session", None) if args is not None else None) \
+        or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
+    if not sid:
+        sys.exit("找不到這個對話的編號：請加 --session，或在 Claude / Codex 對話裡執行。")
+    return sid
+
+
+def _list(text):
+    return [t.strip() for t in re.split(r"[,，\s]+", text or "") if t.strip()]
+
+
+# ---------------------------------------------------------------- Discord REST (lazy imports)
+
+class RateLimited(Exception):
+    def __init__(self, wait):
+        self.wait = wait
+
+
+def token_for(side):
+    sc = (config().get("sides") or {}).get(side) or {}
+    tf = sc.get("token_file")
+    if tf:
+        try:
+            for line in Path(tf).read_text("ascii").splitlines():
+                if line.startswith("DISCORD_BOT_TOKEN="):
+                    return line.split("=", 1)[1].strip()
+        except OSError:
+            pass
+    return ""
+
+
+def api(token, method, path, body=None, files=None):
+    import urllib.error
+    import urllib.request
+    headers = {"Authorization": "Bot " + token, "User-Agent": UA}
+    data = None
+    if files:
+        boundary = "----airoom" + uuid.uuid4().hex
+        parts = []
+        payload = dict(body or {})
+        payload["attachments"] = [{"id": i, "filename": Path(f).name} for i, f in enumerate(files)]
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\n'
+                     f'Content-Type: application/json\r\n\r\n'.encode() + json.dumps(payload).encode() + b"\r\n")
+        for i, f in enumerate(files):
+            name = Path(f).name.replace('"', "_")
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="files[{i}]"; filename="{name}"\r\n'
+                         f'Content-Type: application/octet-stream\r\n\r\n'.encode() + Path(f).read_bytes() + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        data = b"".join(parts)
+        headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+    elif body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(API + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read()
+            return json.loads(raw) if raw else None
+    except urllib.error.HTTPError as err:
+        if err.code == 429:
+            try:
+                wait = float(json.loads(err.read()).get("retry_after", 5))
+            except Exception:
+                wait = 5.0
+            raise RateLimited(wait)
+        detail = err.read()[:300].decode("utf-8", "replace")
+        raise RuntimeError(f"Discord {err.code}: {detail}")
+
+
+def resolve_channel(thread):
+    cfg = config()
+    if not thread or thread == MAIN:
+        return cfg["main"]
+    return str(thread)
+
+
+def check_channel(token, channel):
+    """Only #ai-room and its threads."""
+    cfg = config()
+    if channel == cfg["main"]:
+        return
+    ch = api(token, "GET", f"/channels/{channel}")
+    if str(ch.get("parent_id")) != cfg["main"]:
+        sys.exit("只能用 #ai-room 和它底下的討論串。")
+
+
+def sha256_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------- commands
+
+class _RegistryLock:
+    """Shared lock for registry writes (both sides), waits up to ~5 s."""
+
+    def __enter__(self):
+        for _ in range(25):
+            self.f = try_lock(STATE / "registry.lock")
+            if self.f is not None:
+                return self
+            time.sleep(0.2)
+        sys.exit("名冊正在被別的對話更新，請稍後再試一次。")
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+
+def _check_label(label, side, sid, data):
+    if not label or label == ALL or _LABEL_BAD.search(label) or len(label) > 40:
+        sys.exit("名牌不能是「全部」，不能有空白或 [ ] ( ) （ ） , ， 、 / @ ｜ 這些字，最多 40 字。")
+    for s in data["sessions"]:
+        if s.get("side") == side and s.get("session") == sid:
+            continue
+        if label == s.get("label") or label in (s.get("aliases") or []):
+            sys.exit(f"名牌「{label}」已經有人用了（{s['side']} {s['session']}），請換一個。")
+
+
+def _labels_elsewhere(side, strict=False):
+    """Tags and aliases other computers have published in the roster thread -> who published them.
+    Empty when the thread cannot be read (this check is a courtesy, the local one is the rule),
+    unless strict: then the error is raised, for callers that must not mistake that for "none"."""
+    cfg = config()
+    thread = cfg.get("roster_thread")
+    if not thread:
+        return {}
+    try:
+        msgs = api(token_for(side), "GET", f"/channels/{thread}/messages?limit=50")
+    except Exception:
+        if strict:
+            raise
+        return {}
+    latest = {}
+    for m in sorted(msgs or [], key=lambda x: int(x["id"])):
+        text = m.get("content") or ""
+        latest[text.split("：", 1)[0]] = text
+    mine = f"[{cfg.get('machine', '本機')}-"
+    out = {}
+    for head, text in latest.items():
+        if head.startswith(mine):
+            continue
+        owner = head.lstrip("[").split("]")[0]
+        for line in text.splitlines():
+            m = re.match(r"-\s*(?:呼叫\s*[@＠]([^（｜\s]+)|\[([^\]]+)\])", line.strip())
+            if not m:
+                continue
+            out[m.group(1) or m.group(2)] = owner
+            for group in re.findall(r"（(?:別名|舊名)\s*([^）]*)）", line):
+                for alias in re.split(r"[、,，\s]+", group):
+                    if alias.strip("@＠"):
+                        out[alias.strip("@＠")] = owner
+    return out
+
+
+def _check_elsewhere(label, others, taken=(), auto=False):
+    """A tag someone on another computer already uses would wake both: refuse it, or for an
+    automatic tag add this computer's name."""
+    if label not in others:
+        return label
+    machine = config().get("machine", "本機")
+    if not auto:
+        sys.exit(f"名牌「{label}」在別台電腦已經有人用了（{others[label]}），請換一個，例如「{label}-{machine}」。")
+    alt, n = f"{label}-{machine}", 2
+    while alt in others or alt in taken:
+        alt, n = f"{label}-{machine}-{n}", n + 1
+    return alt
+
+
+def _check_threads(side, threads):
+    cfg = config()
+    token = token_for(side)
+    for t in threads:
+        if t == MAIN:
+            continue
+        if not re.fullmatch(r"\d{17,20}", t):
+            sys.exit(f"討論串編號格式不對：{t}")
+        if token:
+            try:
+                ch = api(token, "GET", f"/channels/{t}")
+            except Exception:
+                sys.exit(f"讀不到討論串 {t}，請確認編號。")
+            if str(ch.get("parent_id")) != cfg["main"]:
+                sys.exit(f"{t} 不是 #ai-room 底下的討論串。")
+
+
+def cmd_roster(args):
+    if args.action == "list":
+        return _roster(args)
+    with _RegistryLock():
+        rc = _roster(args)
+    publish_roster(_side(args))
+    return rc
+
+
+def thread_names(token):
+    """Thread id -> name for #ai-room's threads (active ones), cached for 10 minutes."""
+    cache = STATE / "thread-names.json"
+    data = read_json(cache, {})
+    if time.time() - data.get("t", 0) < 600 and data.get("names"):
+        return data["names"]
+    cfg = config()
+    try:
+        got = api(token, "GET", f"/guilds/{cfg['guild']}/threads/active")
+        names = {str(t["id"]): t["name"] for t in (got or {}).get("threads", []) if str(t.get("parent_id")) == cfg["main"]}
+    except Exception:
+        names = data.get("names") or {}
+    names.update({k: v for k, v in (data.get("names") or {}).items() if k not in names})
+    write_json(cache, {"t": time.time(), "names": names})
+    return names
+
+
+def _where(threads, names=None):
+    """Discord renders <#id> as a clickable channel/thread name, so JJ can jump straight there."""
+    main = config().get("main", "")
+    return "、".join(f"<#{main}>" if t == MAIN else f"<#{t}>" for t in threads or []) or "（沒有）"
+
+
+def _alias_note(e):
+    """Other names that also reach this conversation, shown next to its tag."""
+    return f"（別名 {'、'.join('@' + a for a in e['aliases'])}）" if e.get("aliases") else ""
+
+
+def _call_line(e, with_side=False):
+    """How to address this conversation: what follows 呼叫 is exactly what JJ types."""
+    return f"- 呼叫 @{e['label']}" + (f"（{e['side']}）" if with_side else "") + _alias_note(e)
+
+
+def publish_roster(side):
+    """Keep one message per computer and side in the roster thread, edited on every change and
+    every 30 minutes as a sign of life, so anyone can see who can be addressed and who is around."""
+    cfg = config()
+    thread = cfg.get("roster_thread")
+    token = token_for(side)
+    if not thread or not token:
+        return
+    machine = cfg.get("machine", "本機")
+    names = thread_names(token)
+    rows = [_call_line(e) + f"｜參加 {_where(e.get('threads'), names)}" + (f"｜負責：{e['note']}" if e.get("note") else "")
+            for e in load()["sessions"] if e.get("side") == side]
+    kind = "Claude" if side == "claude" else "Codex"
+    text = (f"[{machine}-{side}-名冊]→[JJ]：{machine} 的 {kind} 對話｜最後在線 {time.strftime('%m-%d %H:%M')}\n"
+            "要叫誰：到任務串或主頻道，開頭打 @名字。\n"
+            + ("\n".join(rows) or "（目前沒有）"))[:1990]
+    state = STATE / f"roster-msg-{side}.json"
+    mid = read_json(state, {}).get("id")
+    body = {"content": text, "allowed_mentions": {"parse": []}}
+    try:
+        if mid:
+            try:
+                api(token, "PATCH", f"/channels/{thread}/messages/{mid}", body)
+                return
+            except Exception:
+                pass  # deleted or not ours any more: post a new one
+        msg = api(token, "POST", f"/channels/{thread}/messages", body)
+        write_json(state, {"id": msg["id"]})
+    except Exception:
+        pass  # the roster note is best effort; the local registry is the truth
+
+
+def cmd_roles(args):
+    """Make / remove the tag roles now and say what the state is."""
+    side = _side(args)
+    if config().get("manage_roles") != side:
+        print("這台的這一邊沒有負責建立名牌身分組（config.json 的 manage_roles）。")
+        return 0
+    sync_roles(side, force=True)
+    st = read_json(STATE / "roles-sync.json", {})
+    if st.get("error"):
+        print("沒有完成：" + st["error"])
+        return 1
+    print("名牌身分組（這台建的）：" + ("、".join("@" + n for n in sorted((st.get("made") or {}).values())) or "（沒有）"))
+    if st.get("conflicts"):
+        print("這些名牌跟伺服器原有的身分組同名，沒有另外建，從 @ 選單選不到，請用打字的：" + "、".join(st["conflicts"]))
+    return 0
+
+
+def cmd_sync(args):
+    side = _side(args)
+    token = token_for(side)
+    cfg = config()
+    data = api(token, "GET", f"/guilds/{cfg['guild']}/threads/active")
+    active = {str(t["id"]) for t in (data or {}).get("threads", []) if str(t.get("parent_id")) == cfg["main"]}
+    gone = sync_threads(token, side, active, force=True)
+    publish_roster(side)
+    print("\n".join(f"「{n}」已{h}，已從名冊移除" for _, n, h in gone) or "名冊和 Discord 一致，不用改。")
+    return 0
+
+
+def cmd_who(args):
+    """Everyone registered on every computer, from the roster thread."""
+    cfg = config()
+    thread = cfg.get("roster_thread")
+    if not thread:
+        sys.exit("設定裡沒有 roster_thread。")
+    token = token_for(_side(args))
+    msgs = api(token, "GET", f"/channels/{thread}/messages?limit=50")
+    latest = {}
+    for m in sorted(msgs, key=lambda x: int(x["id"])):
+        head = (m.get("content") or "").split("：", 1)[0]
+        latest[head] = m.get("content") or ""
+    names = thread_names(token)
+    names[cfg["main"]] = "主頻道 #ai-room"
+    text = "\n\n".join(latest.values()) or "（名冊串是空的）"
+    print(re.sub(r"<#(\d+)>", lambda m: f"「{names.get(m.group(1), m.group(1))}」({m.group(1)})", text))
+    return 0
+
+
+def _roster(args):
+    data = load()
+    if args.action == "list":
+        if not data["sessions"]:
+            print("（名冊是空的）")
+        for s in data["sessions"]:
+            print(f"[{s['label']}] {s['side']} {s['session']}  串：{', '.join(s.get('threads') or [])}"
+                  + (f"  備註：{s['note']}" if s.get("note") else ""))
+        return 0
+    side, sid = _side(args), _session(args)
+    entry = find(side, sid, data)
+    if args.action == "register":
+        if not args.label:
+            sys.exit("請加 --label <名牌>。")
+        _check_label(args.label, side, sid, data)
+        if not entry or entry.get("label") != args.label:
+            _check_elsewhere(args.label, _labels_elsewhere(side))
+        threads = _list(args.threads) or [MAIN]
+        _check_threads(side, threads)
+        if entry:
+            entry.update(label=args.label, threads=threads, note=args.note or entry.get("note", ""))
+        else:
+            data["sessions"].append({"side": side, "session": sid, "label": args.label, "threads": threads,
+                                     "note": args.note, "joined": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+        save(data)
+        print(f"已登記 [{args.label}]，參加：{', '.join(threads)}。這一輪結束後開始等訊息。")
+        return 0
+    if not entry:
+        sys.exit("這個對話還沒登記，先用 register。")
+    if args.action == "join":
+        _check_threads(side, _list(args.threads))
+        for t in _list(args.threads):
+            if t not in entry["threads"]:
+                entry["threads"].append(t)
+    elif args.action == "part":
+        drop = set(_list(args.threads))
+        entry["threads"] = [t for t in entry["threads"] if t not in drop]
+    elif args.action == "leave":
+        data["sessions"] = [s for s in data["sessions"] if s is not entry]
+        save(data)
+        print(f"[{entry['label']}] 已離開名冊，之後不會被叫醒。")
+        return 0
+    save(data)
+    print(f"[{entry['label']}] 現在參加：{', '.join(entry['threads'])}")
+    return 0
+
+
+def cmd_join_room(args):
+    """One step for a conversation: register (or update) itself, follow threads, tell JJ."""
+    side, sid = _side(args), _session(args)
+    threads = _list(args.threads) or [MAIN]
+    created = []
+    for name in (args.new_thread or []):
+        cfg = config()
+        t = api(token_for(side), "POST", f"/channels/{cfg['main']}/threads",
+                {"name": name[:100], "auto_archive_duration": 10080, "type": 11})
+        created.append((t["id"], t["name"]))
+        threads.append(t["id"])
+    others = {} if find(side, sid) else _labels_elsewhere(side)
+    with _RegistryLock():
+        data = load()
+        entry = find(side, sid, data)
+        if entry:
+            label = entry["label"]
+            _check_threads(side, threads)
+            for t in threads:
+                if t not in entry["threads"]:
+                    entry["threads"].append(t)
+            if args.note:
+                entry["note"] = args.note
+        else:
+            label = args.label or _auto_label(side, data)
+            taken = {x for e in data["sessions"] for x in [e.get("label"), *(e.get("aliases") or [])]}
+            label = _check_elsewhere(label, others, taken, auto=not args.label)
+            _check_label(label, side, sid, data)
+            _check_threads(side, threads)
+            entry = {"side": side, "session": sid, "label": label, "threads": threads,
+                     "note": args.note, "joined": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+            data["sessions"].append(entry)
+        save(data)
+    publish_roster(side)
+    _sync_roles_quietly(side)
+    print(f"[{label}] 已加入，參加：{', '.join(entry['threads'])}。這一輪結束後開始等訊息。")
+    if not args.quiet:
+        cfg = config()
+        token = token_for(side)
+        where = "、".join("主頻道" if t == MAIN else t for t in entry["threads"])
+        text = (f"[{label}]→[JJ]：{cfg.get('machine', '')} 的 {side} 對話加入討論，名牌 {label}，參加 {where}。"
+                + (f"負責：{entry.get('note')}" if entry.get("note") else "")
+                + "".join(f"\n開了新討論串「{n}」（{i}）。" for i, n in created))
+        api(token, "POST", f"/channels/{cfg['main']}/messages", {"content": text[:1990], "allowed_mentions": {"parse": []}})
+    return 0
+
+
+def _sync_roles_quietly(side):
+    try:
+        sync_roles(side, force=True)
+    except Exception:
+        pass  # the @ menu entry is a convenience; typing @tag always works
+
+
+def cmd_leave_room(args):
+    side, sid = _side(args), _session(args)
+    with _RegistryLock():
+        data = load()
+        entry = find(side, sid, data)
+        if not entry:
+            print("這個對話不在名冊上。")
+            return 0
+        data["sessions"] = [s for s in data["sessions"] if s is not entry]
+        save(data)
+    publish_roster(side)
+    _sync_roles_quietly(side)
+    print(f"[{entry['label']}] 已離開，之後不會被叫醒。")
+    if not args.quiet:
+        cfg = config()
+        api(token_for(side), "POST", f"/channels/{cfg['main']}/messages",
+            {"content": f"[{entry['label']}]→[JJ]：離開討論。", "allowed_mentions": {"parse": []}})
+    return 0
+
+
+def _auto_label(side, data):
+    base = ("Claude" if side == "claude" else "Codex") + "-" + re.sub(r"[^0-9A-Za-z\u4e00-\u9fff_-]", "", Path.cwd().name)[:16]
+    taken = {s.get("label") for s in data["sessions"]} | {a for s in data["sessions"] for a in (s.get("aliases") or [])}
+    label, n = base, 2
+    while label in taken:
+        label, n = f"{base}-{n}", n + 1
+    return label
+
+
+def _my_label(side):
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
+    e = find(side, sid) if sid else None
+    return e["label"] if e else None
+
+
+def cmd_read(args):
+    side = _side(args)
+    token = token_for(side)
+    channel = resolve_channel(args.thread)
+    check_channel(token, channel)
+    msgs = api(token, "GET", f"/channels/{channel}/messages?limit={max(1, min(100, args.limit))}")
+    if msgs:
+        _mark_read(_session_quiet(args), channel, [m["id"] for m in msgs])
+    for m in reversed(msgs):
+        author = m.get("author", {})
+        name = author.get("global_name") or author.get("username", "?")
+        atts = m.get("attachments") or []
+        att = f" +{len(atts)}附件" if atts else ""
+        text = (m.get("content") or "").replace("\r", "").replace("\n", " ⏎ ")
+        print(f"[{m['timestamp'][:19].replace('T', ' ')}] {name}（{author.get('id')}）(id: {m['id']}{att}): {text}")
+    return 0
+
+
+def _session_quiet(args=None):
+    return (getattr(args, "session", None) if args is not None else None) \
+        or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
+
+
+def _mark_read(sid, channel, ids):
+    """`ids`: the messages this conversation has just been shown by `read`. They are dropped from
+    its queued wake items, and remembered, because the poller may only reach them later. Only
+    these exact messages: an earlier one that `read --limit 1` did not show is still unread."""
+    ids = {str(i) for i in ids or []}
+    if not sid or not ids:
+        return
+    marks_file = STATE / "read" / f"{sid}.json"
+    marks = read_json(marks_file, {})
+    seen = marks.get(channel)
+    seen = seen if isinstance(seen, list) else []  # an older format kept one highest id: not usable
+    marks[channel] = (seen + sorted(ids - set(seen), key=int))[-500:]
+    write_json(marks_file, marks)
+    p = inbox_path(sid)
+    if not p.exists():
+        return
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.marking")
+    try:
+        os.replace(p, tmp)
+    except OSError:
+        return
+    keep = []
+    try:
+        for line in tmp.read_text("utf-8").splitlines():
+            try:
+                it = json.loads(line)
+            except ValueError:
+                continue
+            if it.get("channel") == channel:
+                if "n" not in it:
+                    if str(it.get("id")) in ids:
+                        continue
+                else:  # a pointer to messages missed during a pause: gone once all of them were shown
+                    pointed = [str(x) for x in (it.get("ids") or [it.get("id")])]  # older form: just the last one
+                    left = [x for x in pointed if x not in ids]
+                    if not left:
+                        continue
+                    if len(left) != len(pointed):
+                        line = json.dumps({**it, "ids": left, "n": len(left), "id": left[-1]}, ensure_ascii=False)
+            keep.append(line)
+    finally:
+        if keep:
+            with open(p, "a", encoding="utf-8") as f:
+                f.write("\n".join(keep) + "\n")
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def cmd_send(args):
+    side = _side(args)
+    label = args.as_label or _my_label(side)
+    if not args.raw and not label:
+        sys.exit("這個對話還沒登記名牌：先 register，或用 --as <名牌>。")
+    token = token_for(side)
+    channel = resolve_channel(args.thread)
+    check_channel(token, channel)
+    text = args.text
+    head = ""
+    if not args.raw:
+        to = ",".join(_list(args.to)) or ALL
+        head = f"[{label}]→[{to}]："
+    files = [str(Path(f).resolve()) for f in (args.file or [])]
+    for f in files:
+        if not Path(f).is_file():
+            sys.exit(f"找不到檔案：{f}")
+        if Path(f).stat().st_size > 10 * 1024 * 1024:
+            sys.exit(f"檔案超過 10MB（Discord 預設上限），請改放共用磁碟：{f}")
+    allowed = {"parse": [], "replied_user": False}
+    ping = ""
+    if args.ping:  # a real mention, so JJ's phone rings: only for "your decision is needed" or "stuck"
+        humans = [str(h) for h in (config().get("humans") or [])]
+        ping = " " + " ".join(f"<@{h}>" for h in humans)
+        allowed["users"] = humans
+    size = 1900 - len(head) - 10 - len(ping)
+    pieces = [text[i:i + size] for i in range(0, len(text), size)] or [""]
+    total = len(pieces)
+    ids = []
+    for n, piece in enumerate(pieces):
+        chunk = head + (f"（{n + 1}/{total}）" if total > 1 else "") + piece
+        body = {"content": chunk + (ping if n == total - 1 else ""), "allowed_mentions": allowed}
+        if n == 0 and args.reply:
+            body["message_reference"] = {"message_id": args.reply, "channel_id": channel, "fail_if_not_exists": False}
+        for attempt in range(4):
+            try:
+                msg = api(token, "POST", f"/channels/{channel}/messages", body, files if n == 0 else None)
+                break
+            except RateLimited as rl:
+                if attempt == 3:
+                    sys.exit(f"Discord 限流，已送出 {len(ids)}/{total} 段：{', '.join(ids)}")
+                time.sleep(max(rl.wait, 1.0))
+        ids.append(msg["id"])
+    print(f"已送出（channel {channel}，id {', '.join(ids)}）")
+    for f in files:
+        print(f"  附件 {Path(f).name}  SHA-256 {sha256_file(f)}")
+    return 0
+
+
+def cmd_threads(args):
+    side = _side(args)
+    token = token_for(side)
+    cfg = config()
+    data = api(token, "GET", f"/guilds/{cfg['guild']}/threads/active")
+    rows = [t for t in (data or {}).get("threads", []) if str(t.get("parent_id")) == cfg["main"]]
+    if not rows:
+        print("（沒有開著的討論串）")
+    for t in rows:
+        print(f"{t['id']}  {t['name']}")
+    return 0
+
+
+def cmd_new_thread(args):
+    side = _side(args)
+    token = token_for(side)
+    cfg = config()
+    body = {"name": args.name[:100], "auto_archive_duration": 10080, "type": 11}
+    path = f"/channels/{cfg['main']}/messages/{args.from_msg}/threads" if args.from_msg else f"/channels/{cfg['main']}/threads"
+    t = api(token, "POST", path, body)
+    print(f"已開討論串 {t['id']}  {t['name']}")
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
+    data = load()
+    e = find(side, sid, data) if sid else None
+    if e and t["id"] not in e["threads"]:
+        e["threads"].append(t["id"])
+        save(data)
+        print(f"  [{e['label']}] 已加入這個串")
+    return 0
+
+
+def cmd_download(args):
+    import urllib.request
+    side = _side(args)
+    token = token_for(side)
+    channel = resolve_channel(args.thread)
+    check_channel(token, channel)
+    m = api(token, "GET", f"/channels/{channel}/messages/{args.message}")
+    out = FILES / channel
+    out.mkdir(parents=True, exist_ok=True)
+    for a in m.get("attachments") or []:
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", a.get("filename") or a["id"])
+        dest = out / f"{args.message}-{name}"
+        req = urllib.request.Request(a["url"], headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
+            f.write(r.read())
+        print(f"{dest}  SHA-256 {sha256_file(dest)}  ({a.get('size')} bytes)")
+    if not m.get("attachments"):
+        print("這則訊息沒有附件。")
+    return 0
+
+
+def cmd_react(args):
+    import urllib.parse
+    side = _side(args)
+    token = token_for(side)
+    channel = resolve_channel(args.thread)
+    check_channel(token, channel)
+    api(token, "PUT", f"/channels/{channel}/messages/{args.message}/reactions/{urllib.parse.quote(args.emoji)}/@me")
+    print("已加反應")
+    return 0
+
+
+# ---------------------------------------------------------------- waiting (hook)
+
+def read_event():
+    import threading
+    box = []
+    t = threading.Thread(target=lambda: box.append(sys.stdin.buffer.read()), daemon=True)
+    t.start()
+    t.join(5)
+    try:
+        ev = json.loads(box[0] or b"{}") if box else {}
+    except ValueError:
+        ev = {}
+    return ev if isinstance(ev, dict) else {}
+
+
+def host_pid():
+    """PID of the claude process above this script (skips shells and launchers)."""
+    if os.name != "nt":
+        return os.getppid()
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return 0
+    table = {}
+    e = Entry()
+    e.dwSize = ctypes.sizeof(Entry)
+    try:
+        ok = k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            table[e.th32ProcessID] = (e.th32ParentProcessID, e.szExeFile.lower())
+            ok = k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(snap)
+    pid, seen = os.getpid(), set()
+    while pid in table and pid not in seen:
+        seen.add(pid)
+        parent = table[pid][0]
+        if parent in table and table[parent][1] in ("claude.exe", "claude", "codex.exe", "codex"):
+            return parent
+        pid = parent
+    return 0
+
+
+class Host:
+    def __init__(self):
+        self.pid = host_pid()
+        self.handle = None
+        if os.name == "nt" and self.pid:
+            import ctypes
+            from ctypes import wintypes
+            self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            self.k32.OpenProcess.restype = wintypes.HANDLE
+            self.handle = self.k32.OpenProcess(0x00100000, False, self.pid)
+
+    def alive(self):
+        if not self.pid or not self.handle:
+            return True
+        return self.k32.WaitForSingleObject(self.handle, 0) == 0x102
+
+
+def try_lock(path):
+    import msvcrt
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a+")
+    try:
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        return f
+    except OSError:
+        f.close()
+        return None
+
+
+def inbox_path(sid):
+    return STATE / "inbox" / f"{sid}.jsonl"
+
+
+def take_inbox(sid):
+    p = inbox_path(sid)
+    takings = (list(p.parent.glob(f"{p.name}.*.taking")) + list(p.parent.glob(f"{p.name}.*.marking"))
+               if p.parent.exists() else [])  # left by a crash
+    if p.exists() and p.stat().st_size > 0:
+        taking = p.with_name(f"{p.name}.{os.getpid()}.taking")
+        try:
+            os.replace(p, taking)
+            takings.append(taking)
+        except OSError:
+            pass  # being appended right now: next loop
+    items = []
+    for t in takings:
+        try:
+            lines = t.read_text("utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                items.append(json.loads(line))
+            except ValueError:
+                pass
+        try:
+            t.unlink()
+        except OSError:
+            pass
+    return items
+
+
+def deliver(sid, item):
+    p = inbox_path(sid)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+
+def _msg_time(mid):
+    """When a message was sent, from its id (so counting does not depend on this computer's clock)."""
+    return ((int(mid) >> 22) + 1420070400000) / 1000.0
+
+
+def _claim(key):
+    """True only for the first caller on this computer (both sides share this folder)."""
+    d = STATE / "claims"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.close(os.open(str(d / key), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        return True
+    except FileExistsError:
+        return False
+    except OSError:
+        return True  # cannot tell: twice is better than never
+
+
+def _unclaim(key):
+    try:
+        (STATE / "claims" / key).unlink()
+    except OSError:
+        pass
+
+
+def _prune_claims():
+    stamp = STATE / "claims-pruned.json"
+    if time.time() - read_json(stamp, {}).get("t", 0) < 3600:
+        return
+    write_json(stamp, {"t": time.time()})
+    d = STATE / "claims"
+    for f in (d.iterdir() if d.exists() else []):
+        try:
+            if time.time() - f.stat().st_mtime > 2 * 86400:
+                f.unlink()
+        except OSError:
+            pass
+
+
+def _command(content):
+    """Which command a message is, or "": the whole message must be the command. The full-width ！
+    that Chinese input methods type counts too."""
+    text = (content or "").strip().replace("！", "!")
+    return text if text in COMMANDS else ""
+
+
+def handle_command(token, channel, msg, side="claude", ctl=None):
+    """JJ-only exact queries. Whichever side's poller sees one first answers it, once per computer.
+    Returns True if it is a command (commands never wake anyone)."""
+    cfg = config()
+    text = _command(msg.get("content"))
+    if str(msg.get("author", {}).get("id")) not in set(cfg.get("humans") or []) or not text:
+        return False
+    if text in CONTROL:
+        return True  # applied by the poll loop, which holds the pause state
+    if _msg_time(msg["id"]) < time.time() - 3600:
+        return True  # asked long ago (this computer was off or busy): a late answer only confuses
+    key = f"cmd-{msg['id']}"
+    if not _claim(key):
+        return True
+    try:
+        head = f"[{cfg.get('machine', '本機')}-系統]→[JJ]："
+        sessions = load()["sessions"]
+        machine = cfg.get("machine", "這台")
+        if text == "!名冊":
+            names = thread_names(token)
+            rows = [_call_line(s, True) + f"｜參加 {_where(s.get('threads'), names)}"
+                    + (f"｜負責：{s['note']}" if s.get("note") else "") for s in sessions]
+            reply = head + f"{machine} 登記的對話（要叫誰就在開頭打 @名字）：\n" + ("\n".join(rows) or "（沒有）")
+        elif text == "!串":
+            data = api(token, "GET", f"/guilds/{cfg['guild']}/threads/active")
+            rows = []
+            for t in (data or {}).get("threads", []):
+                if str(t.get("parent_id")) != cfg["main"]:
+                    continue
+                who = [f"@{s['label']}" for s in sessions if str(t["id"]) in (s.get("threads") or [])]
+                rows.append(f"- <#{t['id']}>：{machine} 參加的有 {'、'.join(who) or '（沒有）'}")
+            main_who = [f"@{s['label']}" for s in sessions if MAIN in (s.get("threads") or [])]
+            reply = (head + f"<#{cfg['main']}>：{machine} 參加的有 {'、'.join(main_who) or '（沒有）'}\n開著的討論串：\n"
+                     + ("\n".join(rows) or "（沒有）"))
+        elif text == "!誰":
+            here = MAIN if channel == cfg["main"] else channel
+            who = [_call_line(s, True) + (f"｜負責：{s['note']}" if s.get("note") else "")
+                   for s in sessions if here in (s.get("threads") or [])]
+            reply = (head + f"這裡 {machine} 有參加的對話：\n" + ("\n".join(who) or "（沒有）")
+                     + "\n沒參加的對話用 @名字 也叫得到。")
+        else:
+            reply = head + ("用法：開頭寫 @名字 就只叫醒那個對話，例如「@Claude 幫我看一下」；不寫 @ 就叫醒這個串裡有參加的對話。"
+                            "查詢：!名冊（每台登記了哪些對話、各參加哪些串）、!串（開著的串和誰在裡面）、!誰（這個串裡有誰）、!說明。"
+                            "開關：!停（所有電腦都不再用 AI 的訊息叫醒對話，你自己的訊息照常）、!繼續（恢復）。")
+    except Exception:
+        _unclaim(key)  # could not even work out the answer: let the other side (or a later poll) try
+        raise
+    body = {"content": reply[:1990], "allowed_mentions": {"parse": []}}
+    try:
+        api(token, "POST", f"/channels/{channel}/messages", body)
+    except Exception:
+        if ctl is None:
+            _unclaim(key)
+            raise
+        _keep_notice(ctl, channel, body)  # ours to answer: sent on the next poll
+    return True
+
+
+def _is_tag_role(r):
+    """A role that only exists to be mentioned: no permissions, mentionable, not a bot's own.
+    A real role that happens to share a tag's name is never taken for that tag."""
+    return bool(not r.get("managed") and not (r.get("tags") or {}).get("bot_id")
+                and str(r.get("permissions", "0")) == "0" and r.get("mentionable"))
+
+
+def _guild_roles(token, need=()):
+    """This server's roles, cached for an hour: {role id: {"name", "bot": bot id or "", "tag": bool}}.
+    A role id never seen before is looked up at once (it may be a tag role made a moment ago);
+    only an id that was just looked up and is not there is left alone for 20 seconds."""
+    cache = STATE / "role-bots.json"
+    data = read_json(cache, {})
+    now = time.time()
+    known = data.get("roles") if isinstance(data.get("roles"), dict) else None
+    asked = data.get("asked") or {}
+    new = [str(r) for r in need if known is not None and str(r) not in known and now - asked.get(str(r), 0) > 20]
+    if known is not None and now - data.get("t", 0) < 3600 and not new:
+        return known
+    cfg = config()
+    roles = api(token, "GET", f"/guilds/{cfg['guild']}/roles") or []
+    known = {str(r["id"]): {"name": r.get("name") or "", "bot": str((r.get("tags") or {}).get("bot_id") or ""),
+                            "tag": _is_tag_role(r)} for r in roles}
+    write_json(cache, {"t": now, "roles": known,
+                       "asked": {str(r): now for r in need if str(r) not in known}})
+    return known
+
+
+def role_bots(token):
+    """Managed (bot) role id -> bot user id."""
+    return {rid: r["bot"] for rid, r in _guild_roles(token).items() if r["bot"]}
+
+
+def sync_roles(side, force=False):
+    """Only where config says "manage_roles": "<this side>": keep one mentionable role per tag
+    registered on any computer, so JJ can pick a conversation from Discord's @ menu. A role is
+    only ever deleted if it was made here. Needs the bot to have Manage Roles; without it this
+    quietly does nothing (the reason is kept in state/roles-sync.json)."""
+    cfg = config()
+    if cfg.get("manage_roles") != side:
+        return
+    stamp = STATE / "roles-sync.json"
+    if not force and time.time() - read_json(stamp, {}).get("t", 0) < 120:
+        return
+    lock = try_lock(STATE / "roles.lock")
+    if lock is None:
+        return  # the poller and a command would otherwise both create a role, or lose each other's record
+    try:
+        _sync_roles_locked(side, cfg, stamp)
+    finally:
+        lock.close()
+
+
+def _sync_roles_locked(side, cfg, stamp):
+    made = dict(read_json(stamp, {}).get("made") or {})
+    try:
+        token = token_for(side)
+        wanted = {x for e in load()["sessions"] for x in [e.get("label"), *(e.get("aliases") or [])] if x}
+        wanted |= set(_labels_elsewhere(side, strict=True))
+        roles = api(token, "GET", f"/guilds/{cfg['guild']}/roles") or []
+        tags = {r.get("name") for r in roles if _is_tag_role(r)}
+        taken = {r.get("name") for r in roles} - tags  # a real role with that name: leave it alone
+        made = {rid: name for rid, name in made.items() if rid in {str(r["id"]) for r in roles}}
+        for name in sorted(wanted - tags - taken):
+            r = api(token, "POST", f"/guilds/{cfg['guild']}/roles",
+                    {"name": name, "mentionable": True, "permissions": "0"})
+            made[str(r["id"])] = name
+        for rid, name in list(made.items()):
+            if name not in wanted:
+                api(token, "DELETE", f"/guilds/{cfg['guild']}/roles/{rid}")
+                made.pop(rid)
+        write_json(stamp, {"t": time.time(), "made": made, "conflicts": sorted(wanted & taken)})
+        try:
+            (STATE / "role-bots.json").unlink()  # names changed: look them up afresh
+        except OSError:
+            pass
+    except RateLimited:
+        raise
+    except Exception as exc:
+        write_json(stamp, {"t": time.time(), "made": made, "error": str(exc)[:200]})
+
+
+def poll_once(side):
+    """Fetch new messages for every registered conversation of this side and fill their inboxes."""
+    cfg = config()
+    token = token_for(side)
+    own_bot = ((cfg.get("sides") or {}).get(side) or {}).get("bot_id", "")
+    allow = set(cfg.get("allow") or [])
+    sessions = [s for s in load()["sessions"] if s.get("side") == side]
+    if not token or not sessions:
+        return False
+    subs = {s["session"]: set(channels_for(s, cfg["main"])) for s in sessions}
+    channels = {cfg["main"]}
+    for c in subs.values():
+        channels |= c
+    active = None
+    try:  # explicit addresses reach a conversation in any thread under #ai-room
+        data = api(token, "GET", f"/guilds/{cfg['guild']}/threads/active")
+        active = {str(t["id"]) for t in (data or {}).get("threads", []) if str(t.get("parent_id")) == cfg["main"]}
+        channels |= active
+    except RateLimited:
+        raise
+    except Exception:
+        pass
+    if active is not None:
+        try:
+            if sync_threads(token, side, active):
+                sessions = [s for s in load()["sessions"] if s.get("side") == side]
+                subs = {s["session"]: set(channels_for(s, cfg["main"])) for s in sessions}
+                channels = {cfg["main"]} | active
+                for c in subs.values():
+                    channels |= c
+        except RateLimited:
+            raise
+        except Exception:
+            pass
+    try:  # the roster note follows the registry, and is refreshed every 30 minutes as a sign of life
+        pub = read_json(STATE / f"roster-pub-{side}.json", {}).get("t", 0)
+        if REGISTRY.stat().st_mtime > pub or time.time() - pub > 1800:
+            publish_roster(side)
+            write_json(STATE / f"roster-pub-{side}.json", {"t": time.time()})
+    except Exception:
+        pass
+    try:
+        _prune_claims()
+        # at once when a conversation on this computer joined or left (either side writes the roster)
+        sync_roles(side, force=REGISTRY.stat().st_mtime > read_json(STATE / "roles-sync.json", {}).get("t", 0))
+    except RateLimited:
+        raise
+    except Exception:
+        pass
+    cursor_file = STATE / f"poll-cursor-{side}.json"
+    cursors = read_json(cursor_file, {})
+    last_poll = float(cursors.get("__last_poll") or 0)
+    ctl_file = STATE / f"control-{side}.json"
+    ctl = read_json(ctl_file, {})
+    ctl_before = json.dumps(ctl, sort_keys=True)
+    activity = False
+    errors = {}
+    try:
+        _flush_notices(token, ctl)
+        if "cmd" not in ctl:
+            _bootstrap_control(token, cfg, channels, ctl)
+        batches, horizon, held = {}, None, False
+        for ch in sorted(channels):
+            try:
+                msgs, more = _fetch_channel(token, cfg, ch, cursors, last_poll)
+            except RateLimited:
+                raise
+            except Exception as exc:  # one bad channel must not stop the others or lose positions
+                errors[ch] = str(getattr(exc, "code", None) or str(exc)[:60])
+                held |= not _gone(exc)
+                continue
+            batches[ch] = msgs
+            if more and msgs:  # more is waiting there: go no further than its last message this time
+                horizon = min(horizon or int(msgs[-1]["id"]), int(msgs[-1]["id"]))
+        if held:
+            # A channel that cannot be read just now may hold a !停 that came before what the others
+            # have: deliver nothing until it reads again. After 5 minutes of that, go on without it.
+            if time.time() - float(cursors.setdefault("__held_since", time.time())) < 300:
+                return False
+        else:
+            cursors.pop("__held_since", None)
+        # All channels in the order things were really said, so a !停 holds back whatever came after
+        # it in any thread, and catching up after a break replays stop / continue faithfully.
+        events = sorted(((int(m["id"]), ch, _as_owner(m, cfg)) for ch, msgs in batches.items() for m in msgs),
+                        key=lambda e: e[0])
+        humans = set(cfg.get("humans") or [])
+        newest = max((mid for mid, ch, m in events if m is not None and (horizon is None or mid <= horizon)
+                      and str(m.get("author", {}).get("id")) in humans and _command(m.get("content")) in CONTROL),
+                     default=0)
+        for mid, ch, m in events:
+            if horizon is not None and mid > horizon:
+                break
+            cursors[ch] = str(mid)
+            if m is None:
+                continue  # a system notice, or a slash command answer we have no reason to trust
+            try:
+                activity |= _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl, newest)
+            except RateLimited:
+                raise
+            except Exception as exc:
+                errors[ch] = str(getattr(exc, "code", None) or str(exc)[:60])
+        cursors["__last_poll"] = time.time()
+        # a conversation on another computer said it joined or left: give it its @ menu entry now
+        if any(str(m.get("author", {}).get("id")) in allow - humans
+               and re.search(r"加入討論，名牌|離開討論。", m.get("content") or "")
+               for mid, ch, m in events if m is not None and (horizon is None or mid <= horizon)):
+            try:
+                sync_roles(side, force=True)
+            except RateLimited:
+                raise
+            except Exception:
+                pass
+    finally:
+        # the pause state first: if we die between the two writes, a message may be handled twice
+        # (harmless, the newest switch wins) but a !停 is never lost
+        if json.dumps(ctl, sort_keys=True) != ctl_before:
+            write_json(ctl_file, ctl)
+        write_json(cursor_file, cursors)
+        if errors:
+            write_json(STATE / f"poll-error-{side}.json", {"t": time.time(), "channels": errors})
+    if activity:
+        write_json(STATE / f"activity-{side}.json", {"t": time.time()})
+    return activity
+
+
+def sync_threads(token, side, active_ids, force=False):
+    """Threads someone follows that are no longer active: deleted (404) or closed (archived)
+    are removed from everyone's list on this computer, JJ is told once. Checked every 10 min."""
+    cfg = config()
+    stamp = STATE / f"sync-{side}.json"
+    if not force and time.time() - read_json(stamp, {}).get("t", 0) < 600:
+        return []
+    write_json(stamp, {"t": time.time()})
+    followed = {t for e in load()["sessions"] for t in (e.get("threads") or []) if t != MAIN}
+    gone = []
+    for t in sorted(followed - set(active_ids) - {str(cfg.get("roster_thread", ""))}):
+        try:
+            ch = api(token, "GET", f"/channels/{t}")
+            if (ch.get("thread_metadata") or {}).get("archived"):
+                gone.append((t, ch.get("name", t), "關閉"))
+        except RateLimited:
+            raise
+        except Exception as exc:
+            if "404" in str(exc) or "10003" in str(exc):
+                known_names = read_json(STATE / "thread-names.json", {}).get("names") or {}
+                gone.append((t, known_names.get(t, t), "刪除"))
+    if not gone:
+        return []
+    ids = {g[0] for g in gone}
+    with _RegistryLock():
+        data = load()
+        who = {}
+        for e in data["sessions"]:
+            left = [t for t in e.get("threads") or [] if t not in ids]
+            for t in set(e.get("threads") or []) & ids:
+                who.setdefault(t, []).append(e["label"])
+            e["threads"] = left
+        save(data)
+    cur = read_json(STATE / f"poll-cursor-{side}.json", {})
+    for t in ids:
+        cur.pop(t, None)
+    write_json(STATE / f"poll-cursor-{side}.json", cur)
+    lines = [f"- 「{name}」已{how}：{'、'.join('[' + x + ']' for x in who.get(t, [])) or '沒有人'} 已退出這個串"
+             for t, name, how in gone]
+    try:
+        api(token, "POST", f"/channels/{cfg['main']}/messages",
+            {"content": (f"[{cfg.get('machine', '本機')}-系統]→[JJ]：名冊已同步\n" + "\n".join(lines))[:1990],
+             "allowed_mentions": {"parse": []}})
+    except Exception:
+        pass
+    return gone
+
+
+def _snowflake_at(t):
+    return str(max(0, int(t * 1000) - 1420070400000) << 22)
+
+
+def _gone(exc):
+    """A channel that is deleted or closed to us, as opposed to one Discord cannot serve just now."""
+    return any(code in str(exc) for code in ("404", "403", "10003", "50001"))
+
+
+def _bootstrap_control(token, cfg, channels, ctl):
+    """First run of this side on this computer: a !停 JJ gave earlier must hold here as well, so
+    look back once (the last 100 messages of each channel) for his newest switch."""
+    humans = set(cfg.get("humans") or [])
+    newest, text = 0, ""
+    for ch in sorted(channels):
+        try:
+            msgs = api(token, "GET", f"/channels/{ch}/messages?limit=100")
+        except RateLimited:
+            raise
+        except Exception as exc:
+            if _gone(exc):
+                continue
+            raise  # cannot tell yet: this poll is given up and tried again
+        for m in (x for x in (_as_owner(raw, cfg) for raw in msgs or []) if x is not None):
+            if (m.get("type", 0) in (0, 19) and str(m.get("author", {}).get("id")) in humans
+                    and _command(m.get("content")) in CONTROL and int(m["id"]) > newest):
+                newest, text = int(m["id"]), _command(m.get("content"))
+    ctl["cmd"], ctl["stop"] = str(newest), text == "!停"
+
+
+def _as_owner(m, cfg):
+    """An ordinary message comes back unchanged. The answer of a slash command (type 20) comes
+    back re-authored as the person who invoked it, when that person is one of config "humans"
+    and the answering bot is one of config "relay_bots"; any other kind of message is None."""
+    kind = m.get("type", 0)
+    if kind in (0, 19):
+        return m
+    if kind != 20:
+        return None
+    meta = m.get("interaction_metadata") or m.get("interaction") or {}
+    user = meta.get("user") or {}
+    who = str(user.get("id") or "")
+    if (who in {str(h) for h in (cfg.get("humans") or [])}
+            and str(m.get("author", {}).get("id")) in {str(b) for b in (cfg.get("relay_bots") or [])}):
+        return {**m, "type": 0, "author": {"id": who, "username": user.get("username") or "JJ"}}
+    return None
+
+
+def _fetch_channel(token, cfg, ch, cursors, last_poll):
+    """New messages of one channel, oldest first, and whether still more are waiting."""
+    cur = cursors.get(ch)
+    if not cur:
+        if ch != cfg["main"] and last_poll:
+            # a thread first seen now: only messages since shortly before the last poll
+            cursors[ch] = max(ch, _snowflake_at(last_poll - 60), key=int)
+        else:
+            latest = api(token, "GET", f"/channels/{ch}/messages?limit=1")
+            cursors[ch] = latest[0]["id"] if latest else ch
+        return [], False
+    out, after = [], cur
+    for _ in range(5):
+        page = sorted(api(token, "GET", f"/channels/{ch}/messages?limit=50&after={after}") or [], key=lambda x: int(x["id"]))
+        out += page
+        if len(page) < 50:
+            return out, False
+        after = page[-1]["id"]
+    return out, True
+
+
+def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl, newest=0):
+    """Decide who one message wakes. Returns True if it counted as activity."""
+    if m.get("type", 0) not in (0, 19):  # system notices (thread created, pins, joins)
+        return False
+    author = str(m.get("author", {}).get("id"))
+    if allow and author not in allow:
+        return False
+    humans = set(cfg.get("humans") or [])
+    content = m.get("content") or ""
+    if author in humans and _command(content) in CONTROL:
+        _control(token, cfg, ch, m, sessions, ctl, newest)
+        return True
+    try:
+        if handle_command(token, ch, m, side, ctl):
+            return True
+    except Exception:
+        return True
+    sender, recipients = parse_header(content)
+    # only mentions written in the text count (a reply pings its author without that)
+    mentioned = set(re.findall(r"<@!?(\d{17,20})>", content))
+    tagged = set()  # roles named like a conversation's tag, picked from Discord's @ menu
+    role_ids = [str(r) for r in (m.get("mention_roles") or [])]
+    if role_ids:
+        try:
+            roles = _guild_roles(token, role_ids)
+        except RateLimited:
+            raise
+        except Exception:
+            roles = {}
+        mentioned |= {roles[r]["bot"] for r in role_ids if r in roles and roles[r]["bot"]}
+        tagged = {roles[r]["name"] for r in role_ids if r in roles and roles[r]["tag"]}
+        if not mentioned:
+            mentioned = {"role"}  # no bot among them
+    if recipients is None and mentioned:
+        by_tag = [s for s in sessions if tagged & {s.get("label"), *(s.get("aliases") or ())}]
+        if not by_tag and own_bot not in mentioned:
+            return True  # a role or a bot that is not ours
+        # A tag role: that conversation, wherever it is. Our bot: its conversations in this channel,
+        # or all of them if none follows it, so a mention always reaches someone.
+        via_bot = ([s for s in sessions if ch in subs[s["session"]]] or sessions) if own_bot in mentioned else []
+        targets = by_tag + [s for s in via_bot if s not in by_tag]
+    else:
+        known = {x for e in load()["sessions"] for x in [e.get("label"), *(e.get("aliases") or [])] if x}
+        targets = [s for s in sessions
+                   if wakes(content, author, own_bot, s["label"], ch in subs[s["session"]],
+                            s.get("aliases") or (), known)]
+    for s in targets:
+        if sender and sender in {s.get("label"), *(s.get("aliases") or ())}:
+            continue
+        shown = read_json(STATE / "read" / f"{s['session']}.json", {}).get(ch)
+        if isinstance(shown, list) and m["id"] in shown:
+            continue  # `read` has already shown it this very message: no second wake, not counted
+        if author not in humans and not _allow_ai(token, cfg, ctl, s, ch, m):
+            continue
+        deliver(s["session"], {"channel": ch, "main": ch == cfg["main"], "id": m["id"],
+                               "from": m.get("author", {}).get("username", "?"),
+                               "tag": sender or ""})
+    return True
+
+
+def _control(token, cfg, ch, m, sessions, ctl, newest=0):
+    """JJ's !停 / !繼續. The newest one wins, whichever order the two sides get to them in."""
+    text = _command(m.get("content"))
+    if int(m["id"]) > int(ctl.get("cmd") or 0):
+        ctl["cmd"], ctl["stop"] = m["id"], text == "!停"
+        if text == "!繼續":
+            paused, missed = ctl.get("paused") or {}, ctl.get("missed") or {}
+            for s in sessions:
+                sid = s["session"]
+                if sid not in paused and sid not in missed:
+                    continue
+                for mch, info in (missed.get(sid) or {}).items():  # one pointer per thread it missed
+                    deliver(sid, {"channel": mch, "main": mch == cfg["main"], "id": info["id"],
+                                  "from": "暫停期間的訊息", "tag": "", "n": info.get("n", 1),
+                                  "ids": info.get("ids") or [info["id"]], "resume_id": m["id"]})
+                deliver(sid, {"channel": ch, "main": ch == cfg["main"], "id": m["id"], "from": "JJ", "tag": ""})
+            ctl["paused"], ctl["missed"], ctl["wakes"], ctl["warned"] = {}, {}, {}, {}  # a fresh budget
+    if int(m["id"]) < newest:
+        return  # JJ has switched again since: only his newest switch is announced
+    if _msg_time(m["id"]) < time.time() - 3600 or not _claim(f"ctl-{m['id']}"):
+        return  # replayed after a break, or the other side already said it
+    body = ("已暫停：這台不再用 AI 的訊息叫醒任何對話，你自己的訊息照常會叫醒。正在跑的那一輪會跑完。打 !繼續 恢復。"
+            if text == "!停" else
+            "已恢復：這台的對話會再被 AI 的訊息叫醒；暫停期間有錯過訊息的對話，已請它們自己讀。")
+    note = {"content": f"[{cfg.get('machine', '本機')}-系統]→[JJ]：{body}", "allowed_mentions": {"parse": []}}
+    try:
+        api(token, "POST", f"/channels/{ch}/messages", note)
+    except Exception:
+        _keep_notice(ctl, ch, note)
+
+
+def _allow_ai(token, cfg, ctl, s, ch, m):
+    """May this AI-written message wake conversation `s`? Each conversation has its own budget, so
+    two AIs answering each other without end stop here instead of spending the quota. JJ's own
+    messages never come through here."""
+    sid, mid = s["session"], m["id"]
+
+    def missed():
+        slot = ctl.setdefault("missed", {}).setdefault(sid, {}).setdefault(ch, {"id": mid, "n": 0})
+        slot["id"], slot["n"] = mid, slot["n"] + 1
+        slot["ids"] = (slot.get("ids") or []) + [mid]  # which ones exactly, so reading them clears the pointer
+        slot["ids"] = slot["ids"][-200:]
+        return False
+
+    if ctl.get("stop") or sid in (ctl.get("paused") or {}):
+        return missed()
+    lim = {**LIMITS, **(cfg.get("limits") or {})}
+    ts = _msg_time(mid)
+    seen = [t for t in (ctl.setdefault("wakes", {}).get(sid) or []) if t > ts - 86400] + [ts]
+    ctl["wakes"][sid] = seen
+    # A message read late (this conversation was busy, or the computer was off) must still reach
+    # it, and a late batch is one wake, not a runaway: so the 30-minute rate only judges messages
+    # that are fresh. The daily numbers hold either way.
+    fresh = ts >= time.time() - 1800
+    recent = sum(1 for t in seen if t > ts - 1800)
+    why = (f"30 分鐘內收到第 {recent} 則 AI 的訊息，超過上限 {lim['per_30min']} 則" if fresh and recent > lim["per_30min"]
+           else f"一天內收到第 {len(seen)} 則 AI 的訊息，超過上限 {lim['day_pause']} 則" if len(seen) > lim["day_pause"] else "")
+    machine = cfg.get("machine", "這台")
+    if why:
+        ctl.setdefault("paused", {})[sid] = {"at": mid, "why": why}
+        _notice(token, cfg, ctl, ch, f"pause-{sid}-{mid}",
+                f"{machine} 的 @{s['label']}：{why}。這一則和之後 AI 的訊息先不叫醒它（之前的都已送達），"
+                "你自己的訊息照常會叫醒它。看過沒問題，在任何串打 !繼續 就恢復。")
+        return missed()
+    if len(seen) > lim["day_warn"] and ts - float((ctl.get("warned") or {}).get(sid, 0)) > 86400:
+        ctl.setdefault("warned", {})[sid] = ts
+        _notice(token, cfg, ctl, ch, f"warn-{sid}-{mid}",
+                f"提醒：{machine} 的 @{s['label']} 一天內已收到 {len(seen)} 則 AI 的訊息，過了提醒線 {lim['day_warn']} 則。"
+                f"都有送達、還沒暫停；超過 {lim['day_pause']} 則才會暫停。")
+    return True
+
+
+def _notice(token, cfg, ctl, channel, key, text):
+    """Tell JJ once, with a real @ so his phone rings. Kept for the next poll if Discord refuses now."""
+    if not _claim(key):
+        return
+    humans = [str(h) for h in (cfg.get("humans") or [])]
+    body = {"content": (f"[{cfg.get('machine', '本機')}-系統]→[JJ]：{text} " + " ".join(f"<@{h}>" for h in humans))[:1990],
+            "allowed_mentions": {"parse": [], "users": humans}}
+    try:
+        api(token, "POST", f"/channels/{channel}/messages", body)
+    except Exception:
+        _keep_notice(ctl, channel, body)
+
+
+def _keep_notice(ctl, channel, body):
+    ctl.setdefault("notices", []).append({"channel": channel, "body": body, "t": time.time()})
+
+
+def _flush_notices(token, ctl):
+    """Things we owe JJ that Discord refused: tried again each poll for an hour."""
+    if not ctl.get("notices"):
+        return
+    left = []
+    for n in ctl["notices"]:
+        try:
+            api(token, "POST", f"/channels/{n['channel']}/messages", n["body"])
+        except Exception as exc:
+            if not _gone(exc) and time.time() - float(n.get("t", 0)) < 3600:
+                left.append(n)  # the thread is still there: later
+    ctl["notices"] = left
+
+
+def interval(side):
+    last = read_json(STATE / f"activity-{side}.json", {}).get("t", 0)
+    idle = time.time() - last
+    return 4.0 if idle < 600 else 15.0 if idle < 3600 else 30.0
+
+
+def summary(items):
+    by = {}
+    for it in items:
+        by.setdefault(it["channel"], []).append(it)
+    parts = []
+    for ch, its in by.items():
+        who = "、".join(sorted({(f"{i['from']}/[{i['tag']}]" if i.get("tag") else i["from"]) for i in its}))
+        where = "主頻道" if its[0].get("main") else "討論串"
+        parts.append(f"{where} {ch}：{sum(int(i.get('n', 1)) for i in its)} 則（來自 {who}）")
+    tool = f"python {Path(__file__).as_posix()}"
+    return ("[Discord 喚醒] 有給你的新訊息：" + "；".join(parts) + "。"
+            f"請用 `{tool} read --thread <上面的編號>` 讀，回覆用 `{tool} send \"內容\" --to <名牌> --thread <編號>`；"
+            "Discord 上的人看不到這個對話，要讓對方知道的都要送出去。只是收到、沒有新內容就不用回，直接結束本輪。\n")
+
+
+def cmd_wait(args):
+    event = read_event()
+    side = args.side or "claude"
+    sid = str(event.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID") or "")
+    if not sid or not find(side, sid):
+        return 0  # not in the roster: never waits
+    token = uuid.uuid4().hex
+    owner = STATE / "waiters" / f"{sid}.json"
+    write_json(owner, {"token": token, "pid": os.getpid(), "started": time.time()})
+    host = Host()
+    lock, next_try, next_poll = None, 0.0, 0.0
+    deadline = time.time() + args.lifetime
+    try:
+        while time.time() < deadline:
+          try:
+            if read_json(owner, {}).get("token") != token or not host.alive():
+                return 0
+            items = take_inbox(sid)
+            if items:
+                sys.stderr.write(summary(items))
+                return WAKE
+            now = time.time()
+            if lock is None and now >= next_try:
+                lock = try_lock(STATE / f"poller-{side}.lock")
+                next_try = now + 5
+            if lock is not None and now >= next_poll:
+                try:
+                    poll_once(side)
+                    next_poll = time.time() + interval(side)
+                except RateLimited as rl:
+                    next_poll = time.time() + max(rl.wait, 4.0)
+                except Exception:
+                    next_poll = time.time() + 30.0
+                continue
+            time.sleep(1.0 if lock is not None else 2.0)
+          except Exception:
+            time.sleep(5.0)  # unexpected error: keep waiting rather than die silently
+        return 0
+    finally:
+        if lock is not None:
+            lock.close()
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+    class _Parser(argparse.ArgumentParser):
+        def error(self, message):  # exit 2 would wake the session from a hook
+            self.print_usage(sys.stderr)
+            sys.stderr.write(f"ai_room.py: {message}\n")
+            sys.exit(1)
+
+    ap = _Parser(description="Discord AI room on this computer")
+    sub = ap.add_subparsers(dest="action", required=True, parser_class=_Parser)
+    for name in ("register", "join", "part", "leave", "list"):
+        p = sub.add_parser(name)
+        p.add_argument("--side", choices=["claude", "codex"])
+        p.add_argument("--session")
+        p.add_argument("--label")
+        p.add_argument("--threads", default="")
+        p.add_argument("--note", default="")
+    p = sub.add_parser("read"); p.add_argument("--thread", default=MAIN); p.add_argument("--limit", type=int, default=20)
+    p = sub.add_parser("send"); p.add_argument("text"); p.add_argument("--to", default="")
+    p.add_argument("--thread", default=MAIN); p.add_argument("--file", nargs="*"); p.add_argument("--reply")
+    p.add_argument("--as", dest="as_label"); p.add_argument("--raw", action="store_true")
+    p.add_argument("--ping", action="store_true", help="@JJ so his phone rings: decision needed or stuck")
+    sub.add_parser("threads")
+    sub.add_parser("who")
+    sub.add_parser("sync")
+    sub.add_parser("roles")
+    p = sub.add_parser("join-room"); p.add_argument("--label"); p.add_argument("--threads", default="")
+    p.add_argument("--new-thread", dest="new_thread", action="append", help="open a new thread with this name and join it")
+    p.add_argument("--note", default=""); p.add_argument("--session"); p.add_argument("--quiet", action="store_true")
+    p = sub.add_parser("leave-room"); p.add_argument("--session"); p.add_argument("--quiet", action="store_true")
+    p = sub.add_parser("new-thread"); p.add_argument("--name", required=True); p.add_argument("--from", dest="from_msg")
+    p = sub.add_parser("download"); p.add_argument("--thread", required=True); p.add_argument("--message", required=True)
+    p = sub.add_parser("react"); p.add_argument("--thread", default=MAIN); p.add_argument("--message", required=True)
+    p.add_argument("--emoji", default="✅")
+    p = sub.add_parser("wait"); p.add_argument("--side", choices=["claude", "codex"], default="claude")
+    p.add_argument("--lifetime", type=float, default=604000)  # Claude asyncRewake; Codex passes its own
+    for p in sub.choices.values():
+        if not any(a.dest == "side" for a in p._actions):
+            p.add_argument("--side", choices=["claude", "codex"])
+    args = ap.parse_args()
+    a = args.action
+    if a in ("register", "join", "part", "leave", "list"):
+        return cmd_roster(args)
+    return {"read": cmd_read, "send": cmd_send, "threads": cmd_threads, "new-thread": cmd_new_thread,
+            "join-room": cmd_join_room, "leave-room": cmd_leave_room, "who": cmd_who, "sync": cmd_sync,
+            "download": cmd_download, "react": cmd_react, "wait": cmd_wait, "roles": cmd_roles}[a](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,31 @@
+{
+  "description": "Discord #ai-room 已登記 Codex 對話的事件等待及取消等待",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__CMD_EXE__ /d /c call \"__AI_ROOM_DIR__/codex_hook.cmd\" wait \"__PYTHON_EXE__\" 604800",
+            "commandWindows": "__CMD_EXE__ /d /c call \"__AI_ROOM_DIR__/codex_hook.cmd\" wait \"__PYTHON_EXE__\" 604800",
+            "timeout": 605400,
+            "statusMessage": "等待本對話的 Discord 訊息（閒置 7 天時結束）"
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__CMD_EXE__ /d /c call \"__AI_ROOM_DIR__/codex_hook.cmd\" interrupt \"__PYTHON_EXE__\"",
+            "commandWindows": "__CMD_EXE__ /d /c call \"__AI_ROOM_DIR__/codex_hook.cmd\" interrupt \"__PYTHON_EXE__\"",
+            "timeout": 3,
+            "statusMessage": "取消此回合的 Discord 等待"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "guildName": "<伺服器名稱>",
+  "guildId": "<伺服器編號>",
+  "channelName": "ai-room",
+  "channelId": "<私人討論頻道編號>",
+  "expectedBotId": "<本機 Codex Bot 編號>",
+  "wakeAllowFrom": [
+    "<擁有者帳號編號>",
+    "<協作者或其他 Bot 的帳號編號>"
+  ]
+}
