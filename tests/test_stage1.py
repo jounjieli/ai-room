@@ -432,7 +432,11 @@ msgs[T1].append(msg(idat(now, 4005), CX, "[Codex]→[Claude]：held while stoppe
 a.poll_once("claude")
 got = ids(a.take_inbox(S1))
 check("/叫 through the helper reaches the conversation even while stopped, like JJ's own words", idat(now, 4004) in got and idat(now, 4005) not in got)
-msgs[MAIN].append(slash(idat(now, 4006), CL, "!繼續"))
+msgs[T4].append(slash(idat(now, 4007), CL, f"[JJ]→[Claude]：<@{CX}> 這段只是內容"))
+a.poll_once("claude"); a.poll_once("codex"); a.poll_once("codex")
+check("/叫 in header form: only the named conversation, a bot mentioned in the text is not addressed",
+      any(i["channel"] == T4 for i in a.take_inbox(S1)) and not any(i["channel"] == T4 for i in a.take_inbox(S2)))
+msgs[MAIN].append(slash(idat(now, 4010), CL, "!繼續"))
 a.poll_once("claude")
 check("/繼續 through the helper resumes", ctl().get("stop") is False and any(i.get("n") for i in a.take_inbox(S1)))
 import contextlib, io

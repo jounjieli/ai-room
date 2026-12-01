@@ -250,7 +250,7 @@ def choices(token, cfg, typed):
 
 def act(token, cfg, app, name, options):
     """What to post for /叫 /停 /繼續: (message data, None) or (None, why not)."""
-    if str(app) not in {str(b) for b in (room.config().get("relay_bots") or [])}:
+    if str(app) not in {str(b) for b in (cfg.get("relay_bots") or [])}:
         return None, "這台還沒設定讓各台接受斜線指令代發的訊息（config.json 的 relay_bots）。請先用文字指令。"
     if name in SWITCHES:
         return {"content": SWITCHES[name], "allowed_mentions": {"parse": []}}, None
@@ -261,10 +261,8 @@ def act(token, cfg, app, name, options):
         return None, f"名冊上沒有「{label}」。打 /名冊 看有哪些對話。"
     if not text:
         return None, "內容是空的。"
-    role = _tags(token).get(label)
-    if role:  # a real role mention: only that conversation, on whichever computer it lives
-        return {"content": f"<@&{role}> {text}"[:1990], "allowed_mentions": {"parse": [], "roles": [role]}}, None
-    # no role for this tag: the header form names exactly one recipient, whatever the text says
+    # The header form names exactly one recipient. Whatever the text contains (another tag, a bot
+    # or role mention) is only text: every poller routes a headed message by its header alone.
     return {"content": f"[JJ]→[{label}]：{text}"[:1990], "allowed_mentions": {"parse": []}}, None
 
 
@@ -291,12 +289,21 @@ def handle(token, cfg, app, it):
     seconds), then replace it with the real answer, shown only to the person who asked.
     A command that acts: one ordinary message in the channel."""
     try:
-        cfg = room.config() or cfg  # who is trusted is read afresh every time, not once at start
+        base = f"/interactions/{it['id']}/{it['token']}/callback"
+        cfg = room.config()  # who is trusted is read afresh for every command, and used for all of it
+        if not cfg.get("guild") or not cfg.get("main") or not cfg.get("humans"):
+            # cannot tell who is trusted right now: answer nobody rather than go by what was true at start
+            if it.get("type") == 4:
+                room.api(token, "POST", base, {"type": 8, "data": {"choices": []}})
+            elif it.get("type") == 2:
+                room.api(token, "POST", base, {"type": 4, "data": {
+                    "content": "這台的設定現在讀不到，沒辦法確認誰可以用，先不回答。", "flags": EPHEMERAL}})
+            log("refused: config unreadable")
+            return
         data = it.get("data") or {}
         name = data.get("name", "")
         options = {o.get("name"): o.get("value") for o in (data.get("options") or [])}
         user = str(((it.get("member") or {}).get("user") or it.get("user") or {}).get("id", ""))
-        base = f"/interactions/{it['id']}/{it['token']}/callback"
         allowed = user in {str(h) for h in (cfg.get("humans") or [])}
         if it.get("type") == 4:  # he is typing the target of /叫
             typed = next((o.get("value") for o in (data.get("options") or []) if o.get("focused")), "")
