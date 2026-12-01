@@ -41,7 +41,8 @@ check("--check on an empty computer changes nothing", rc == 0 and not inst.ROOM.
 rc, out = run("--side", "codex")
 files = [dest for _, dest in inst.plan("codex")]
 check("install puts every file in place, identical", rc == 0 and all(d.exists() for d in files)
-      and not inst.differing("codex") and "已更新 4 個檔案" in out)
+      and not inst.differing("codex") and f"已更新 {len(files)} 個檔案" in out
+      and (inst.ROOM / "ai_room_check.py").exists())
 check("version is recorded for that side only", record()["sides"]["codex"]["version"] == VERSION and "claude" not in record()["sides"])
 check("hooks.json missing: said so, never created", "讀不到" in out and not (inst.CODEX / "hooks.json").exists()
       and record()["sides"]["codex"]["hooks_match"] is False)
@@ -87,6 +88,28 @@ bridge.write_text("old bridge", "utf-8")
 rc, out = run("--side", "claude")
 check("updating one side says the other still has old files, and records only its own",
       rc == 0 and "codex 那一邊還有 1 個檔" in out and record()["sides"]["claude"]["version"] == VERSION)
+check("Claude settings.json missing: said so, never created", "讀不到" in out and "settings.json" in out
+      and not (inst.CLAUDE / "settings.json").exists())
+check("no collector running is said plainly", "常駐收件：這一邊現在沒有在跑" in out)
+(inst.CLAUDE / "settings.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
+    {"type": "command", "command": "[ -f C:/x/.ai-room/ai_room.py ] && py C:/x/.ai-room/ai_room.py wait --side claude"}]}]}}), "utf-8")
+rc, out = run("--side", "claude", "--check")
+check("only the waiter hook there: the look between steps is reported missing", "還沒有：PostToolUse" in out and "Stop（" not in out)
+hook_template = (REPO / "claude" / "settings-hook.json").read_text("utf-8")
+(inst.CLAUDE / "settings.json").write_text(hook_template.replace("__AI_ROOM_DIR__", "C:/x/.ai-room").replace("__PYTHON_EXE__", "C:/py/python.exe"), "utf-8")
+before = (inst.CLAUDE / "settings.json").read_bytes()
+rc, out = run("--side", "claude", "--check")
+check("a settings.json made from this template is recognised, and left alone", "兩個掛勾都在" in out and (inst.CLAUDE / "settings.json").read_bytes() == before)
+if os.name == "nt":
+    import msvcrt
+    (inst.ROOM / "state").mkdir(parents=True, exist_ok=True)
+    held = open(inst.ROOM / "state" / "receiver-claude.lock", "a+")
+    msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
+    rc, out = run("--side", "claude", "--check")
+    check("a running collector is seen", "常駐收件：這一邊有在跑" in out)
+    held.close()
+    rc, out = run("--side", "claude", "--check")
+    check("and its absence too", "常駐收件：這一邊現在沒有在跑" in out)
 
 tmp = home / "repo"
 shutil.copytree(REPO, tmp, ignore=shutil.ignore_patterns(".git", "__pycache__"))

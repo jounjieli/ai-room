@@ -139,4 +139,17 @@ invoke("叫", {"對象": ""}, user=OTHER, kind=4)
 check("someone else gets no suggestions", sent[0][2]["data"]["choices"] == [])
 invoke("停", user=OTHER)
 check("someone else cannot switch anything", sent[0][2]["data"].get("flags") == 64 and "只有 JJ" in sent[0][2]["data"]["content"])
+
+# a message was sent somewhere in the server: this computer's collectors are told to look now
+def poked(side):
+    f = home / "state" / f"poke-{side}"
+    return f.stat().st_mtime if f.exists() else 0
+
+
+mgr.dispatch("tok", cfg, CL, "MESSAGE_CREATE", {"guild_id": "999", "channel_id": MAIN, "content": "x"})
+check("a message in another server tells nobody", poked("claude") == 0 and poked("codex") == 0)
+mgr.dispatch("tok", cfg, CL, "MESSAGE_CREATE", {"guild_id": "1", "channel_id": T1})
+check("a message in this server pokes both collectors", poked("claude") > 0 and poked("codex") > 0)
+mgr.dispatch("tok", cfg, CL, "TYPING_START", {"guild_id": "1"})
+check("the connection asks for message events without their text", mgr.GUILD_MESSAGES == 512)
 print("ALL OK" if ok else "SOME FAILED")

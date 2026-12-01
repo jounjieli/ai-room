@@ -29,6 +29,9 @@ SESSION = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 LABEL = re.compile(r"[\w.-]{1,40}")
 CHANNEL_PATH = re.compile(r"/channels/([0-9]{17,20})")
 MESSAGE_PATH = re.compile(r"/channels/([0-9]{17,20})/messages(?:/[0-9]{17,20}|\?[^/]*)?")
+REACTION_PATH = re.compile(
+    r"/channels/([0-9]{17,20})/messages/[0-9]{17,20}/reactions/(?:%E2%8F%B3|%F0%9F%91%80)/@me"
+)
 
 shared_config = room.config
 discord_api = room.api
@@ -127,8 +130,12 @@ def check_channel(token, channel):
 def scoped_api(token, method, path, body=None, files=None):
     message = MESSAGE_PATH.fullmatch(path)
     channel = CHANNEL_PATH.fullmatch(path)
-    if message:
-        check_channel(token, message.group(1))
+    reaction = (
+        REACTION_PATH.fullmatch(path)
+        if method in ("PUT", "DELETE") and body is None and files is None else None
+    )
+    if message or reaction:
+        check_channel(token, (message or reaction).group(1))
     elif method == "GET" and channel:
         return channel_details(token, channel.group(1))
     elif method == "POST" and path == f"/channels/{config()['main']}/threads":
@@ -158,6 +165,12 @@ def label(value):
     return value
 
 
+def cli_command():
+    cli = Path(__file__).resolve().as_posix()
+    python = Path(sys.executable).as_posix()
+    return f'& "{python}" -B "{cli}"'
+
+
 def room_summary(items):
     new, missed = Counter(), Counter()
     for item in items:
@@ -176,9 +189,7 @@ def room_summary(items):
         parts.append(f"{channel} 有 " + "、".join(counts))
     if not parts:
         return ""
-    cli = Path(__file__).resolve().as_posix()
-    python = Path(sys.executable).as_posix()
-    command = f'& "{python}" -B "{cli}"'
+    command = cli_command()
     return (
         "[Discord 喚醒] " + "、".join(parts) + f"。請用 {command} read --thread <編號> 讀取。\n"
         "Discord 上的人看不到這個對話，要讓對方知道的都要送出去。只是收到就不用回。\n"
@@ -256,6 +267,63 @@ def pending_items(sid, notified):
         if position > notified.get(key, 0):
             items[key, position] = normalized
     return list(items.values())
+
+
+def check_context(items):
+    owner, agent, missed = Counter(), Counter(), Counter()
+    for item in items:
+        channel = item["channel"]
+        if "n" in item:
+            missed[channel] += item["n"]
+        elif item.get("human") is True:
+            owner[channel] += 1
+        else:
+            agent[channel] += 1
+    lines = ["[Discord 收件匣]"]
+    for counts, source, when in (
+        (owner, "擁有者訊息", "請現在讀取，核對身分後依任務調整。"),
+        (agent, "AI 訊息", "手上這段工作完成後再讀取。"),
+        (missed, "待補讀", "手上這段工作完成後再讀取。"),
+    ):
+        if counts:
+            places = "、".join(f"{channel} 有 {count} 則" for channel, count in sorted(counts.items()))
+            lines.append(f"{source}在 {places}。{when}")
+    lines.append(f"請用 {cli_command()} read --thread <編號> 讀取。")
+    return "\n".join(lines)
+
+
+def check(args):
+    event = registered_event(args)
+    if not event or not event.get("turn_id"):
+        return 0
+
+    sid, turn = event["session_id"], str(event["turn_id"])
+    if not room.inbox_path(sid).is_file():
+        return 0
+
+    marker = room.STATE / "codex-checks" / f"{sid}.json"
+    lock = room.try_lock(marker.with_suffix(".lock"))
+    if lock is None:
+        return 0
+
+    with lock:
+        record = room.read_json(marker, {})
+        seen = {tuple(pair) for pair in record["seen"]} if record.get("turn_id") == turn else set()
+        # A Stop notification can resume the same turn. Its messages were already announced.
+        window = room.read_json(room.STATE / "codex-windows" / f"{sid}.json", {})
+        notified = window["notified"] if window.get("turn_id") == turn else {}
+        items = [item for item in pending_items(sid, notified) if notice_position(item) not in seen]
+        if not items:
+            return 0
+        context = check_context(items)
+        seen.update(notice_position(item) for item in items)
+        room.write_json(marker, {"turn_id": turn, "seen": sorted(seen)})
+
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PostToolUse",
+        "additionalContext": context,
+    }}, ensure_ascii=True))
+    return 0
 
 
 def wait(args):
@@ -518,11 +586,12 @@ class CommandParser(argparse.ArgumentParser):
 
 
 def main():
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stderr.reconfigure(encoding="utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            stream.reconfigure(encoding="utf-8")
     parser = CommandParser(description="Discord #ai-room commands for the current Codex chat")
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("identity", "list", "leave", "who", "threads", "sync"):
+    for action in ("identity", "list", "leave", "who", "threads", "sync", "serve"):
         commands.add_parser(action)
     command = commands.add_parser("join-room")
     command.add_argument("--label")
@@ -555,13 +624,19 @@ def main():
     command = commands.add_parser("wait")
     command.add_argument("--bound-thread", help=argparse.SUPPRESS)
     command.add_argument("--lifetime", type=float, default=MAX_IDLE_SECONDS)
-    command = commands.add_parser("interrupt")
-    command.add_argument("--bound-thread", help=argparse.SUPPRESS)
+    for action in ("interrupt", "check"):
+        command = commands.add_parser(action)
+        command.add_argument("--bound-thread", help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.side = SIDE
     args.session = session_id(os.environ.get("CODEX_THREAD_ID"))
 
+    if args.action == "check":
+        return check(args)
+
     bind_room()
+    if args.action == "serve":
+        return room.cmd_serve(args)
     if args.action == "wait":
         return wait(args)
     if args.action == "interrupt":

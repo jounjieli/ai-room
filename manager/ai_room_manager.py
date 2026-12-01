@@ -8,15 +8,22 @@ What it adds:
     /名冊 /串 /誰 /等我 /說明 look things up (shown to him only);
     /叫 /停 /繼續 say something for him: the answer is an ordinary message in the channel, which
     Discord marks with who invoked the command. Every computer's poller accepts such a message
-    as his own when this bot is listed in its config "relay_bots".
+    as his own when this bot is listed in its config "relay_bots";
+  * mail for this computer's Claude conversations is collected here, all the time (ai_room.serve:
+    the very code an idle conversation's waiter runs, so the rules and limits are the same). A
+    conversation in the middle of a turn then finds its mail at its next step instead of at the
+    end of the turn, and the writer sees ⏳ on his message even when every conversation is busy.
+    The gateway tells this program the moment something is said in the server (not what), so
+    collecting starts within a second or two instead of at the next interval.
 
-What it never does: wake a conversation by itself, register one, or decide anything. Waking, the
-roster and the limits stay with each computer's own poller (ai_room.py). If this program is not
-running, slash commands say "the application did not respond" and everything else works as
-before (text commands like ！名冊, @ tags).
+What it never does: register a conversation, or decide anything. The roster and the limits stay
+with each computer (ai_room.py). If this program is not running, slash commands say "the
+application did not respond", idle conversations collect mail themselves as before, and text
+commands like ！名冊 and @ tags keep working.
 
 It holds one outbound gateway connection (no listening port). The token is read the same way the
-poller reads it and is never printed or logged. Only command names are logged, never messages.
+poller reads it and is never printed or logged. Only command names are logged, never messages:
+of a message event only the server it belongs to is looked at.
 
     pythonw ai_room_manager.py          run (does nothing if one is already running)
     python  ai_room_manager.py --check  print what /名冊 would say and exit (no connection)
@@ -32,6 +39,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ai_room as room  # noqa: E402
 
 SIDE = "claude"
+POKE = ("claude", "codex")  # this computer's collectors, told to look now when something is said
+GUILD_MESSAGES = 1 << 9  # that a message was sent in the server; its text needs another intent we do not ask for
 GATEWAY = "wss://gateway.discord.gg/?v=10&encoding=json"
 EPHEMERAL = 64
 COMMANDS = [
@@ -339,14 +348,25 @@ def handle(token, cfg, app, it):
 
 # ---------------------------------------------------------------- the connection
 
+def dispatch(token, cfg, app, kind, data):
+    """One event from the gateway."""
+    if kind == "INTERACTION_CREATE":
+        threading.Thread(target=handle, args=(token, cfg, app, data), daemon=True).start()
+    elif kind == "MESSAGE_CREATE":
+        if str((data or {}).get("guild_id") or "") == str(cfg.get("guild")):
+            for side in POKE:
+                room.poke(side)
+
+
 def session(token, cfg, app):
-    """One gateway connection, until it drops. No intents: we only need interactions."""
+    """One gateway connection, until it drops. Interactions, and the bare fact that a message was
+    sent (so mail is collected at once)."""
     import websocket
     ws = websocket.create_connection(GATEWAY, timeout=30)
     try:
         interval = json.loads(ws.recv())["d"]["heartbeat_interval"] / 1000.0
         ws.send(json.dumps({"op": 2, "d": {
-            "token": token, "intents": 0,
+            "token": token, "intents": GUILD_MESSAGES,
             "properties": {"os": "windows", "browser": "ai-room", "device": "ai-room"},
             "presence": {"status": "online", "afk": False, "since": None,
                          "activities": [{"name": "#ai-room 的名冊與指令", "type": 3}]}}}))
@@ -376,8 +396,8 @@ def session(token, cfg, app):
                 raise RuntimeError(f"gateway asked for a new connection (op {op})")
             elif op == 0 and msg.get("t") == "READY":
                 log("online")
-            elif op == 0 and msg.get("t") == "INTERACTION_CREATE":
-                threading.Thread(target=handle, args=(token, cfg, app, msg["d"]), daemon=True).start()
+            elif op == 0:
+                dispatch(token, cfg, app, msg.get("t"), msg.get("d"))
     finally:
         try:
             ws.close()
@@ -402,6 +422,10 @@ def main():
     if lock is None:
         return 0  # one is already running
     log("starting")
+    # mail for this computer's Claude conversations, whether or not any of them is idle; if another
+    # collector already has this side, stand by and take over when it goes
+    threading.Thread(target=room.serve, args=(SIDE,), kwargs={"standby": True, "log": log},
+                     daemon=True, name="collector").start()
     try:
         register(token, app, cfg)
     except Exception as exc:

@@ -266,6 +266,98 @@ class HooksCheck(unittest.TestCase):
         next_turn = self.run_hook("wait", self.event(turn="next-turn"), "--lifetime", "0.15")
         self.assertEqual((next_turn.returncode, next_turn.stdout, next_turn.stderr), (0, "", ""))
 
+
+    def test_active_check_is_offline_scoped_and_deduplicated(self):
+        credential = self.root / "unexpected-preflight"
+        poller = self.root / "unexpected-poll"
+        env = {
+            **self.env,
+            "AI_ROOM_TEST_CREDENTIAL_FAILURE_MARKER": str(credential),
+            "AI_ROOM_TEST_POLLER_MARKER": str(poller),
+        }
+        newer = "500000000000000003"
+        rows = [
+            {"channel": CHANNEL, "id": newer, "human": True, "from": "owner display name"},
+            {"channel": OTHER_CHANNEL, "id": MID, "human": "true", "content": "external text"},
+        ]
+        self.inbox(*rows)
+        event = self.event(hook_event_name="PostToolUse", tool_name="Bash")
+        for rejected in (
+            self.run_hook("check", self.event(sid=OTHER), env=env),
+            self.run_hook("check", self.event(sid=OTHER), env={**env, "CODEX_THREAD_ID": OTHER}),
+            self.run_hook("check", event, env=env, bound=OTHER),
+        ):
+            self.assertEqual((rejected.returncode, rejected.stdout, rejected.stderr), (0, "", ""))
+        self.assertFalse((self.root / "state" / "codex-checks").exists())
+
+        first = self.run_hook("check", event, env=env)
+        self.assertEqual((first.returncode, first.stderr), (0, ""))
+        output = json.loads(first.stdout)
+        self.assertEqual(set(output), {"hookSpecificOutput"})
+        hook = output["hookSpecificOutput"]
+        self.assertEqual(hook["hookEventName"], "PostToolUse")
+        context = hook["additionalContext"]
+        self.assertIn(f"擁有者訊息在 {CHANNEL} 有 1 則。請現在讀取", context)
+        self.assertIn(f"AI 訊息在 {OTHER_CHANNEL} 有 1 則。手上這段工作完成後再讀取", context)
+        self.assertNotIn("owner display name", context)
+        self.assertNotIn("external text", context)
+
+        repeated = self.run_hook("check", event, env=env)
+        self.assertEqual((repeated.returncode, repeated.stdout, repeated.stderr), (0, "", ""))
+        # A late-arriving older message still needs its own notification.
+        self.inbox(*rows, {"channel": CHANNEL, "id": MID, "human": True})
+        box_before = self.box.read_bytes()
+        late = self.run_hook("check", event, env=env)
+        self.assertEqual((late.returncode, late.stderr), (0, ""))
+        context = json.loads(late.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(f"擁有者訊息在 {CHANNEL} 有 1 則", context)
+        self.assertNotIn(OTHER_CHANNEL, context)
+        self.assertEqual(self.box.read_bytes(), box_before)
+        self.assertFalse(self.window.exists())
+        self.assertFalse(self.owner.exists())
+        self.assertFalse(credential.exists())
+        self.assertFalse(poller.exists())
+
+    def test_active_check_runs_through_windows_template_without_repeating_stop(self):
+        hook_dir = self.root / "installed room"
+        hook_dir.mkdir()
+        for name in ("codex_hook.cmd", "ai_room_codex.py"):
+            shutil.copyfile(CODEX / name, hook_dir / name)
+        template = json.loads((CODEX / "hooks.template.json").read_text("utf-8"))
+        command = template["hooks"]["PostToolUse"][0]["hooks"][0]["commandWindows"]
+        cmd = (Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe").as_posix()
+        command = (command.replace("__CMD_EXE__", cmd)
+                   .replace("__AI_ROOM_DIR__", hook_dir.as_posix())
+                   .replace("__PYTHON_EXE__", Path(PY).as_posix()))
+        window = {"turn_id": "test-turn", "expires": time.time() + WINDOW,
+                  "notified": {CHANNEL: int(MID)}}
+        self.put(self.window, window)
+        self.inbox({"channel": CHANNEL, "id": MID},
+                   {"channel": OTHER_CHANNEL, "id": MID, "human": True})
+        powershell = Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        argv = [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
+        result = subprocess.run(argv, input=self.event(hook_event_name="PostToolUse"),
+                                cwd=REPO, env=self.env, text=True, encoding="utf-8",
+                                capture_output=True, timeout=4)
+
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(OTHER_CHANNEL, context)
+        self.assertNotIn(CHANNEL, context)
+        self.assertEqual(json.loads(self.window.read_text("utf-8")), window)
+
+        without_env_thread = subprocess.run(argv, input=self.event(turn="no-env", hook_event_name="PostToolUse"),
+                                            cwd=REPO, env={**self.env, "CODEX_THREAD_ID": ""},
+                                            text=True, encoding="utf-8", capture_output=True, timeout=4)
+        self.assertEqual((without_env_thread.returncode, without_env_thread.stderr), (0, ""))
+        self.assertIn(OTHER_CHANNEL, json.loads(without_env_thread.stdout)["hookSpecificOutput"]["additionalContext"])
+
+        self.box.unlink()
+        (hook_dir / "ai_room_codex.py").write_text("raise RuntimeError('Python should not be started')\n", "utf-8")
+        empty = subprocess.run(argv, input=self.event(hook_event_name="PostToolUse"),
+                               cwd=REPO, env=self.env, text=True, encoding="utf-8", capture_output=True, timeout=4)
+        self.assertEqual((empty.returncode, empty.stdout, empty.stderr), (0, "", ""))
+
     def test_argument_error_and_missing_runner_cannot_continue(self):
         failed = subprocess.run([PY,"-B",str(CODEX/"ai_room_codex.py"),"wait","--lifetime","bad"],cwd=REPO,env=self.env,
                                 text=True,encoding="utf-8",capture_output=True,timeout=4)

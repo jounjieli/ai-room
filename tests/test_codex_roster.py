@@ -100,6 +100,60 @@ class RosterCheck(unittest.TestCase):
         self.assertFalse(room.wakes("@Codex-產品 請檢查", "human", BOT, "Codex", known=names))
         self.assertTrue(room.wakes("@Codex-產品 請檢查", "human", BOT, "Codex-產品", known=names))
 
+
+    def test_reactions_allow_only_queue_and_read_on_scoped_channels(self):
+        token = "fixture.test.credential"
+        mid = "500000000000000001"
+        prefix = f"/channels/{TASK}/messages/{mid}/reactions"
+        queued = f"{prefix}/%E2%8F%B3/@me"
+        outside = queued.replace(f"/channels/{TASK}/", f"/channels/{FOREIGN}/")
+
+        def check_channel(_token, channel):
+            if channel == FOREIGN:
+                raise ValueError("outside configured channel")
+
+        with contextlib.ExitStack() as ctx:
+            ctx.enter_context(patch.object(bridge, "config", return_value={"guild": GUILD, "main": MAIN}))
+            check = ctx.enter_context(patch.object(bridge, "check_channel", side_effect=check_channel))
+            api = ctx.enter_context(patch.object(bridge, "discord_api"))
+            for emoji in ("%E2%8F%B3", "%F0%9F%91%80"):
+                for method in ("PUT", "DELETE"):
+                    path = f"{prefix}/{emoji}/@me"
+                    bridge.scoped_api(token, method, path)
+                    check.assert_called_with(token, TASK)
+                    api.assert_called_with(token, method, path, None, None)
+            api.reset_mock()
+            for method, path in (
+                ("GET", queued),
+                ("POST", queued),
+                ("PUT", f"{prefix}/%E2%9C%85/@me"),
+                ("DELETE", f"{prefix}/%E2%8F%B3/{PEER_BOT}"),
+                ("PUT", f"{queued}?other=true"),
+            ):
+                with self.subTest(method=method, path=path), self.assertRaises(ValueError):
+                    bridge.scoped_api(token, method, path)
+            with self.assertRaisesRegex(ValueError, "outside configured channel"):
+                bridge.scoped_api(token, "PUT", outside)
+            api.assert_not_called()
+
+    def test_serve_runs_under_pythonw_without_a_codex_thread(self):
+        with contextlib.ExitStack() as ctx:
+            ctx.enter_context(patch.object(sys, "argv", ["ai_room_codex.py", "serve"]))
+            ctx.enter_context(patch.dict(os.environ, {"CODEX_THREAD_ID": ""}))
+            ctx.enter_context(patch.object(sys, "stdout", None))
+            ctx.enter_context(patch.object(sys, "stderr", None))
+            bind = ctx.enter_context(patch.object(bridge, "bind_room"))
+            serve = ctx.enter_context(patch.object(room, "cmd_serve", create=True))
+
+            def run_receiver(args):
+                bind.assert_called_once_with()
+                self.assertEqual((args.side, args.session), ("codex", ""))
+                return 0
+
+            serve.side_effect = run_receiver
+            self.assertEqual(bridge.main(), 0)
+            serve.assert_called_once()
+
     def test_new_commands_reuse_the_core_and_stay_in_the_private_ai_room(self):
         children = {
             ROSTER: {"id": ROSTER, "name": "名冊", "parent_id": MAIN, "guild_id": GUILD, "type": 11},

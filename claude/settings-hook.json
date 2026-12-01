@@ -11,6 +11,25 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__PYTHON_EXE__",
+            "args": [
+              "-I",
+              "-S",
+              "-B",
+              "-c",
+              "import os, runpy, sys\nif os.path.exists(sys.argv[1]):\n    runpy.run_path(sys.argv[1], run_name='__main__')",
+              "__AI_ROOM_DIR__/ai_room_check.py"
+            ],
+            "timeout": 10
+          }
+        ]
+      }
     ]
   }
 }

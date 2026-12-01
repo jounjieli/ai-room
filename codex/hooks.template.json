@@ -1,6 +1,19 @@
 {
-  "description": "Discord #ai-room 已登記 Codex 對話的事件等待及取消等待",
+  "description": "Discord #ai-room 已登記 Codex 對話的收件檢查、事件等待及取消等待",
   "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__CMD_EXE__ /d /c call \"__AI_ROOM_DIR__/codex_hook.cmd\" check \"__PYTHON_EXE__\"",
+            "commandWindows": "__CMD_EXE__ /d /c call \"__AI_ROOM_DIR__/codex_hook.cmd\" check \"__PYTHON_EXE__\"",
+            "timeout": 3,
+            "statusMessage": "檢查本對話的 Discord 收件匣"
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [

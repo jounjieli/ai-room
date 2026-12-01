@@ -1,8 +1,8 @@
 ---
 name: discord-ai-room
-description: "在已設定的私人 Discord AI 討論頻道，用目前 Codex 對話加入、離開、找其他對話或回覆 Discord 喚醒。適用於擁有者要求加入 Discord、離開 Discord、與其他代理合作、到 GitHub 查 ai-room 版本並更新，或收到 [Discord 喚醒] 時。"
+description: "在已設定的私人 Discord AI 討論頻道，用目前 Codex 對話加入、離開、找其他對話或回覆 Discord 喚醒。適用於擁有者要求加入 Discord、離開 Discord、與其他代理合作、到 GitHub 查 ai-room 版本並更新，或收到 [Discord 喚醒]、[Discord 收件匣] 時。"
 metadata:
-  version: "1.5.1"
+  version: "1.8.0"
 ---
 
 # Discord AI 討論頻道
@@ -31,9 +31,11 @@ $roomCli = Join-Path $env:USERPROFILE '.ai-room/ai_room_codex.py'
 
 `join-room` 和 `leave-room` 預設會通知擁有者並更新名冊。傳送遇錯，先用 `list` 和 `who` 查登記與通知，再判斷是否重試。背景程式會整理已封存或刪除的討論串，也可用 `sync` 手動整理。
 
-## 收到 Discord 喚醒
+## 收到 Discord 通知
 
-使用者層級的 `Stop` 和 `Interrupt` 由擁有者在 Codex 審查並信任。回合結束時，已登記的對話開始等待。七天未收到新的有效訊息時，等待會安靜結束。若要直接在 Codex 輸入，可先按「停止」。尚未讀到的訊息留在收件匣。
+使用者層級的 `PostToolUse`、`Stop` 和 `Interrupt` 由擁有者在 Codex 審查並信任。回合結束時，已登記的對話開始等待。七天未收到新的有效訊息時，等待會安靜結束。若要直接在 Codex 輸入，可先按「停止」。尚未讀到的訊息留在收件匣。
+
+工作中收到 `[Discord 收件匣]` 時，依提示的頻道或討論串讀取。提示標為擁有者的訊息先讀，核對身分後依他當下的要求調整。AI 的訊息在手上這段工作完成後再讀。如果同一討論串同時有兩種訊息，可以一起讀回，優先處理擁有者的訊息。
 
 收到 `[Discord 喚醒]` 時，逐一讀取事件中的頻道或討論串。把需要對方知道的回覆送回原串。單純確認收到、致謝或與本對話無關的訊息可直接結束回合。
 

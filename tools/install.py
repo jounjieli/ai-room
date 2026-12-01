@@ -10,7 +10,8 @@ What it never touches: config.json, registry.json, local.md, state/, tokens, hoo
 
 It also says whether this computer's Codex hooks.json still matches the hook template of this
 version. It never edits hooks.json: that, and asking JJ to trust the changed hook, stay manual
-(README, "更新掛勾").
+(README, "更新掛勾"). For the Claude side it says whether settings.json has the two hooks of this
+version, and for either side whether an always-on collector is running. Both are only reported.
 
 Either every file is replaced or none is: if one cannot be written, the ones already replaced are
 put back from the backup. The installed version is recorded per side, because Claude and Codex
@@ -47,7 +48,7 @@ def sha(p):
 
 def plan(side, with_manager=False):
     """[(file in the repository, where it is installed)]"""
-    out = [("core/ai_room.py", ROOM / "ai_room.py")]
+    out = [("core/ai_room.py", ROOM / "ai_room.py"), ("core/ai_room_check.py", ROOM / "ai_room_check.py")]
     if side == "codex":
         out += [("codex/ai_room_codex.py", ROOM / "ai_room_codex.py"),
                 ("codex/codex_hook.cmd", ROOM / "codex_hook.cmd"),
@@ -107,6 +108,42 @@ def hooks_state():
     if wrong:
         return False, "這台的 hooks.json 跟這一版的範本不一樣：" + "、".join(sorted(set(wrong))) + "。"
     return True, "這台的 hooks.json 跟這一版的範本一致。"
+
+
+def claude_hooks_state():
+    """(both there, what to tell the reader) for the two Claude Code hooks of this version in this
+    computer's settings.json: the waiter (Stop) and the look between steps (PostToolUse)."""
+    path = CLAUDE / "settings.json"
+    try:
+        mine = json.loads(path.read_text("utf-8-sig")).get("hooks") or {}
+    except (OSError, ValueError, AttributeError):
+        return False, f"讀不到 {path}，沒辦法確認掛勾。"
+
+    def has(event, needle):
+        return any(needle in json.dumps(h, ensure_ascii=False)
+                   for g in (mine.get(event) or []) if isinstance(g, dict) for h in g.get("hooks", []))
+
+    missing = [name for name, there in (("Stop（閒著時等訊息）", has("Stop", "ai_room.py")),
+                                       ("PostToolUse（工作中每個步驟後看收件匣）", has("PostToolUse", "ai_room_check.py")))
+               if not there]
+    if missing:
+        return False, "這台 Claude 的 settings.json 還沒有：" + "、".join(missing) + "。照 claude/settings-hook.json 加（README「更新掛勾」）。"
+    return True, "這台 Claude 的 settings.json 兩個掛勾都在。"
+
+
+def collector_running(side):
+    """Is an always-on collector alive for this side? (It holds this lock while it lives.)"""
+    path = ROOM / "state" / f"receiver-{side}.lock"
+    if os.name != "nt" or not path.exists():
+        return False
+    import msvcrt
+    try:
+        with open(path, "a+") as f:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        return False
+    except OSError:
+        return True
 
 
 def commit():
@@ -199,6 +236,10 @@ def main(argv=None):
         hooks_ok, hooks_text = hooks_state()
         print("掛勾：" + hooks_text + ("" if hooks_ok else
               "裝完程式後請照 README 的「更新掛勾」做，並請 JJ 到 Codex「設定 → 掛勾」重新信任。這個工具不會改 hooks.json。"))
+    else:
+        print("掛勾：" + claude_hooks_state()[1] + "這個工具不會改 settings.json。")
+    print("常駐收件：" + ("這一邊有在跑。" if collector_running(args.side) else
+                      "這一邊現在沒有在跑。沒有它，忙碌中的對話要等那一輪結束才收得到訊息，訊息上也不會有 ⏳（README「常駐收件」）。"))
 
     if args.check:
         print(f"要更新的檔案：{len(todo)} 個。這次只比對，沒有改任何東西。" if todo else "程式都是最新的，不用更新。")

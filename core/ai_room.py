@@ -61,6 +61,8 @@ UA = "DiscordBot (local-ai-room, 1.0)"
 CONTROL = ("!停", "!繼續")
 COMMANDS = ("!名冊", "!串", "!誰", "!說明") + CONTROL
 LIMITS = {"per_30min": 40, "day_warn": 300, "day_pause": 600}  # AI messages that wake one conversation
+QUEUED, SEEN = "⏳", "👀"  # on a message: waiting in a conversation's inbox / shown to it by `read`
+REMIND_IDLE, REMIND_BUSY = 20, 600  # an unread notice is repeated once: when the turn ends / while still working
 
 _HEADER = re.compile(r"^\s*[\[［]([^\]］]{1,40})[\]］]\s*(?:→|->|➡)\s*[\[［]([^\]］]{1,200})[\]］]")
 _AT = re.compile(r"^\s*((?:[@＠][^\s@＠：:，,。！？!?、；;]{1,40}[\s，,]*)+)")
@@ -625,7 +627,7 @@ def cmd_read(args):
     check_channel(token, channel)
     msgs = api(token, "GET", f"/channels/{channel}/messages?limit={max(1, min(100, args.limit))}")
     if msgs:
-        _mark_read(_session_quiet(args), channel, [m["id"] for m in msgs])
+        _mark_read(_session_quiet(args), channel, [m["id"] for m in msgs], side)
     cfg = config()
     for m in reversed(msgs):
         author = m.get("author", {})
@@ -645,13 +647,25 @@ def _session_quiet(args=None):
         or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
 
 
-def _mark_read(sid, channel, ids):
+def _mark_read(sid, channel, ids, side=None):
     """`ids`: the messages this conversation has just been shown by `read`. They are dropped from
     its queued wake items, and remembered, because the poller may only reach them later. Only
     these exact messages: an earlier one that `read --limit 1` did not show is still unread."""
     ids = {str(i) for i in ids or []}
     if not sid or not ids:
         return
+    _forget_notified(sid, channel, ids)
+    if side:  # whoever collects mail for this side turns the hourglass into eyes on its next round
+        try:
+            acks = STATE / f"acks-{side}.jsonl"
+            acks.parent.mkdir(parents=True, exist_ok=True)
+            if acks.exists() and acks.stat().st_size > 512 * 1024:
+                acks.unlink()  # nobody has collected for a long time: these marks no longer matter
+            with open(acks, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"sid": sid, "ch": channel, "ids": sorted(ids, key=int)}) + "\n")
+            poke(side)  # look now: 👀 should not wait for the next interval
+        except (OSError, ValueError):
+            pass
     marks_file = STATE / "read" / f"{sid}.json"
     marks = read_json(marks_file, {})
     seen = marks.get(channel)
@@ -930,6 +944,164 @@ def deliver(sid, item):
         f.write(json.dumps(item, ensure_ascii=False) + "\n")
 
 
+# -- ⏳ / 👀 on the message itself, so its writer can see it arrived and when it was read ----------
+# Only the process that collects mail for a side (it holds poller-<side>.lock) writes marks-<side>.json
+# and talks to Discord about reactions. `read` only appends to acks-<side>.jsonl.
+
+def _mark_queued(marks, ch, mid, sid):
+    if marks is None:
+        return
+    e = marks.setdefault(str(mid), {"ch": ch, "waiting": [], "t": time.time()})
+    if sid not in e["waiting"]:
+        e["waiting"].append(sid)
+
+
+def _mark_seen(marks, ch, mid):
+    """Read before it was ever queued (the conversation was looking at the thread): 👀 straight away."""
+    if marks is not None:
+        marks.setdefault(str(mid), {"ch": ch, "waiting": [], "t": time.time()})
+
+
+def _fold_acks(side, marks):
+    """What `read` has shown since the last round: those conversations no longer wait for it."""
+    p = STATE / f"acks-{side}.jsonl"
+    takings = list(p.parent.glob(f"{p.name}.*.taking")) if p.parent.exists() else []  # left by a crash
+    if p.exists() and p.stat().st_size > 0:
+        taking = p.with_name(f"{p.name}.{os.getpid()}.taking")
+        try:
+            os.replace(p, taking)
+            takings.append(taking)
+        except OSError:
+            pass  # being appended right now: next round
+    for t in takings:
+        try:
+            lines = t.read_text("utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                ack = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(ack, dict):
+                continue
+            for mid in ack.get("ids") or []:
+                e = marks.get(str(mid))
+                if e and e.get("ch") == ack.get("ch") and ack.get("sid") in e.get("waiting", []):
+                    e["waiting"].remove(ack["sid"])
+        try:
+            t.unlink()
+        except OSError:
+            pass
+
+
+def _flush_marks(token, marks, budget=8):
+    """Put ⏳ on what is waiting, turn it into 👀 once every conversation it waited for has read it.
+    A few per round, never in the way of delivering: a mark that cannot be set is dropped."""
+    import urllib.parse
+
+    def react(method, ch, mid, emoji):
+        api(token, method, f"/channels/{ch}/messages/{mid}/reactions/{urllib.parse.quote(emoji)}/@me")
+
+    done = 0
+    for mid in sorted(marks, key=int):
+        e = marks[mid]
+        if time.time() - float(e.get("t", 0)) > 2 * 86400:
+            del marks[mid]
+            continue
+        waiting = bool(e.get("waiting"))
+        if waiting and e.get("queued"):
+            continue  # ⏳ is on, nobody has read it yet
+        if done >= budget:
+            break
+        if done:
+            time.sleep(0.3)  # reactions have a tight rate of their own
+        done += 1
+        try:
+            if waiting:
+                react("PUT", e["ch"], mid, QUEUED)
+                e["queued"] = True
+                continue
+            if e.get("queued"):
+                react("DELETE", e["ch"], mid, QUEUED)
+                e["queued"] = False
+            react("PUT", e["ch"], mid, SEEN)
+            del marks[mid]
+        except RateLimited:
+            break  # the rest next round
+        except Exception as exc:
+            e["fail"] = int(e.get("fail", 0)) + 1
+            if _gone(exc) or e["fail"] >= 3:
+                del marks[mid]  # message deleted, reactions not allowed, or Discord keeps refusing
+
+
+# -- notices a conversation was given but has not acted on --------------------------------------
+
+def _notified_path(sid):
+    return STATE / "notified" / f"{sid}.json"
+
+
+def _note_notified(sid, items):
+    """Remember which messages this conversation has been told about, until `read` shows them."""
+    plain = [it for it in items if "n" not in it and it.get("id")]
+    if not plain:
+        return
+    p = _notified_path(sid)
+    data = read_json(p, {})
+    now = time.time()
+    for it in plain:
+        key = f"{it['channel']}:{it['id']}"
+        old = data.get(key) or {}
+        data[key] = {"channel": it["channel"], "id": str(it["id"]), "main": bool(it.get("main")),
+                     "from": it.get("from", "?"), "tag": it.get("tag", ""), "human": bool(it.get("human")),
+                     "t": old.get("t", now), "again": bool(old.get("again") or it.get("again"))}
+    for key in [k for k, v in data.items() if now - float(v.get("t", 0)) > 86400]:
+        del data[key]
+    write_json(p, data)
+
+
+def _forget_notified(sid, channel, ids):
+    p = _notified_path(sid)
+    if not p.exists():
+        return
+    data = read_json(p, {})
+    left = {k: v for k, v in data.items() if not (v.get("channel") == channel and str(v.get("id")) in ids)}
+    if len(left) == len(data):
+        return
+    try:
+        if left:
+            write_json(p, left)
+        else:
+            p.unlink()
+    except OSError:
+        pass
+
+
+def _unread_notices(sid, older_than):
+    """Notices given at least `older_than` seconds ago, still not read and not yet repeated. They
+    are marked as repeated here: one reminder each, never a loop."""
+    p = _notified_path(sid)
+    if not p.exists():
+        return []
+    data = read_json(p, {})
+    now = time.time()
+    due = [v for v in data.values() if not v.get("again") and now - float(v.get("t", 0)) >= older_than]
+    if due:
+        for v in due:
+            v["again"] = True
+        write_json(p, data)
+    return [dict(v) for v in due]
+
+
+def _worked_since(sid, t):
+    """Has this conversation finished a step since `t`? ai_room_check.py touches this file after
+    every step of a conversation that has a waiter."""
+    try:
+        return (STATE / "busy" / sid).stat().st_mtime > t
+    except OSError:
+        return False
+
+
 def _msg_time(mid):
     """When a message was sent, from its id (so counting does not depend on this computer's clock)."""
     return ((int(mid) >> 22) + 1420070400000) / 1000.0
@@ -1171,6 +1343,9 @@ def poll_once(side):
     ctl_file = STATE / f"control-{side}.json"
     ctl = read_json(ctl_file, {})
     ctl_before = json.dumps(ctl, sort_keys=True)
+    marks_file = STATE / f"marks-{side}.json"
+    marks = read_json(marks_file, {})
+    marks_before = json.dumps(marks, sort_keys=True)
     activity = False
     errors = {}
     try:
@@ -1212,7 +1387,8 @@ def poll_once(side):
             if m is None:
                 continue  # a system notice, or a slash command answer we have no reason to trust
             try:
-                activity |= _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl, newest)
+                activity |= _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl, newest,
+                                            marks)
             except RateLimited:
                 raise
             except Exception as exc:
@@ -1228,11 +1404,21 @@ def poll_once(side):
                 raise
             except Exception:
                 pass
+        if cfg.get("marks", True):  # "marks": false in config.json turns ⏳ / 👀 off on this computer
+            try:
+                _fold_acks(side, marks)
+                _flush_marks(token, marks)
+            except Exception:
+                pass
+        else:
+            marks.clear()
     finally:
         # the pause state first: if we die between the two writes, a message may be handled twice
         # (harmless, the newest switch wins) but a !停 is never lost
         if json.dumps(ctl, sort_keys=True) != ctl_before:
             write_json(ctl_file, ctl)
+        if json.dumps(marks, sort_keys=True) != marks_before:
+            write_json(marks_file, marks)
         write_json(cursor_file, cursors)
         if errors:
             write_json(STATE / f"poll-error-{side}.json", {"t": time.time(), "channels": errors})
@@ -1358,7 +1544,7 @@ def _fetch_channel(token, cfg, ch, cursors, last_poll):
     return out, True
 
 
-def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl, newest=0):
+def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl, newest=0, marks=None):
     """Decide who one message wakes. Returns True if it counted as activity."""
     if m.get("type", 0) not in (0, 19):  # system notices (thread created, pins, joins)
         return False
@@ -1409,12 +1595,14 @@ def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl
             continue
         shown = read_json(STATE / "read" / f"{s['session']}.json", {}).get(ch)
         if isinstance(shown, list) and m["id"] in shown:
+            _mark_seen(marks, ch, m["id"])
             continue  # `read` has already shown it this very message: no second wake, not counted
         if author not in humans and not _allow_ai(token, cfg, ctl, s, ch, m):
             continue
         deliver(s["session"], {"channel": ch, "main": ch == cfg["main"], "id": m["id"],
                                "from": m.get("author", {}).get("username", "?"),
-                               "tag": sender or ""})
+                               "tag": sender or "", "human": author in humans})
+        _mark_queued(marks, ch, m["id"], s["session"])
     return True
 
 
@@ -1433,7 +1621,8 @@ def _control(token, cfg, ch, m, sessions, ctl, newest=0):
                     deliver(sid, {"channel": mch, "main": mch == cfg["main"], "id": info["id"],
                                   "from": "暫停期間的訊息", "tag": "", "n": info.get("n", 1),
                                   "ids": info.get("ids") or [info["id"]], "resume_id": m["id"]})
-                deliver(sid, {"channel": ch, "main": ch == cfg["main"], "id": m["id"], "from": "JJ", "tag": ""})
+                deliver(sid, {"channel": ch, "main": ch == cfg["main"], "id": m["id"], "from": "JJ", "tag": "",
+                              "human": True})
             ctl["paused"], ctl["missed"], ctl["wakes"], ctl["warned"] = {}, {}, {}, {}  # a fresh budget
     if int(m["id"]) < newest:
         return  # JJ has switched again since: only his newest switch is announced
@@ -1527,19 +1716,43 @@ def interval(side):
     return 4.0 if idle < 600 else 15.0 if idle < 3600 else 30.0
 
 
-def summary(items):
+def _who(item):
+    """Who a notice says a message is from. Nothing its writer typed is repeated here except a
+    name that could be a tag: the notice is read as an instruction, the message is not."""
+    if "n" in item:
+        return "暫停期間的訊息"
+    if item.get("human"):
+        return "擁有者本人"
+    tag = str(item.get("tag") or "")
+    if tag and len(tag) <= 40 and not _LABEL_BAD.search(tag):
+        return f"AI [{tag}]"
+    return "AI"
+
+
+def _notice_parts(items):
     by = {}
     for it in items:
         by.setdefault(it["channel"], []).append(it)
     parts = []
     for ch, its in by.items():
-        who = "、".join(sorted({(f"{i['from']}/[{i['tag']}]" if i.get("tag") else i["from"]) for i in its}))
+        who = "、".join(sorted({_who(i) for i in its}))
         where = "主頻道" if its[0].get("main") else "討論串"
-        parts.append(f"{where} {ch}：{sum(int(i.get('n', 1)) for i in its)} 則（來自 {who}）")
+        again = sum(1 for i in its if i.get("again"))
+        late = f"，其中 {again} 則之前通知過、你還沒讀" if again else ""
+        parts.append(f"{where} {ch}：{sum(int(i.get('n', 1)) for i in its)} 則（來自 {who}{late}）")
+    return "；".join(parts)
+
+
+def summary(items, busy=False):
     tool = f"python {Path(__file__).as_posix()}"
-    return ("[Discord 喚醒] 有給你的新訊息：" + "；".join(parts) + "。"
-            f"請用 `{tool} read --thread <上面的編號>` 讀，回覆用 `{tool} send \"內容\" --to <名牌> --thread <編號>`；"
-            "Discord 上的人看不到這個對話，要讓對方知道的都要送出去。只是收到、沒有新內容就不用回，直接結束本輪。\n")
+    how = (f"讀：`{tool} read --thread <上面的編號>`；回覆：`{tool} send \"內容\" --to <名牌> --thread <編號>`。"
+           "Discord 上的人看不到這個對話，要讓對方知道的都要送出去。")
+    if busy:  # given between two steps of a turn that is still running
+        return ("[Discord 收件] 你工作到一半，收到給你的訊息：" + _notice_parts(items) + "。"
+                "擁有者本人的：現在就讀，照他的話調整手上的工作。AI 的：先記著，手上這一段做完再讀，不用為它中斷；"
+                "到回合結束還沒讀會再提醒一次。" + how)
+    return ("[Discord 喚醒] 有給你的新訊息：" + _notice_parts(items) + "。" + how +
+            "只是收到、沒有新內容就不用回，直接結束本輪。\n")
 
 
 def cmd_wait(args):
@@ -1550,23 +1763,40 @@ def cmd_wait(args):
         return 0  # not in the roster: never waits
     token = uuid.uuid4().hex
     owner = STATE / "waiters" / f"{sid}.json"
-    write_json(owner, {"token": token, "pid": os.getpid(), "started": time.time()})
+    started = time.time()
+    write_json(owner, {"token": token, "pid": os.getpid(), "started": started})
     host = Host()
-    lock, next_try, next_poll = None, 0.0, 0.0
+    lock, next_try, next_poll, next_remind = None, 0.0, 0.0, 0.0
     deadline = time.time() + args.lifetime
+    remind = getattr(args, "remind", side == "claude")  # Codex keeps its own record of what it was told
     try:
         while time.time() < deadline:
           try:
             if read_json(owner, {}).get("token") != token or not host.alive():
                 return 0
+            if remind and time.time() >= next_remind:
+                # The turn is over and something it was told about is still unread: say it once
+                # more. Not from a waiter that outlived its turn: if the conversation has worked
+                # since we started, it is busy again and the end of that turn will bring a new waiter.
+                next_remind = time.time() + 5
+                if not _worked_since(sid, started):
+                    for it in _unread_notices(sid, REMIND_IDLE):
+                        deliver(sid, it)
             items = take_inbox(sid)
             if items:
+                if remind:
+                    _note_notified(sid, items)
                 sys.stderr.write(summary(items))
                 return WAKE
             now = time.time()
-            if lock is None and now >= next_try:
-                lock = try_lock(STATE / f"poller-{side}.lock")
+            if now >= next_try:
                 next_try = now + 5
+                if receiver_alive(side):  # the always-on collector fills the inboxes: only watch ours
+                    if lock is not None:
+                        lock.close()
+                        lock = None
+                elif lock is None:
+                    lock = try_lock(STATE / f"poller-{side}.lock")
             if lock is not None and now >= next_poll:
                 try:
                     poll_once(side)
@@ -1583,6 +1813,129 @@ def cmd_wait(args):
     finally:
         if lock is not None:
             lock.close()
+
+
+# ---------------------------------------------------------------- always-on collector
+
+def receiver_alive(side):
+    """Is an always-on collector running for this side on this computer? It holds this lock for
+    as long as it lives; Windows lets go of it the moment the process dies."""
+    f = try_lock(STATE / f"receiver-{side}.lock")
+    if f is None:
+        return True
+    f.close()
+    return False
+
+
+def _poked(side, seen):
+    """Something that hears about new messages at once (the helper's gateway connection) touched
+    the poke file: collect now instead of at the next interval."""
+    try:
+        t = (STATE / f"poke-{side}").stat().st_mtime
+    except OSError:
+        return False
+    if t > seen[0]:
+        seen[0] = t
+        return True
+    return False
+
+
+def poke(side):
+    try:
+        p = STATE / f"poke-{side}"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(str(time.time()), "ascii")
+    except OSError:
+        pass
+
+
+def serve(side, standby=False, stop=None, log=None):
+    """Collect mail for every conversation of this side, whether or not any of them is idle.
+    Without this, mail is only collected by an idle conversation's waiter, so when all of them are
+    busy nothing arrives until one finishes its turn. One per side and computer: a second one
+    leaves (or, with `standby`, takes over when the first is gone). Returns 0 when it leaves."""
+    def say(text):
+        try:
+            if log is not None:
+                log(text)
+        except Exception:
+            pass  # a log that cannot be written must not stop the collecting
+
+    alive, lock, next_poll, tries, seen, last = None, None, 0.0, 0, [time.time()], 0.0
+    try:
+        while not (stop is not None and stop.is_set()):
+            try:
+                if alive is None:
+                    alive = try_lock(STATE / f"receiver-{side}.lock")
+                    if alive is None:
+                        tries += 1  # a waiter looking whether we live holds it for an instant: try again
+                        if not standby and tries >= 5:
+                            say(f"collector for {side}: another one is already running")
+                            return 0
+                        time.sleep(1.0 if tries < 5 else 5.0)
+                        continue
+                    say(f"collector for {side} started")
+                if lock is None:
+                    lock = try_lock(STATE / f"poller-{side}.lock")
+                    if lock is None:  # a waiter still collects (it lets go within seconds of seeing us)
+                        time.sleep(2.0)
+                        continue
+                now = time.time()
+                if now >= next_poll or (now - last >= 2.0 and _poked(side, seen)):
+                    _poked(side, seen)  # this round answers every request made before it
+                    last = now
+                    try:
+                        poll_once(side)
+                        next_poll = time.time() + interval(side)
+                    except RateLimited as rl:
+                        next_poll = time.time() + max(rl.wait, 4.0)
+                    except Exception as exc:
+                        say(f"collector for {side}: {type(exc).__name__}: {str(exc)[:120]}")
+                        next_poll = time.time() + 30.0
+                time.sleep(1.0)
+            except Exception:
+                time.sleep(5.0)  # never die silently: this is what keeps mail arriving
+        return 0
+    finally:
+        for f in (lock, alive):
+            if f is not None:
+                f.close()
+
+
+def collector_log(side):
+    """Where a collector started on its own says what happened to it (it has no window)."""
+    def log(text):
+        p = STATE / f"collector-{side}.log"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.exists() and p.stat().st_size > 200_000:
+            p.replace(p.with_suffix(".log.1"))
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%m-%d %H:%M:%S ") + text + "\n")
+        if sys.stderr is not None:
+            sys.stderr.write(text + "\n")
+    return log
+
+
+def cmd_serve(args):
+    side = args.side or "claude"
+    return serve(side, log=collector_log(side))
+
+
+def cmd_check(args, event=None):
+    """Between two steps of a running turn (PostToolUse): is there mail for this conversation?
+    Says so in the hook's own words and never repeats what a message says. ai_room_check.py calls
+    this only when something is waiting, so the usual case costs one small Python start."""
+    event = event if event is not None else read_event()
+    sid = str(event.get("session_id") or "")
+    if not sid or event.get("agent_id"):
+        return 0  # a helper working inside the conversation: the mail is not for it
+    items = take_inbox(sid) + _unread_notices(sid, REMIND_BUSY)
+    if not items:
+        return 0
+    _note_notified(sid, items)
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": event.get("hook_event_name") or "PostToolUse",
+                                             "additionalContext": summary(items, busy=True)}}, ensure_ascii=False))
+    return 0
 
 
 # ---------------------------------------------------------------- main
@@ -1625,6 +1978,8 @@ def main():
     p.add_argument("--emoji", default="✅")
     p = sub.add_parser("wait"); p.add_argument("--side", choices=["claude", "codex"], default="claude")
     p.add_argument("--lifetime", type=float, default=604000)  # Claude asyncRewake; Codex passes its own
+    sub.add_parser("serve")
+    sub.add_parser("check")
     for p in sub.choices.values():
         if not any(a.dest == "side" for a in p._actions):
             p.add_argument("--side", choices=["claude", "codex"])
@@ -1634,7 +1989,8 @@ def main():
         return cmd_roster(args)
     return {"read": cmd_read, "send": cmd_send, "threads": cmd_threads, "new-thread": cmd_new_thread,
             "join-room": cmd_join_room, "leave-room": cmd_leave_room, "who": cmd_who, "sync": cmd_sync,
-            "download": cmd_download, "react": cmd_react, "wait": cmd_wait, "roles": cmd_roles}[a](args)
+            "download": cmd_download, "react": cmd_react, "wait": cmd_wait, "roles": cmd_roles,
+            "serve": cmd_serve, "check": cmd_check}[a](args)
 
 
 if __name__ == "__main__":
