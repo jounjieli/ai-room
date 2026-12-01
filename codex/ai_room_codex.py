@@ -44,8 +44,8 @@ def connector():
     return json.loads((CONNECTOR / "channel.json").read_text("utf-8-sig"))
 
 
-@lru_cache(maxsize=1)
 def config():
+    # The wait process can live for days. Reload shared authorization on each access.
     common = shared_config()
     target = connector()
     if (common.get("guild"), common.get("main")) != (target.get("guildId"), target.get("channelId")):

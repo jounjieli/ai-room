@@ -33,7 +33,7 @@ class RosterCheck(unittest.TestCase):
     def test_bot_identity_comes_from_connector(self):
         common = {"guild": GUILD, "main": MAIN, "sides": {"codex": {"bot_id": PEER_BOT}}}
         target = {"guildId": GUILD, "channelId": MAIN, "wakeAllowFrom": [JJ]}
-        for cached in (bridge.connector, bridge.config, bridge.identity):
+        for cached in (bridge.connector, bridge.identity):
             cached.cache_clear()
             self.addCleanup(cached.cache_clear)
 
@@ -71,6 +71,27 @@ class RosterCheck(unittest.TestCase):
                 bridge.identity()
             api.return_value = {"bot": True, "id": BOT}
             self.assertEqual(bridge.identity()[1]["id"], BOT)
+
+    def test_shared_authorization_updates_without_restarting(self):
+        target = {
+            "guildId": GUILD,
+            "channelId": MAIN,
+            "expectedBotId": BOT,
+            "wakeAllowFrom": [JJ],
+        }
+        common = {"guild": GUILD, "main": MAIN, "humans": [JJ], "relay_bots": [PEER_BOT]}
+        with contextlib.ExitStack() as ctx:
+            ctx.enter_context(patch.object(bridge, "connector", return_value=target))
+            read_config = ctx.enter_context(patch.object(bridge, "shared_config", return_value=common))
+            current = bridge.config()
+            self.assertEqual(current["humans"], [JJ])
+            self.assertEqual(current["relay_bots"], [PEER_BOT])
+
+            read_config.return_value = {**common, "humans": [], "relay_bots": []}
+            current = bridge.config()
+            self.assertEqual(current["humans"], [])
+            self.assertEqual(current["relay_bots"], [])
+            self.assertEqual(current["sides"]["codex"]["bot_id"], BOT)
 
     def test_targeted_names_do_not_wake_their_prefix(self):
         names = ("Claude", "Claude-品牌", "Codex", "Codex-產品")
