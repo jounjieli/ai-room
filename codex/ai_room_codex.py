@@ -294,7 +294,7 @@ def check_context(items):
 
 def check(args):
     event = registered_event(args)
-    if not event or not event.get("turn_id"):
+    if not event or event.get("agent_id") or not event.get("turn_id"):
         return 0
 
     sid, turn = event["session_id"], str(event["turn_id"])

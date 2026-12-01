@@ -286,6 +286,7 @@ class HooksCheck(unittest.TestCase):
             self.run_hook("check", self.event(sid=OTHER), env=env),
             self.run_hook("check", self.event(sid=OTHER), env={**env, "CODEX_THREAD_ID": OTHER}),
             self.run_hook("check", event, env=env, bound=OTHER),
+            self.run_hook("check", self.event(agent_id=OTHER), env=env),
         ):
             self.assertEqual((rejected.returncode, rejected.stdout, rejected.stderr), (0, "", ""))
         self.assertFalse((self.root / "state" / "codex-checks").exists())
