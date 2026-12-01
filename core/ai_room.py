@@ -63,6 +63,7 @@ COMMANDS = ("!名冊", "!串", "!誰", "!說明") + CONTROL
 LIMITS = {"per_30min": 40, "day_warn": 300, "day_pause": 600}  # AI messages that wake one conversation
 QUEUED, SEEN = "⏳", "👀"  # on a message: waiting in a conversation's inbox / shown to it by `read`
 REMIND_IDLE, REMIND_BUSY = 20, 600  # an unread notice is repeated once: when the turn ends / while still working
+UNREAD_ALERT = 600  # mail unread this long by a conversation that is neither waiting nor working: tell the owner
 
 _HEADER = re.compile(r"^\s*[\[［]([^\]］]{1,40})[\]］]\s*(?:→|->|➡)\s*[\[［]([^\]］]{1,200})[\]］]")
 _AT = re.compile(r"^\s*((?:[@＠][^\s@＠：:，,。！？!?、；;]{1,40}[\s，,]*)+)")
@@ -948,12 +949,15 @@ def deliver(sid, item):
 # Only the process that collects mail for a side (it holds poller-<side>.lock) writes marks-<side>.json
 # and talks to Discord about reactions. `read` only appends to acks-<side>.jsonl.
 
-def _mark_queued(marks, ch, mid, sid):
+def _mark_queued(marks, ch, mid, sid, alert=False):
+    """`alert`: mail the owner should hear about if it is left unread (see _unread_alerts)."""
     if marks is None:
         return
     e = marks.setdefault(str(mid), {"ch": ch, "waiting": [], "t": time.time()})
     if sid not in e["waiting"]:
         e["waiting"].append(sid)
+    if alert and sid not in e.setdefault("alert", []):
+        e["alert"].append(sid)
 
 
 def _mark_seen(marks, ch, mid):
@@ -995,9 +999,11 @@ def _fold_acks(side, marks):
             pass
 
 
-def _flush_marks(token, marks, budget=8):
+def _flush_marks(token, marks, budget=8, show=True):
     """Put ⏳ on what is waiting, turn it into 👀 once every conversation it waited for has read it.
-    A few per round, never in the way of delivering: a mark that cannot be set is dropped."""
+    A few per round, never in the way of delivering. Where a mark cannot be set (`show` is off on
+    this computer, or Discord will not have it), the entry stays only for as long as someone has
+    not read the message: that is what the unread alert goes by."""
     import urllib.parse
 
     def react(method, ch, mid, emoji):
@@ -1010,6 +1016,10 @@ def _flush_marks(token, marks, budget=8):
             del marks[mid]
             continue
         waiting = bool(e.get("waiting"))
+        if not show or e.get("off"):
+            if not waiting:
+                del marks[mid]
+            continue
         if waiting and e.get("queued"):
             continue  # ⏳ is on, nobody has read it yet
         if done >= budget:
@@ -1031,8 +1041,10 @@ def _flush_marks(token, marks, budget=8):
             break  # the rest next round
         except Exception as exc:
             e["fail"] = int(e.get("fail", 0)) + 1
-            if _gone(exc) or e["fail"] >= 3:
-                del marks[mid]  # message deleted, reactions not allowed, or Discord keeps refusing
+            if _lost(exc) or (not waiting and (_gone(exc) or e["fail"] >= 3)):
+                del marks[mid]  # the message is gone, or nobody waits for it and it cannot be marked
+            elif _gone(exc) or e["fail"] >= 3:
+                e["off"] = True  # reactions not allowed, or Discord keeps refusing: no more tries
 
 
 # -- notices a conversation was given but has not acted on --------------------------------------
@@ -1404,14 +1416,16 @@ def poll_once(side):
                 raise
             except Exception:
                 pass
-        if cfg.get("marks", True):  # "marks": false in config.json turns ⏳ / 👀 off on this computer
-            try:
-                _fold_acks(side, marks)
-                _flush_marks(token, marks)
-            except Exception:
-                pass
-        else:
-            marks.clear()
+        try:
+            _fold_acks(side, marks)
+            # "marks": false in config.json turns ⏳ / 👀 off on this computer
+            _flush_marks(token, marks, show=bool(cfg.get("marks", True)))
+        except Exception:
+            pass
+        try:
+            _unread_alerts(token, cfg, ctl, marks, sessions)
+        except Exception:
+            pass
     finally:
         # the pause state first: if we die between the two writes, a message may be handled twice
         # (harmless, the newest switch wins) but a !停 is never lost
@@ -1482,6 +1496,11 @@ def _snowflake_at(t):
 def _gone(exc):
     """A channel that is deleted or closed to us, as opposed to one Discord cannot serve just now."""
     return any(code in str(exc) for code in ("404", "403", "10003", "50001"))
+
+
+def _lost(exc):
+    """The message itself (or its channel) is no longer there for us: nothing left to read."""
+    return any(code in str(exc) for code in ("404", "10003", "10008", "50001"))
 
 
 def _bootstrap_control(token, cfg, channels, ctl):
@@ -1585,11 +1604,15 @@ def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl
         # or all of them if none follows it, so a mention always reaches someone.
         via_bot = ([s for s in sessions if ch in subs[s["session"]]] or sessions) if own_bot in mentioned else []
         targets = by_tag + [s for s in via_bot if s not in by_tag]
+        named = by_tag
     else:
         known = {x for e in load()["sessions"] for x in [e.get("label"), *(e.get("aliases") or [])] if x}
         targets = [s for s in sessions
                    if wakes(content, author, own_bot, s["label"], ch in subs[s["session"]],
                             s.get("aliases") or (), known)]
+        # written to this conversation by its tag, as opposed to said in a thread it follows
+        named = [s for s in targets if recipients is not None
+                 and _named({s["label"], *(s.get("aliases") or ())}, recipients, sender is None, known)]
     for s in targets:
         if sender and sender in {s.get("label"), *(s.get("aliases") or ())}:
             continue
@@ -1602,7 +1625,7 @@ def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl
         deliver(s["session"], {"channel": ch, "main": ch == cfg["main"], "id": m["id"],
                                "from": m.get("author", {}).get("username", "?"),
                                "tag": sender or "", "human": author in humans})
-        _mark_queued(marks, ch, m["id"], s["session"])
+        _mark_queued(marks, ch, m["id"], s["session"], alert=author in humans or s in named)
     return True
 
 
@@ -1681,8 +1704,11 @@ def _allow_ai(token, cfg, ctl, s, ch, m):
 
 def _notice(token, cfg, ctl, channel, key, text):
     """Tell JJ once, with a real @ so his phone rings. Kept for the next poll if Discord refuses now."""
-    if not _claim(key):
-        return
+    if _claim(key):
+        _tell(token, cfg, ctl, channel, text)
+
+
+def _tell(token, cfg, ctl, channel, text):
     humans = [str(h) for h in (cfg.get("humans") or [])]
     body = {"content": (f"[{cfg.get('machine', '本機')}-系統]→[JJ]：{text} " + " ".join(f"<@{h}>" for h in humans))[:1990],
             "allowed_mentions": {"parse": [], "users": humans}}
@@ -1708,6 +1734,104 @@ def _flush_notices(token, ctl):
             if not _gone(exc) and time.time() - float(n.get("t", 0)) < 3600:
                 left.append(n)  # the thread is still there: later
     ctl["notices"] = left
+
+
+# -- mail nobody is going to read ----------------------------------------------------------------
+# A conversation only hears about mail while its waiter runs or while it works (the look after
+# each step). After a restart of the computer or the app, when its waiting time is over, or while
+# it sits at a confirmation prompt, neither is true and the mail just lies there with its ⏳.
+
+def _pid_started(pid):
+    """When the running process with this number began (epoch seconds; 0.0 if that cannot be
+    told), or None when no such process runs."""
+    if not pid:
+        return None
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except PermissionError:
+            return 0.0
+        except OSError:
+            return None
+        return 0.0
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k32.OpenProcess(0x00101000, False, int(pid))  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        if k32.WaitForSingleObject(h, 0) != 0x102:
+            return None  # it has ended; only a handle someone still holds is left
+        made, ended, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if not k32.GetProcessTimes(h, ctypes.byref(made), ctypes.byref(ended), ctypes.byref(kernel),
+                                   ctypes.byref(user)):
+            return 0.0
+        return ((made.dwHighDateTime << 32) | made.dwLowDateTime) / 1e7 - 11644473600
+    finally:
+        k32.CloseHandle(h)
+
+
+def waiter_alive(sid):
+    """Is a waiter of this conversation running right now? Its note names its process and when it
+    wrote the note; a later process that happens to get the same number began after that."""
+    note = read_json(STATE / "waiters" / f"{sid}.json", {})
+    try:
+        pid, noted = int(note.get("pid") or 0), float(note.get("started") or 0)
+    except (TypeError, ValueError):
+        return False
+    began = _pid_started(pid)
+    return began is not None and began <= noted + 10
+
+
+def _attending(sid, within):
+    """Waiting for mail right now, or finished a step in the last `within` seconds (then the look
+    after its next step tells it about the mail)."""
+    return waiter_alive(sid) or _worked_since(sid, time.time() - within)
+
+
+def _unread_alerts(token, cfg, ctl, marks, sessions):
+    """Tell the owner, once, about mail that has lain unread for `unread_alert` seconds (config,
+    default UNREAD_ALERT; 0 turns this off) while its conversation is neither waiting nor working.
+    Only his own messages and AI messages written to that conversation by its tag count. Said in
+    the thread the mail is in, one message for all conversations concerned there; not said again
+    until the oldest unread message there is a different one."""
+    try:
+        after = float(cfg.get("unread_alert", UNREAD_ALERT) or 0)
+    except (TypeError, ValueError):
+        after = float(UNREAD_ALERT)
+    if after <= 0:
+        return
+    now = time.time()
+    labels = {s["session"]: s["label"] for s in sessions}
+    oldest = {}  # (conversation, channel) -> [its oldest unread message, when that was queued, how many]
+    for mid, e in marks.items():
+        for sid in e.get("alert") or []:
+            if sid not in labels or sid not in (e.get("waiting") or []):
+                continue
+            slot = oldest.setdefault((sid, e["ch"]), [mid, float(e.get("t", now)), 0])
+            slot[2] += 1
+            if int(mid) < int(slot[0]):
+                slot[0], slot[1] = mid, float(e.get("t", now))
+    attending, due = {}, {}
+    for (sid, ch), (mid, t, n) in sorted(oldest.items()):
+        if now - t < after:
+            continue
+        if sid not in attending:
+            attending[sid] = _attending(sid, after)
+        if not attending[sid] and _claim(f"unread-{sid}-{ch}-{mid}"):
+            due.setdefault(ch, []).append(f"@{labels[sid]}（{n} 則，最早的等了 {int((now - t) // 60)} 分鐘）")
+    machine = cfg.get("machine", "這台")
+    for ch, rows in due.items():
+        _tell(token, cfg, ctl, ch,
+              f"{machine} 有對話還沒讀這裡給它的訊息：{'、'.join(rows)}。它現在沒有在等訊息"
+              "（常見原因：重開機或重開 App 之後還沒跑過、等待時間到了、卡在確認框、一個步驟跑很久）。"
+              "到那個對話送一句話，它就會讀。")
 
 
 def interval(side):

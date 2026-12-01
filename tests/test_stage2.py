@@ -1,4 +1,5 @@
-"""Offline tests for 1.8.0: mail while every conversation is busy (fake Discord, temp AI_ROOM_HOME).
+"""Offline tests for 1.8.0 and 1.9.0: mail while every conversation is busy, and mail nobody is
+going to read (fake Discord, temp AI_ROOM_HOME).
 argv[1] = folder holding ai_room.py and ai_room_check.py."""
 import contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, threading, time, urllib.parse
 from pathlib import Path
@@ -146,13 +147,24 @@ reacts.clear()
 FAIL["react"], FAIL["react_n"] = RuntimeError('Discord 403: {"message": "Missing Permissions", "code": 50013}'), 5
 m4 = new(T1, CX, "[Codex]→[Claude]：不能加反應")
 a.poll_once("claude")
-check("not allowed to react: still delivered, mark dropped at once", [i["id"] for i in a.take_inbox(S1)] == [m4] and m4 not in marks() and reacts == [])
+check("not allowed to react: still delivered, no more tries, still known as unread",
+      [i["id"] for i in a.take_inbox(S1)] == [m4] and marks()[m4].get("off") is True and marks()[m4]["waiting"] == [S1] and reacts == [])
 FAIL["react"], FAIL["react_n"] = RuntimeError("Discord 500: oops"), 5
 m5 = new(T1, CX, "[Codex]→[Claude]：Discord 壞了")
 a.poll_once("claude"); a.poll_once("claude")
-check("Discord refuses: kept for another try", m5 in marks() and marks()[m5]["fail"] == 2)
+check("Discord refuses: kept for another try", m5 in marks() and marks()[m5]["fail"] == 2 and not marks()[m5].get("off"))
 a.poll_once("claude")
-check("given up after three tries", m5 not in marks())
+check("given up after three tries, still known as unread", marks()[m5].get("off") is True and FAIL["react_n"] == 2)
+a.poll_once("claude")
+check("and not tried a fourth time", FAIL["react_n"] == 2)
+a.take_inbox(S1)
+FAIL["react"] = None
+a._mark_read(S1, T1, [m4, m5], "claude"); a.poll_once("claude")
+check("read at last: forgotten, without a reaction", m4 not in marks() and m5 not in marks() and reacts == [])
+FAIL["react"], FAIL["react_n"] = RuntimeError('Discord 404: {"message": "Unknown Message", "code": 10008}'), 1
+m5b = new(T1, CX, "[Codex]→[Claude]：馬上被刪掉的")
+a.poll_once("claude")
+check("the message is gone: nothing kept", m5b not in marks())
 a.take_inbox(S1)
 FAIL["react"], FAIL["react_n"] = a.RateLimited(1.0), 1
 m6 = new(T1, CX, "[Codex]→[Claude]：太快了")
@@ -185,8 +197,114 @@ posts.clear(); reacts.clear()
 set_cfg(marks=False)
 m9 = new(T1, JJ, "@Claude 不要標")
 a.poll_once("claude")
-check("marks off: delivered, no reaction, nothing kept", len(a.take_inbox(S1)) == 1 and reacts == [] and marks() == {})
+check("marks off: delivered, no reaction, only who has not read it is kept",
+      len(a.take_inbox(S1)) == 1 and reacts == [] and list(marks()) == [m9] and marks()[m9]["waiting"] == [S1])
+a._mark_read(S1, T1, [m9], "claude"); a.poll_once("claude")
+check("marks off: read, nothing kept", reacts == [] and marks() == {})
 set_cfg()
+
+# F2. mail nobody is going to read: the owner is told once
+def waiter_note(sid, pid, started):
+    p = home / "state" / "waiters" / f"{sid}.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"token": "t", "pid": pid, "started": started}), "utf-8")
+
+
+def age(mid, seconds, side="claude"):
+    p = home / "state" / f"marks-{side}.json"
+    d = json.loads(p.read_text("utf-8"))
+    d[mid]["t"] -= seconds
+    p.write_text(json.dumps(d), "utf-8")
+
+
+def alerts():
+    return [b["content"] for ch, b in posts if ch == T1 and "還沒讀" in b["content"]]
+
+
+ended = subprocess.Popen([sys.executable, "-c", "pass"])
+ended.wait()
+began = a._pid_started(os.getpid())
+check("a running process and when it began", began is not None and abs(began - time.time()) < 3600)
+check("no such process, or one that has ended", a._pid_started(0) is None and a._pid_started(ended.pid) is None)
+posts.clear()
+u1 = new(T1, CX, "[Codex]→[Claude]：重開機前寄的")
+u2 = new(T1, CX, "[Codex]→[全部]：大家知道一下")
+a.poll_once("claude")
+check("mail written to a conversation by its tag is remembered as such, mail to everyone is not",
+      marks()[u1].get("alert") == [S1] and not marks()[u2].get("alert") and marks()[u2]["waiting"] == [S1, S3])
+check("fresh mail: nothing said", alerts() == [])
+age(u1, 700); age(u2, 700)
+a.poll_once("claude")
+said = alerts()
+check("unread for ten minutes by a conversation that neither waits nor works: the owner is told, in that thread",
+      len(said) == 1 and "@Claude（1 則，最早的等了 11 分鐘）" in said[0] and "Claude2" not in said[0])
+check("it rings the owner and nobody else", f"<@{JJ}>" in said[0] and posts[-1][1]["allowed_mentions"] == {"parse": [], "users": [JJ]})
+check("it is written to the owner, so it wakes no conversation", a.parse_header(said[0]) == ("T-系統", ["JJ"]))
+check("it never repeats what the mail says", "重開機前寄的" not in said[0])
+posts.clear()
+a.poll_once("claude"); a.poll_once("claude")
+check("said once: not again while that is still the oldest unread", alerts() == [])
+a._mark_read(S1, T1, [u1, u2], "claude"); a.poll_once("claude")
+u3 = new(T1, JJ, "這個串的人看一下")
+a.poll_once("claude")
+check("the owner's own message counts without a tag", marks()[u3].get("alert") == [S1, S3])
+waiter_note(S3, os.getpid(), time.time())  # this very process stands in for a running waiter of S3
+age(u3, 700)
+a.poll_once("claude")
+said = alerts()
+check("a conversation whose waiter runs is left alone; a new oldest unread is said again",
+      len(said) == 1 and "@Claude（1 則" in said[0] and "Claude2" not in said[0])
+posts.clear()
+waiter_note(S3, os.getpid(), time.time() - 86400)  # that number now belongs to a process begun later
+a.poll_once("claude")
+check("a waiter note whose process number went to a later process does not count", len(alerts()) == 1 and "@Claude2（1 則" in alerts()[0])
+a._mark_read(S1, T1, [u3], "claude"); a._mark_read(S3, T1, [u2, u3], "claude"); a.poll_once("claude")
+posts.clear()
+u4 = new(T1, CX, "[Codex]→[Claude]：忙的時候寄的")
+u4b = new(T1, CX, "[Codex]→[Claude2]：同一個串另一個對話")
+a.poll_once("claude"); age(u4, 700); age(u4b, 700)
+(home / "state" / "busy").mkdir(parents=True, exist_ok=True)
+(home / "state" / "busy" / S1).write_text("", "utf-8")
+a.poll_once("claude")
+check("a conversation that finished a step lately is left alone", len(alerts()) == 1 and "@Claude（" not in alerts()[0] and "@Claude2（1 則" in alerts()[0])
+posts.clear()
+long_ago = time.time() - 900
+os.utime(home / "state" / "busy" / S1, (long_ago, long_ago))
+a.poll_once("claude")
+check("until it has not finished one for as long", len(alerts()) == 1 and "@Claude（1 則" in alerts()[0])
+a._mark_read(S1, T1, [u4], "claude"); a._mark_read(S3, T1, [u4b], "claude"); a.poll_once("claude")
+check("all read: nothing kept", marks() == {})
+posts.clear()
+u5 = new(T1, CX, "[Codex]→[Claude、Claude2]：兩個都沒在聽")
+a.poll_once("claude"); age(u5, 700); a.poll_once("claude")
+check("several conversations in one thread: one message for all of them",
+      len(alerts()) == 1 and "@Claude（1 則" in alerts()[0] and "@Claude2（1 則" in alerts()[0])
+a._mark_read(S1, T1, [u5], "claude"); a._mark_read(S3, T1, [u5], "claude"); a.poll_once("claude")
+posts.clear(); reacts.clear()
+set_cfg(marks=False, unread_alert=60)
+u6 = new(T1, JJ, "@Claude 沒有標記也要提醒")
+a.poll_once("claude"); age(u6, 90); a.poll_once("claude")
+check("works without ⏳ / 👀, and with a waiting time of this computer's own", len(alerts()) == 1 and reacts == [])
+a._mark_read(S1, T1, [u6], "claude"); a.poll_once("claude")
+posts.clear()
+set_cfg(unread_alert=0)
+u7 = new(T1, JJ, "@Claude2 關掉了")
+a.poll_once("claude"); age(u7, 9000); a.poll_once("claude")
+check("unread_alert 0 turns it off", alerts() == [])
+a._mark_read(S3, T1, [u7], "claude"); a.poll_once("claude")
+set_cfg()
+a.poll_once("codex"); a._mark_read(S2, T1, [u3], "codex"); a.poll_once("codex")  # the other side catches up
+u8 = new(T1, JJ, "@Codex 另一邊各管各的")
+a.poll_once("claude"); a.poll_once("codex"); age(u8, 700, "codex")
+posts.clear()
+a.poll_once("claude"); a.poll_once("codex")
+check("each side speaks for its own conversations only", len(alerts()) == 1 and "@Codex（1 則" in alerts()[0])
+a._mark_read(S2, T1, [u8], "codex"); a.poll_once("codex")
+(home / "state" / "busy" / S1).unlink()
+(home / "state" / "waiters" / f"{S3}.json").unlink()
+for s in (S1, S3, S2):
+    a.take_inbox(s)
+posts.clear(); reacts.clear()
 
 # G. the notice: who it is from, never what the writer typed
 items = [{"channel": T1, "main": False, "id": "1", "from": "whoever", "tag": "", "human": True},

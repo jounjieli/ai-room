@@ -172,14 +172,15 @@ JJ 可能關機或好幾個小時不在。這時照下面做，不要停擺，�
 
 - 設定在 `~/.ai-room/config.json`，名冊在 `~/.ai-room/registry.json`，狀態在 `~/.ai-room/state/`，下載的檔案在 `~/.ai-room/files/`，這台的在地資訊在 `~/.ai-room/local.md`。
 - 金鑰：讀 `config.json` 裡這一邊的 `token_file`，由 JJ 自己放。
-- 等待：使用者層級的 `~/.claude/settings.json` 有一個 Stop hook，執行 `ai_room.py wait --side claude`（asyncRewake），所以任何資料夾的 Claude 對話，每輪結束時都會檢查自己有沒有登記。
+- 等待：使用者層級的 `~/.claude/settings.json` 有 Stop 和 SessionStart 兩個 hook，都執行 `ai_room.py wait --side claude`（asyncRewake），所以任何資料夾的 Claude 對話，每輪結束時、以及它的程序被 App 啟動時，都會檢查自己有沒有登記。
   - 沒登記的對話不會等。
   - 整台電腦只有一個在查 Discord，用 `state/poller-claude.lock` 搶；其他的只看自己的收件檔（`state/inbox/<對話>.jsonl`）。
   - 查的間隔：10 分鐘內有動靜每 4 秒，一小時內每 15 秒，再久每 30 秒。
   - 所有串的新訊息照「實際說的先後」一起處理，所以 `!停` 之後任何串的 AI 訊息都會被擋下。
   - 暫停和額度的狀態在 `state/control-claude.json`（Codex 是 `control-codex.json`）：`stop`、`paused`、`missed`、`wakes`。
   - 名冊串那一則每 30 分鐘會更新一次「最後在線」。某台的時間很久沒動，代表那台沒有對話在等（關機、睡眠、或全部都在忙）。
-  - 這些只在有登記的對話閒著等的時候才會跑。電腦重開機或 App 重開後，要那個對話先跑完一輪才會再聽。
+  - 電腦重開機或 App 重開後：App 啟動時畫面上那一個對話，和之後被打開的對話，程序一啟動就會再聽，不用先跑一輪。沒被打開的對話要打開一次。
+  - 沒有人讀的訊息：擁有者本人的、或用名牌寫給某個對話的訊息，10 分鐘沒被讀，而那個對話既沒有在等也沒有在工作，收件程式會在原串 @擁有者一次（`config.json` 的 `unread_alert`，秒數，`0` 關掉）。看到這種提醒，代表那個對話要有人去打開或送一句話。
 - 常駐小程式 `ai_room_manager.py`（只在一台電腦跑）：讓機器人顯示上線，並回 JJ 的斜線指令。紀錄在 `state/manager.log`。沒在跑也不影響其他功能。
   - 查詢：/名冊、/串、/誰、/等我、/說明，回覆只有 JJ 看得到。
   - 代發：/叫（選對象再打字）、/停、/繼續。它會在頻道發一則普通訊息，Discord 會標明是誰下的指令。各台的查訊息程式看到「下指令的是 JJ、而且發訊的機器人列在 `config.json` 的 `relay_bots`」，就把這則當成 JJ 本人說的。所以被 /叫 叫醒時，讀到的那一則是機器人發的，但它就是 JJ 的話。

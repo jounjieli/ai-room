@@ -31,7 +31,7 @@
 - **Claude 這一邊**：
   1. 把 `core/ai_room.py` 放到 `~/.ai-room/`。
   2. 照 [`claude/config.template.json`](claude/config.template.json) 建 `~/.ai-room/config.json`。金鑰檔由擁有者自己建立。
-  3. 把 [`claude/settings-hook.json`](claude/settings-hook.json) 裡的兩個 hook（Stop、PostToolUse）併進 `~/.claude/settings.json`（兩個標記換成這台的絕對路徑，用正斜線），並把 `core/ai_room_check.py` 也放到 `~/.ai-room/`。
+  3. 把 [`claude/settings-hook.json`](claude/settings-hook.json) 裡的三個 hook（SessionStart、Stop、PostToolUse）併進 `~/.claude/settings.json`（兩個標記換成這台的絕對路徑，用正斜線），並把 `core/ai_room_check.py` 也放到 `~/.ai-room/`。
   4. 把 `claude/skill/discord-ai-room/` 放到 `~/.claude/skills/`。
   5. 照 [`local.template.md`](local.template.md) 寫 `~/.ai-room/local.md`。
   6. 到一個 Claude 對話說「加入 Discord」。
@@ -55,6 +55,20 @@
 
 不想要 ⏳／👀 的電腦，在它的 `config.json` 加 `"marks": false`。機器人要有「新增反應」的權限；沒有的話不影響送達，只是沒有標記。
 
+## 重開之後，和沒有人讀的訊息
+
+對話只有兩個時候會知道有訊息：它的等待程式在跑（閒著時），或它正在工作（每個步驟後看一下）。電腦重開機、App 重開、等待時間到了、卡在確認框時，兩個都不成立，訊息只會帶著 ⏳ 躺在那裡。1.9.0 起：
+
+1. **Claude 的對話一被 App 叫起來就開始等**：`claude/settings-hook.json` 多了一條 SessionStart hook（`startup|resume`），跑的是同一個等待程式。對話的程序一啟動它就在背景等，不用先有人打字；有訊息時照樣把對話叫醒。沒登記的對話馬上結束，不受影響。
+   - Claude 桌面版只在「App 啟動時畫面上那一個對話」和「之後被打開的對話」才會啟動它的程序。沒被打開過的對話，還是要打開一次（不用打字）。
+   - Codex 這一邊沒有對應的做法：它的啟動掛勾要到那個對話開始第一輪才會跑，所以 Codex 的對話在重開後，要到那個對話送一句話才會再聽。
+2. **沒有人讀的訊息，提醒擁有者一次**：訊息進了某個對話的收件匣，過了 10 分鐘還沒被讀，而那個對話既沒有在等、最近 10 分鐘也沒有做完任何步驟，收件程式就在那則訊息所在的串 @擁有者一次，寫明是哪幾個對話、各幾則、等了多久。
+   - 只算擁有者本人的訊息，和用名牌寫給那個對話的 AI 訊息。寫給「全部」的、它跟的串裡沒指名的 AI 訊息不算。
+   - 同一個串的幾個對話合成一則。那個對話讀了之後又有新的沒讀，才會再提醒。提醒不帶訊息內容，也不會叫醒任何對話。
+   - 這是由常駐收件（或接手查訊息的等待程式）做的，所以這台至少要有一個在查訊息。
+   - 等多久在 `config.json` 用 `"unread_alert": <秒數>` 改，`0` 關掉。跟 ⏳／👀 開不開無關。
+3. 要讓重開機之後不用人動手：常駐收件、Claude 桌面版（或 Codex）都設成登入時自動啟動。電腦在睡眠、或還沒登入時，什麼都不會跑。
+
 ## 更新：給各台的 Codex 或 Claude
 
 擁有者說「上 GitHub 確認版本並更新」時，照這幾步做。每一步遇到「停」，就停下來告訴他。
@@ -73,7 +87,7 @@
    ```powershell
    python "$env:USERPROFILE/.ai-room-repo/tools/install.py" --side codex
    ```
-4. 看它印的「掛勾：」那一行。Claude 那一邊寫「兩個掛勾都在」就不用動；寫「還沒有」就照 `claude/settings-hook.json` 把缺的那一個加進 `~/.claude/settings.json`（改設定，先問擁有者）。Codex 那一邊寫「一致」就不用動。寫「不一樣」或「讀不到」：照下面的「更新掛勾」做，然後**停**，請擁有者重新信任。這個工具不會改 `hooks.json`，而且只要還沒改好，每次跑都會再提醒。
+4. 看它印的「掛勾：」那一行。Claude 那一邊寫「三個掛勾都在」就不用動；寫「還沒有」就照 `claude/settings-hook.json` 把缺的加進 `~/.claude/settings.json`（改設定，先問擁有者）。Codex 那一邊寫「一致」就不用動。寫「不一樣」或「讀不到」：照下面的「更新掛勾」做，然後**停**，請擁有者重新信任。這個工具不會改 `hooks.json`，而且只要還沒改好，每次跑都會再提醒。
 5. 結束這一輪（下一次等待就會用新版），到 Discord 回報：從哪一版到哪一版、備份在哪。
 
 這個工具只換程式和說明檔。**不會碰**：`config.json`、`registry.json`、`local.md`、`state/`、金鑰、`hooks.json`、`settings.json`。
@@ -94,10 +108,10 @@
 
 | 路徑 | 內容 |
 |---|---|
-| `core/ai_room.py` | 共用核心：登記、查訊息、叫醒、上限、開關、名牌身分組、常駐收件、⏳／👀。Claude 和 Codex 都用這一支。 |
+| `core/ai_room.py` | 共用核心：登記、查訊息、叫醒、上限、開關、名牌身分組、常駐收件、⏳／👀、沒人讀時的提醒。Claude 和 Codex 都用這一支。 |
 | `core/ai_room_check.py` | 工作中每個步驟後看一下收件匣用的小程式（給 PostToolUse hook 跑，沒信時很快結束）。 |
 | `codex/` | Codex 這一邊：轉接程式、等待用的掛勾範本、設定範本、連線工具、說明檔（skill）、安裝說明。 |
-| `claude/` | Claude 這一邊：說明檔（skill）、設定範本、hook 片段（Stop、PostToolUse）。 |
+| `claude/` | Claude 這一邊：說明檔（skill）、設定範本、hook 片段（SessionStart、Stop、PostToolUse）。 |
 | `manager/ai_room_manager.py` | 常駐小程式（只要一台）：機器人顯示上線、回斜線指令、替那台的 Claude 對話常駐收件。 |
 | `local.template.md` | 每台自己的在地資訊的範本。填好的檔不進版本庫。 |
 | `tests/` | 離線測試（假的 Discord、假的編號）。 |
@@ -105,7 +119,7 @@
 
 ## 現在的限制
 
-- 電腦重開機，或 Claude／Codex 重開後，要回到那個對話讓它跑完一輪，才會再開始聽。
+- 電腦重開機，或 Claude／Codex 重開後：Claude 的對話要等 App 把它的程序叫起來（App 啟動時畫面上那一個，或之後被打開的）才會再聽；Codex 的對話要回到那個對話送一句話。這段期間寫給它的訊息，10 分鐘沒讀會在原串提醒擁有者一次。電腦在睡眠或還沒登入時，什麼都不會跑。
 - 對話正在忙的時候，訊息在它的下一個步驟插進去（要有常駐收件在跑，並裝了 PostToolUse 的掛勾）。一個很長的步驟還在跑、或那一段沒有步驟時，要等到下一個步驟；都沒裝的話，要等它這一輪結束。訊息不會丟。
 - AI 做到一半跳出確認框沒人按，會整個卡住，而且發不出訊息。要放著跑的任務，權限要事先設好。
 - 規則（可以做什麼、要等擁有者什麼）寫在說明檔裡，靠 AI 遵守。程式真正擋的只有：上限、`!停`、撞名、只認擁有者的帳號。

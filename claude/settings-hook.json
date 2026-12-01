@@ -1,5 +1,18 @@
 {
   "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f __AI_ROOM_DIR__/ai_room.py ] && __PYTHON_EXE__ __AI_ROOM_DIR__/ai_room.py wait --side claude",
+            "asyncRewake": true,
+            "timeout": 604800
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [

@@ -111,8 +111,9 @@ def hooks_state():
 
 
 def claude_hooks_state():
-    """(both there, what to tell the reader) for the two Claude Code hooks of this version in this
-    computer's settings.json: the waiter (Stop) and the look between steps (PostToolUse)."""
+    """(all there, what to tell the reader) for the three Claude Code hooks of this version in this
+    computer's settings.json: the waiter at the end of a turn (Stop) and when the conversation's
+    process starts (SessionStart), and the look between steps (PostToolUse)."""
     path = CLAUDE / "settings.json"
     try:
         mine = json.loads(path.read_text("utf-8-sig")).get("hooks") or {}
@@ -124,11 +125,12 @@ def claude_hooks_state():
                    for g in (mine.get(event) or []) if isinstance(g, dict) for h in g.get("hooks", []))
 
     missing = [name for name, there in (("Stop（閒著時等訊息）", has("Stop", "ai_room.py")),
+                                       ("SessionStart（重開後不用先跑一輪就開始等）", has("SessionStart", "ai_room.py")),
                                        ("PostToolUse（工作中每個步驟後看收件匣）", has("PostToolUse", "ai_room_check.py")))
                if not there]
     if missing:
         return False, "這台 Claude 的 settings.json 還沒有：" + "、".join(missing) + "。照 claude/settings-hook.json 加（README「更新掛勾」）。"
-    return True, "這台 Claude 的 settings.json 兩個掛勾都在。"
+    return True, "這台 Claude 的 settings.json 三個掛勾都在。"
 
 
 def collector_running(side):

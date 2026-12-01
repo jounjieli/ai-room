@@ -94,12 +94,13 @@ check("no collector running is said plainly", "常駐收件：這一邊現在沒
 (inst.CLAUDE / "settings.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
     {"type": "command", "command": "[ -f C:/x/.ai-room/ai_room.py ] && py C:/x/.ai-room/ai_room.py wait --side claude"}]}]}}), "utf-8")
 rc, out = run("--side", "claude", "--check")
-check("only the waiter hook there: the look between steps is reported missing", "還沒有：PostToolUse" in out and "Stop（" not in out)
+check("only the waiter hook there: the other two are reported missing",
+      "還沒有：SessionStart（" in out and "PostToolUse（" in out and "Stop（" not in out)
 hook_template = (REPO / "claude" / "settings-hook.json").read_text("utf-8")
 (inst.CLAUDE / "settings.json").write_text(hook_template.replace("__AI_ROOM_DIR__", "C:/x/.ai-room").replace("__PYTHON_EXE__", "C:/py/python.exe"), "utf-8")
 before = (inst.CLAUDE / "settings.json").read_bytes()
 rc, out = run("--side", "claude", "--check")
-check("a settings.json made from this template is recognised, and left alone", "兩個掛勾都在" in out and (inst.CLAUDE / "settings.json").read_bytes() == before)
+check("a settings.json made from this template is recognised, and left alone", "三個掛勾都在" in out and (inst.CLAUDE / "settings.json").read_bytes() == before)
 if os.name == "nt":
     import msvcrt
     (inst.ROOM / "state").mkdir(parents=True, exist_ok=True)
