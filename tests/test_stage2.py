@@ -38,10 +38,14 @@ now = time.time()
 SEQ = [0]
 
 
-def new(ch, author, content):
+ROLES = []
+
+
+def new(ch, author, content, roles=()):
     SEQ[0] += 1
     m = {"id": str(int(a._snowflake_at(now)) + SEQ[0]), "author": {"id": author, "username": "name-" + author[-1]},
-         "content": content, "type": 0, "timestamp": "2026-01-01T00:00:00.000000+00:00"}
+         "content": content, "type": 0, "timestamp": "2026-01-01T00:00:00.000000+00:00",
+         "mention_roles": list(roles)}
     msgs[ch].append(m)
     return m["id"]
 
@@ -50,7 +54,10 @@ def fake_api(token, method, path, body=None, files=None):
     if path.startswith("/guilds/1/threads/active"):
         return {"threads": [{"id": T1, "parent_id": MAIN, "name": "串"}]}
     if path == "/guilds/1/roles":
-        return []
+        if FAIL.get("roles") and FAIL["roles_n"] > 0:
+            FAIL["roles_n"] -= 1
+            raise FAIL["roles"]
+        return list(ROLES)
     m = re.match(r"/channels/(\d+)/messages/(\d+)/reactions/([^/]+)/@me$", path)
     if m:
         if FAIL["react"] and FAIL["react_n"] > 0:
@@ -338,6 +345,85 @@ a._mark_read(S2, T1, [u8], "codex"); a.poll_once("codex")
 (home / "state" / "waiters" / f"{S3}.json").unlink()
 for s in (S1, S3, S2):
     a.take_inbox(s)
+posts.clear(); reacts.clear()
+
+# F3. named by a tag role (picked from the @ menu) while the role list will not read: never lost
+R2 = "500000000000000002"
+ROLES.append({"id": R2, "name": "Claude2", "permissions": "0", "mentionable": True, "managed": False})
+role_cache = home / "state" / "role-bots.json"
+cursor_file = home / "state" / "poll-cursor-claude.json"
+
+
+def forget_roles():
+    if role_cache.exists():
+        role_cache.unlink()
+
+
+def cursor():
+    return json.loads(cursor_file.read_text("utf-8"))
+
+
+def box(sid):
+    return [i["id"] for i in a.take_inbox(sid)]
+
+
+forget_roles()
+g1 = new(T1, JJ, f"<@&{R2}> 用選單點名", [R2])
+a.poll_once("claude")
+check("named by its tag role: that conversation only", box(S3) == [g1] and box(S1) == [])
+d = json.loads(role_cache.read_text("utf-8")); d["t"] -= 4000; role_cache.write_text(json.dumps(d), "utf-8")
+FAIL["roles"], FAIL["roles_n"] = RuntimeError("Discord 500: try later"), 1
+g2 = new(T1, JJ, f"<@&{R2}> 名單讀不到", [R2])
+a.poll_once("claude")
+check("the role list will not read but the role was known before: delivered with what was known",
+      box(S3) == [g2] and FAIL["roles_n"] == 0)
+forget_roles()
+FAIL["roles"], FAIL["roles_n"] = TimeoutError("timed out"), 1
+g3 = new(T1, JJ, f"<@&{R2}> 名單讀不到也沒有舊的", [R2])
+g4 = new(T1, JJ, "@Claude2 緊接在後面的一則")
+a.poll_once("claude")
+check("nothing known and the list will not read: not handled yet, and nothing said after it goes first",
+      box(S3) == [] and "__roles_since" in cursor())
+a.poll_once("claude")
+check("next round: both arrive, in the order they were said", box(S3) == [g3, g4] and "__roles_since" not in cursor())
+forget_roles()
+FAIL["roles"], FAIL["roles_n"] = a.RateLimited(1.0), 1
+g5 = new(T1, JJ, f"<@&{R2}> 被限流", [R2])
+raised = False
+try:
+    a.poll_once("claude")
+except a.RateLimited:
+    raised = True
+check("rate limited while looking the role up: the round is given up, the message is not passed over", raised and box(S3) == [])
+a.poll_once("claude")
+check("and it arrives next round", box(S3) == [g5])
+forget_roles()
+FAIL["roles"], FAIL["roles_n"] = RuntimeError("Discord 500: try later"), 1
+g6 = new(T1, JJ, f"<@&{R2}> 卡住的一則", [R2])
+stop2 = new(MAIN, JJ, "!停")
+a.poll_once("claude")
+ctl_now = json.loads((home / "state" / "control-claude.json").read_text("utf-8"))
+check("the owner's stop, said after it, is applied at once all the same", ctl_now.get("stop") is True and ctl_now.get("cmd") == stop2 and box(S3) == [])
+said_stop = sum(1 for ch, b in posts if "已暫停" in b["content"])
+a.poll_once("claude")
+check("the message itself arrives next round, and the stop is announced once", box(S3) == [g6] and sum(1 for ch, b in posts if "已暫停" in b["content"]) == said_stop == 1)
+new(MAIN, JJ, "!繼續")
+a.poll_once("claude")
+forget_roles()
+FAIL["roles"], FAIL["roles_n"] = RuntimeError("Discord 500: try later"), 99
+g7 = new(T1, JJ, f"<@&{R2}> 五分鐘都讀不到", [R2])
+g8 = new(T1, CX, f"<@&{R2}> AI 用身分組點名", [R2])
+a.poll_once("claude")
+c = cursor(); c["__roles_since"] = time.time() - 400; cursor_file.write_text(json.dumps(c), "utf-8")
+a.poll_once("claude")
+got1, got3 = box(S1), box(S3)
+check("five minutes of that: the owner's message goes to his conversations in that thread rather than nowhere", got1 == [g7] and got3 == [g7])
+check("an AI's message is let go, and the round is no longer held", g8 not in got1 + got3 and "__roles_since" not in cursor())
+FAIL["roles"] = None
+a._mark_read(S3, T1, [g1, g2, g3, g4, g5, g6, g7], "claude"); a._mark_read(S1, T1, [g7], "claude"); a.poll_once("claude")
+for s in (S1, S3, S2):
+    a.take_inbox(s)
+ROLES.clear(); forget_roles()
 posts.clear(); reacts.clear()
 
 # G. the notice: who it is from, never what the writer typed

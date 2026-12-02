@@ -193,6 +193,10 @@ class RateLimited(Exception):
         self.wait = wait
 
 
+class Unresolved(Exception):
+    """Who a message names cannot be looked up just now (the role list would not read)."""
+
+
 def token_for(side):
     sc = (config().get("sides") or {}).get(side) or {}
     tf = sc.get("token_file")
@@ -1238,7 +1242,14 @@ def _guild_roles(token, need=()):
     if known is not None and now - data.get("t", 0) < 3600 and not new:
         return known
     cfg = config()
-    roles = api(token, "GET", f"/guilds/{cfg['guild']}/roles") or []
+    try:
+        roles = api(token, "GET", f"/guilds/{cfg['guild']}/roles") or []
+    except Exception:
+        # The list will not read just now. What we knew is good enough as long as it covers every
+        # role asked about (tags change rarely); otherwise the caller must not guess.
+        if known is not None and all(str(r) in known for r in need):
+            return known
+        raise
     known = {str(r["id"]): {"name": r.get("name") or "", "bot": str((r.get("tags") or {}).get("bot_id") or ""),
                             "tag": _is_tag_role(r)} for r in roles}
     write_json(cache, {"t": now, "roles": known,
@@ -1392,19 +1403,38 @@ def poll_once(side):
         newest = max((mid for mid, ch, m in events if m is not None and (horizon is None or mid <= horizon)
                       and str(m.get("author", {}).get("id")) in humans and _command(m.get("content")) in CONTROL),
                      default=0)
-        for mid, ch, m in events:
+        # A message's position is only moved once it has been handled, so one that cannot be
+        # handled just now (rate limit, role list unreadable) comes again next round.
+        guess = time.time() - float(cursors.get("__roles_since") or time.time()) >= 300
+        stuck = False
+        for n, (mid, ch, m) in enumerate(events):
             if horizon is not None and mid > horizon:
                 break
+            if m is not None:  # None: a system notice, or a slash command answer we have no reason to trust
+                try:
+                    activity |= _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl,
+                                                newest, marks, guess)
+                except RateLimited:
+                    raise
+                except Unresolved:
+                    # Neither this message nor anything said after it, until the role list reads
+                    # again (five minutes at most). The owner's stop / continue never waits.
+                    stuck = True
+                    for mid2, ch2, m2 in events[n + 1:]:
+                        if horizon is not None and mid2 > horizon:
+                            break
+                        if (m2 is not None and str(m2.get("author", {}).get("id")) in humans
+                                and _command(m2.get("content")) in CONTROL):
+                            _control(token, cfg, ch2, m2, sessions, ctl, newest)
+                    break
+                except Exception as exc:
+                    errors[ch] = str(getattr(exc, "code", None) or str(exc)[:60])
             cursors[ch] = str(mid)
-            if m is None:
-                continue  # a system notice, or a slash command answer we have no reason to trust
-            try:
-                activity |= _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl, newest,
-                                            marks)
-            except RateLimited:
-                raise
-            except Exception as exc:
-                errors[ch] = str(getattr(exc, "code", None) or str(exc)[:60])
+        if stuck:
+            cursors.setdefault("__roles_since", time.time())
+            errors["roles"] = "role list unreadable"
+        else:
+            cursors.pop("__roles_since", None)
         cursors["__last_poll"] = time.time()
         # a conversation on another computer said it joined or left: give it its @ menu entry now
         if any(str(m.get("author", {}).get("id")) in allow - humans
@@ -1563,8 +1593,12 @@ def _fetch_channel(token, cfg, ch, cursors, last_poll):
     return out, True
 
 
-def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl, newest=0, marks=None):
-    """Decide who one message wakes. Returns True if it counted as activity."""
+def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl, newest=0, marks=None,
+                    guess=False):
+    """Decide who one message wakes. Returns True if it counted as activity.
+    Raises Unresolved when the message names a role and the role list will not read: the caller
+    tries the message again later. With `guess` (the list has been unreadable for too long) it
+    goes on without the list instead."""
     if m.get("type", 0) not in (0, 19):  # system notices (thread created, pins, joins)
         return False
     author = str(m.get("author", {}).get("id"))
@@ -1585,19 +1619,26 @@ def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl
     mentioned = set(re.findall(r"<@!?(\d{17,20})>", content))
     tagged = set()  # roles named like a conversation's tag, picked from Discord's @ menu
     role_ids = [str(r) for r in (m.get("mention_roles") or [])]
+    blind = False
     if role_ids:
         try:
             roles = _guild_roles(token, role_ids)
         except RateLimited:
             raise
         except Exception:
-            roles = {}
+            if not guess:
+                raise Unresolved()  # whether it names one of ours cannot be told yet: never dropped for that
+            roles, blind = {}, True
         mentioned |= {roles[r]["bot"] for r in role_ids if r in roles and roles[r]["bot"]}
         tagged = {roles[r]["name"] for r in role_ids if r in roles and roles[r]["tag"]}
         if not mentioned:
             mentioned = {"role"}  # no bot among them
     if recipients is None and mentioned:
         by_tag = [s for s in sessions if tagged & {s.get("label"), *(s.get("aliases") or ())}]
+        if blind and author in humans:
+            # Still no role list: the owner's own message goes to his conversations in this channel
+            # (all of them if none follows it) rather than nowhere. An AI's message is let go.
+            by_tag = [s for s in sessions if ch in subs[s["session"]]] or list(sessions)
         if not by_tag and own_bot not in mentioned:
             return True  # a role or a bot that is not ours
         # A tag role: that conversation, wherever it is. Our bot: its conversations in this channel,
