@@ -64,6 +64,7 @@ LIMITS = {"per_30min": 40, "day_warn": 300, "day_pause": 600}  # AI messages tha
 QUEUED, SEEN = "⏳", "👀"  # on a message: waiting in a conversation's inbox / shown to it by `read`
 REMIND_IDLE, REMIND_BUSY = 20, 600  # an unread notice is repeated once: when the turn ends / while still working
 UNREAD_ALERT = 600  # mail unread this long by a conversation that is neither waiting nor working: tell the owner
+UNRESOLVED_TELL = 300  # the owner's message names a role we still cannot look up after this long: tell him
 
 _HEADER = re.compile(r"^\s*[\[［]([^\]］]{1,40})[\]］]\s*(?:→|->|➡)\s*[\[［]([^\]］]{1,200})[\]］]")
 _AT = re.compile(r"^\s*((?:[@＠][^\s@＠：:，,。！？!?、；;]{1,40}[\s，,]*)+)")
@@ -1229,6 +1230,9 @@ def _is_tag_role(r):
                 and str(r.get("permissions", "0")) == "0" and r.get("mentionable"))
 
 
+_ROLES_RETRY = {"at": 0.0}  # after the role list would not read: when it may be asked for again
+
+
 def _guild_roles(token, need=()):
     """This server's roles, cached for an hour: {role id: {"name", "bot": bot id or "", "tag": bool}}.
     A role id never seen before is looked up at once (it may be a tag role made a moment ago);
@@ -1242,14 +1246,22 @@ def _guild_roles(token, need=()):
     if known is not None and now - data.get("t", 0) < 3600 and not new:
         return known
     cfg = config()
-    try:
-        roles = api(token, "GET", f"/guilds/{cfg['guild']}/roles") or []
-    except Exception:
-        # The list will not read just now. What we knew is good enough as long as it covers every
-        # role asked about (tags change rarely); otherwise the caller must not guess.
+    failed = None
+    if now < _ROLES_RETRY["at"]:
+        failed = RateLimited(_ROLES_RETRY["at"] - now)  # it would not read a moment ago: not asked again yet
+    else:
+        try:
+            roles = api(token, "GET", f"/guilds/{cfg['guild']}/roles") or []
+        except RateLimited as rl:
+            _ROLES_RETRY["at"], failed = time.time() + max(float(rl.wait), 1.0), rl
+        except Exception as exc:  # counted from now: the request itself may have taken half a minute to fail
+            _ROLES_RETRY["at"], failed = time.time() + 2.0, exc  # not again for the rest of this round
+    if failed is not None:
+        # What we knew is good enough as long as it covers every role asked about (tags change
+        # rarely); otherwise the caller must not guess.
         if known is not None and all(str(r) in known for r in need):
             return known
-        raise
+        raise failed
     known = {str(r["id"]): {"name": r.get("name") or "", "bot": str((r.get("tags") or {}).get("bot_id") or ""),
                             "tag": _is_tag_role(r)} for r in roles}
     write_json(cache, {"t": now, "roles": known,
@@ -1403,38 +1415,29 @@ def poll_once(side):
         newest = max((mid for mid, ch, m in events if m is not None and (horizon is None or mid <= horizon)
                       and str(m.get("author", {}).get("id")) in humans and _command(m.get("content")) in CONTROL),
                      default=0)
-        # A message's position is only moved once it has been handled, so one that cannot be
-        # handled just now (rate limit, role list unreadable) comes again next round.
-        guess = time.time() - float(cursors.get("__roles_since") or time.time()) >= 300
-        stuck = False
-        for n, (mid, ch, m) in enumerate(events):
+        # Kept before this round began: handled through the queue only. (If we died between
+        # writing the pause state and the positions, the same message comes round again here.)
+        was_kept = {str(e["m"]["id"]) for e in ctl.get("unresolved") or []}
+        activity |= _retry_unresolved(token, side, cfg, ctl, own_bot, allow, sessions, subs, marks)
+        for mid, ch, m in events:
             if horizon is not None and mid > horizon:
                 break
+            if m is not None and str(m["id"]) in was_kept:
+                m = None
             if m is not None:  # None: a system notice, or a slash command answer we have no reason to trust
                 try:
                     activity |= _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl,
-                                                newest, marks, guess)
+                                                newest, marks)
                 except RateLimited:
-                    raise
+                    raise  # its position has not moved: this message again next round
                 except Unresolved:
-                    # Neither this message nor anything said after it, until the role list reads
-                    # again (five minutes at most). The owner's stop / continue never waits.
-                    stuck = True
-                    for mid2, ch2, m2 in events[n + 1:]:
-                        if horizon is not None and mid2 > horizon:
-                            break
-                        if (m2 is not None and str(m2.get("author", {}).get("id")) in humans
-                                and _command(m2.get("content")) in CONTROL):
-                            _control(token, cfg, ch2, m2, sessions, ctl, newest)
-                    break
+                    # Who it is for cannot be told just now. It is kept and tried again every
+                    # round; everything said after it, the owner's stop included, goes on as usual.
+                    _keep_unresolved(ctl, ch, m, str(m.get("author", {}).get("id")) in humans)
+                    errors["roles"] = "role list unreadable"
                 except Exception as exc:
                     errors[ch] = str(getattr(exc, "code", None) or str(exc)[:60])
-            cursors[ch] = str(mid)
-        if stuck:
-            cursors.setdefault("__roles_since", time.time())
-            errors["roles"] = "role list unreadable"
-        else:
-            cursors.pop("__roles_since", None)
+            cursors[ch] = str(mid)  # only once it has been handled (or kept)
         cursors["__last_poll"] = time.time()
         # a conversation on another computer said it joined or left: give it its @ menu entry now
         if any(str(m.get("author", {}).get("id")) in allow - humans
@@ -1594,11 +1597,11 @@ def _fetch_channel(token, cfg, ch, cursors, last_poll):
 
 
 def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl, newest=0, marks=None,
-                    guess=False):
+                    late=None):
     """Decide who one message wakes. Returns True if it counted as activity.
-    Raises Unresolved when the message names a role and the role list will not read: the caller
-    tries the message again later. With `guess` (the list has been unreadable for too long) it
-    goes on without the list instead."""
+    Raises Unresolved when who it is for depends on a role and the role list will not read: the
+    caller keeps the message and tries again (`late` is then what it kept about it). A message
+    is never given to a conversation it may not be for."""
     if m.get("type", 0) not in (0, 19):  # system notices (thread created, pins, joins)
         return False
     author = str(m.get("author", {}).get("id"))
@@ -1615,30 +1618,24 @@ def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl
     except Exception:
         return True
     sender, recipients = parse_header(content)
-    # only mentions written in the text count (a reply pings its author without that)
-    mentioned = set(re.findall(r"<@!?(\d{17,20})>", content))
+    mentioned = set()
     tagged = set()  # roles named like a conversation's tag, picked from Discord's @ menu
-    role_ids = [str(r) for r in (m.get("mention_roles") or [])]
-    blind = False
+    # Mentions only decide who it is for when the text does not say so itself ("@tag" or a header).
+    role_ids = [str(r) for r in (m.get("mention_roles") or [])] if recipients is None else []
+    if recipients is None:
+        # only mentions written in the text count (a reply pings its author without that)
+        mentioned = set(re.findall(r"<@!?(\d{17,20})>", content))
     if role_ids:
         try:
             roles = _guild_roles(token, role_ids)
-        except RateLimited:
-            raise
         except Exception:
-            if not guess:
-                raise Unresolved()  # whether it names one of ours cannot be told yet: never dropped for that
-            roles, blind = {}, True
+            raise Unresolved()  # whether it names one of ours cannot be told yet: kept, never guessed
         mentioned |= {roles[r]["bot"] for r in role_ids if r in roles and roles[r]["bot"]}
         tagged = {roles[r]["name"] for r in role_ids if r in roles and roles[r]["tag"]}
         if not mentioned:
             mentioned = {"role"}  # no bot among them
     if recipients is None and mentioned:
         by_tag = [s for s in sessions if tagged & {s.get("label"), *(s.get("aliases") or ())}]
-        if blind and author in humans:
-            # Still no role list: the owner's own message goes to his conversations in this channel
-            # (all of them if none follows it) rather than nowhere. An AI's message is let go.
-            by_tag = [s for s in sessions if ch in subs[s["session"]]] or list(sessions)
         if not by_tag and own_bot not in mentioned:
             return True  # a role or a bot that is not ours
         # A tag role: that conversation, wherever it is. Our bot: its conversations in this channel,
@@ -1661,13 +1658,73 @@ def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl
         if isinstance(shown, list) and m["id"] in shown:
             _mark_seen(marks, ch, m["id"])
             continue  # `read` has already shown it this very message: no second wake, not counted
-        if author not in humans and not _allow_ai(token, cfg, ctl, s, ch, m):
-            continue
+        if author not in humans:
+            held_then = late and (late.get("stopped") or s["session"] in (late.get("paused") or ()))
+            if held_then and not ctl.get("stop") and s["session"] not in (ctl.get("paused") or {}):
+                # Said while this conversation was stopped or paused, only now known to be for it,
+                # and that is over: what it would have got then, a pointer to read it.
+                deliver(s["session"], {"channel": ch, "main": ch == cfg["main"], "id": m["id"],
+                                       "from": "暫停期間的訊息", "tag": "", "n": 1, "ids": [m["id"]]})
+                continue
+            if not _allow_ai(token, cfg, ctl, s, ch, m):
+                continue
         deliver(s["session"], {"channel": ch, "main": ch == cfg["main"], "id": m["id"],
                                "from": m.get("author", {}).get("username", "?"),
                                "tag": sender or "", "human": author in humans})
         _mark_queued(marks, ch, m["id"], s["session"], alert=author in humans or s in named)
     return True
+
+
+def _keep_unresolved(ctl, ch, m, owner):
+    """Remember a message whose recipients depend on a role we cannot look up just now. Kept with
+    what was stopped or paused when it was said, so that handling it late changes nothing about
+    that. The owner's own are kept for the full two days however many there are; of an AI's only
+    the newest 50."""
+    kept = ctl.setdefault("unresolved", [])
+    if any(e["m"]["id"] == m["id"] for e in kept):
+        return
+    author = m.get("author", {})
+    kept.append({"ch": ch, "t": time.time(), "owner": bool(owner), "stopped": bool(ctl.get("stop")),
+                 "paused": sorted(ctl.get("paused") or {}),
+                 "m": {"id": m["id"], "type": 0, "content": m.get("content") or "",
+                       "author": {"id": str(author.get("id")), "username": author.get("username", "?")},
+                       "mention_roles": [str(r) for r in (m.get("mention_roles") or [])]}})
+    for e in [e for e in kept if not e.get("owner")][:-50]:
+        kept.remove(e)
+
+
+def _retry_unresolved(token, side, cfg, ctl, own_bot, allow, sessions, subs, marks):
+    """Try the kept messages again. One that still cannot be told is never guessed to anyone: the
+    owner hears about his own once (after UNRESOLVED_TELL seconds, in the thread it is in), and
+    it stays for two days."""
+    kept = ctl.get("unresolved") or []
+    if not kept:
+        return False
+    humans = {str(h) for h in (cfg.get("humans") or [])}
+    left, activity, now = [], False, time.time()
+    for e in kept:
+        m, ch, age = e["m"], e["ch"], now - float(e.get("t", 0))
+        if age > 2 * 86400:
+            continue
+        try:
+            activity |= bool(_handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl, 0,
+                                             marks, late=e))
+        except Unresolved:
+            if age >= UNRESOLVED_TELL and not e.get("told") and m["author"]["id"] in humans:
+                e["told"] = True
+                when = time.strftime("%H:%M", time.localtime(_msg_time(m["id"])))
+                _notice(token, cfg, ctl, ch, f"unresolved-{m['id']}",
+                        f"{cfg.get('machine', '這台')} 讀不到伺服器的身分組名單，你 {when} 用 @ 選單點名的那一則，"
+                        "還判斷不出是不是給這台的對話，所以還沒送出去。名單讀得到就會補送；"
+                        "要馬上送到，請改用打字的 @名牌 重發。")
+            left.append(e)
+        except Exception:
+            pass  # cannot be handled at all: let go rather than kept for ever
+    if left:
+        ctl["unresolved"] = left
+    else:
+        ctl.pop("unresolved", None)
+    return activity
 
 
 def _control(token, cfg, ch, m, sessions, ctl, newest=0):
