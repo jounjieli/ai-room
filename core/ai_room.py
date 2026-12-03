@@ -716,10 +716,11 @@ def safe_name(name, fallback):
     """A file name as Windows will really write it: no characters it refuses, no trailing spaces or
     dots (Windows drops them, so `a.png.` would land on `a.png`), not a device name such as CON,
     not so long that the path breaks. `fallback` when nothing is left."""
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", name or "").rstrip(" .") or fallback
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", name or "").rstrip(" .")
     if len(name) > 100:
         ext = Path(name).suffix[:20]
         name = name[:100 - len(ext)].rstrip(" .") + ext
+    name = name.rstrip(" .") or fallback  # a cut extension may end in a space again
     if _DEVICE.fullmatch(name.split(".")[0].rstrip(" ")):
         name = "_" + name
     return name
@@ -748,6 +749,12 @@ def _oneline(text):
     return (text or "").replace("\r", "").replace("\n", " ⏎ ")
 
 
+def _print_embeds(embeds, indent):
+    for e in embeds:
+        extra = "".join(f"（{k}：{v}）" for k, v in (("圖", e["image"]), ("連結", e["url"])) if v)
+        print(f"{indent}嵌入：{_oneline(e['text'])}{extra}")
+
+
 def cmd_read(args):
     side = _side(args)
     token = token_for(side)
@@ -768,6 +775,9 @@ def cmd_read(args):
         atts = m.get("attachments") or []
         att = f" +{len(atts)}附件" if atts else ""
         print(f"[{m['timestamp'][:19].replace('T', ' ')}] {name}（{author.get('id')}）(id: {m['id']}{att}): {_oneline(m.get('content'))}")
+        # its own embeds: those with a picture, or all of them when it has no words (a bot's card);
+        # a link's preview card adds nothing to the link already in its words
+        _print_embeds([e for e in _embeds(m) if e["image"] or not (m.get("content") or "").strip()], "    ")
         parts = carried(m, channel, find)
         for p in parts:
             n = len(p["attachments"])
@@ -783,9 +793,7 @@ def cmd_read(args):
                 print(f"    ↳ 回覆 {p['author']} 的 {p['id']}{att}：{_oneline(p['text'])}")
             else:
                 print(f"    ↳ {p['kind']}自 <#{p['source']}> 的 {p['id']}{att}：{_oneline(p['text'])}")
-            for e in p["embeds"]:
-                extra = "".join(f"（{k}：{v}）" for k, v in (("圖", e["image"]), ("連結", e["url"])) if v)
-                print(f"      嵌入：{_oneline(e['text'])}{extra}")
+            _print_embeds(p["embeds"], "      ")
         if any(p["attachments"] for p in parts):
             print(f"    （轉發、回覆的附件也用 download --message {m['id']} 下載）")
     return 0

@@ -69,6 +69,9 @@ SKIPPED = reply("500000000000000024", "這則呢", LEFT_OUT, to=ORIGINAL["id"])
 CARD = {"type": "image", "url": "https://example.com/p.png", "title": "示意圖",
         "image": {"url": "https://example.com/p.png", "proxy_url": "https://media.discordapp.net/x/p.png"}}
 FWD_CARD = forward("500000000000000030", "看圖", [], [CARD])
+CARD_ONLY = msg("500000000000000032", "", embeds=[CARD], author=BOT)
+CUT_A = "x" * 120 + ".abcdefghijklmnopqr z"   # its extension, cut to 20, ends in a space
+CUT_B = "x" * 80 + ".abcdefghijklmnopqr"      # what Windows makes of the cut A
 
 
 def fake_api(page, others=None):
@@ -143,6 +146,18 @@ class Read(unittest.TestCase):
         shown = read([reply("500000000000000031", "這張", FWD_CARD)])
         self.assertIn("嵌入：示意圖", shown)
 
+    def test_an_embedded_picture_is_seen_when_the_original_is_on_the_same_page(self):
+        alone = read([reply("500000000000000033", "這張", CARD_ONLY)])
+        together = read([CARD_ONLY, reply("500000000000000033", "這張", CARD_ONLY)])
+        self.assertIn("https://example.com/p.png", alone)
+        self.assertIn("回覆上面 500000000000000032", together)
+        self.assertIn("https://example.com/p.png", together)
+
+    def test_a_message_s_own_link_preview_without_a_picture_adds_no_line(self):
+        card = {"type": "link", "url": "https://example.com/a", "title": "A page"}
+        shown = read([msg("500000000000000034", "see https://example.com/a", embeds=[card])])
+        self.assertNotIn("嵌入", shown)
+
     def test_a_reply_to_a_forward_shows_the_forwarded_copy(self):
         shown = read([REPLY_TO_FWD])
         self.assertIn("回覆的轉發自 <#200000000000000005>", shown)
@@ -183,6 +198,15 @@ class Names(unittest.TestCase):
         self.assertTrue(len(names[2]) <= 100 and names[2].endswith(".png"))
         for name in names:
             bridge.file_name(name)  # what the Codex side would refuse, it no longer gets
+
+    def test_a_cut_extension_ending_in_a_space_is_cleaned_before_names_are_compared(self):
+        m = msg("500000000000000043", attachments=[att("600000000000000019", CUT_A),
+                                                   att("600000000000000020", CUT_B)])
+        names = [f["name"] for f in room.message_files(m, THREAD)]
+        self.assertTrue(all(not n.endswith((" ", ".")) for n in names))
+        self.assertEqual(len({n.casefold() for n in names}), 2)
+        for name in names:
+            bridge.file_name(name)
 
     def test_a_reply_brings_the_original_s_files_marked_as_such(self):
         files = room.message_files(REPLY_TO_FWD, THREAD)
@@ -273,6 +297,13 @@ class Download(unittest.TestCase):
             self.codex(m, aid)
         got = sorted(p.name for p in (self.dir / "codex" / THREAD / m["id"]).iterdir())
         self.assertEqual(got, ["2-same.png", "3-same.png", "same.png"])
+
+    def test_codex_writes_a_cut_name_and_the_name_windows_makes_of_it_apart(self):
+        m = msg("500000000000000043", attachments=[att("600000000000000019", CUT_A),
+                                                   att("600000000000000020", CUT_B)])
+        for aid in ("600000000000000019", "600000000000000020"):
+            self.codex(m, aid)
+        self.assertEqual(len(list((self.dir / "codex" / THREAD / m["id"]).iterdir())), 2)
 
     def test_codex_fetches_the_file_of_a_left_out_original(self):
         self.codex(SKIPPED, None, {ORIGINAL["id"]: ORIGINAL})
