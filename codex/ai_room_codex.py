@@ -548,7 +548,7 @@ def download(args, token, channel):
     if message.get("id") != mid or message.get("channel_id") != channel:
         raise ValueError("Discord 附件回傳的訊息與指定位置不符。")
     # its own files, then those of a message it forwards or replies to, each named apart
-    files = room.message_files(message, channel)
+    files = room.message_files(message, channel, room.lookup(token, channel))
     if args.attachment:
         aid = snowflake(args.attachment)
         files = [item for item in files if item["attachment"].get("id") == aid]

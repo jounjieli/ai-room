@@ -37,18 +37,26 @@ def msg(mid, content="", attachments=(), author=JJ, **extra):
     return m
 
 
-def forward(mid, text, attachments):
+def forward(mid, text, attachments, embeds=()):
     """What Discord sends for a forward: no words of its own, the copy in a snapshot, and the
     copied files already uploaded again into the thread the forward is in."""
     return msg(mid, flags=16384,
                message_reference={"type": 1, "channel_id": OTHER, "message_id": "500000000000000900"},
-               message_snapshots=[{"message": {"content": text, "attachments": list(attachments)}}])
+               message_snapshots=[{"message": {"content": text, "attachments": list(attachments),
+                                               "embeds": list(embeds)}}])
 
 
-def reply(mid, text, original):
-    return msg(mid, text, type=19, referenced_message=original,
-               message_reference={"type": 0, "channel_id": THREAD,
-                                  "message_id": original["id"] if original else "500000000000000777"})
+LEFT_OUT = object()
+
+
+def reply(mid, text, original, to=None):
+    """`original` None: Discord says it is deleted. LEFT_OUT: Discord did not look it up (the
+    field is missing), which it may do; `to` is then the id replied to."""
+    m = msg(mid, text, type=19, message_reference={"type": 0, "channel_id": THREAD, "message_id": (
+        to or (original["id"] if isinstance(original, dict) else "500000000000000777"))})
+    if original is not LEFT_OUT:
+        m["referenced_message"] = original
+    return m
 
 
 FWD = forward("500000000000000010", "這張有問題", [att("600000000000000001", "image.png"),
@@ -57,16 +65,36 @@ ORIGINAL = msg("500000000000000020", "[Bot]→[JJ]：結果在這", [att("600000
 REPLY = reply("500000000000000021", "這張不對", ORIGINAL)
 GONE = reply("500000000000000022", "這張呢", None)
 REPLY_TO_FWD = reply("500000000000000023", "看這個", FWD)
+SKIPPED = reply("500000000000000024", "這則呢", LEFT_OUT, to=ORIGINAL["id"])
+CARD = {"type": "image", "url": "https://example.com/p.png", "title": "示意圖",
+        "image": {"url": "https://example.com/p.png", "proxy_url": "https://media.discordapp.net/x/p.png"}}
+FWD_CARD = forward("500000000000000030", "看圖", [], [CARD])
 
 
-def read(page):
+def fake_api(page, others=None):
+    """Discord's answers: the page for a list, a single message from `others` (an exception in
+    there is raised, as a failed call would)."""
+    others = others or {}
+
+    def api(token, method, path, body=None, files=None):
+        assert method == "GET", (method, path)
+        if "?limit=" in path:
+            return list(reversed(page))
+        got = others[path.rsplit("/", 1)[1]]
+        if isinstance(got, Exception):
+            raise got
+        return got
+    return api
+
+
+def read(page, others=None):
     out = io.StringIO()
     with contextlib.ExitStack() as ctx:
         ctx.enter_context(patch.object(room, "token_for", return_value="t"))
         ctx.enter_context(patch.object(room, "check_channel"))
         ctx.enter_context(patch.object(room, "_mark_read"))
         ctx.enter_context(patch.object(room, "config", return_value={"main": THREAD}))
-        ctx.enter_context(patch.object(room, "api", return_value=list(reversed(page))))
+        ctx.enter_context(patch.object(room, "api", side_effect=fake_api(page, others)))
         ctx.enter_context(contextlib.redirect_stdout(out))
         room.cmd_read(types.SimpleNamespace(side="claude", thread=THREAD, limit=20, session=None))
     return out.getvalue()
@@ -90,7 +118,30 @@ class Read(unittest.TestCase):
         self.assertEqual(shown.count("結果在這"), 1)
 
     def test_a_reply_to_a_deleted_message_says_so(self):
-        self.assertIn("原訊息已刪除或讀不到", read([GONE]))
+        self.assertIn("原訊息已刪除", read([GONE]))
+
+    def test_a_left_out_original_on_the_page_is_pointed_to(self):
+        shown = read([ORIGINAL, SKIPPED])
+        self.assertIn("回覆上面 500000000000000020（bot +1附件）", shown)
+
+    def test_a_left_out_original_off_the_page_is_fetched(self):
+        shown = read([SKIPPED], {ORIGINAL["id"]: ORIGINAL})
+        self.assertIn("回覆 bot 的 500000000000000020 +1附件：[Bot]→[JJ]：結果在這", shown)
+
+    def test_a_left_out_original_discord_cannot_find_is_deleted(self):
+        shown = read([SKIPPED], {ORIGINAL["id"]: RuntimeError("Discord 404: Unknown Message")})
+        self.assertIn("原訊息已刪除", shown)
+
+    def test_a_left_out_original_that_fails_to_load_is_not_called_deleted(self):
+        shown = read([SKIPPED], {ORIGINAL["id"]: RuntimeError("Discord 503: busy")})
+        self.assertIn("原訊息現在讀不到", shown)
+        self.assertNotIn("已刪除", shown)
+
+    def test_a_picture_shown_as_an_embed_is_described_with_its_link(self):
+        shown = read([FWD_CARD])
+        self.assertIn("嵌入：示意圖（圖：https://example.com/p.png）", shown)
+        shown = read([reply("500000000000000031", "這張", FWD_CARD)])
+        self.assertIn("嵌入：示意圖", shown)
 
     def test_a_reply_to_a_forward_shows_the_forwarded_copy(self):
         shown = read([REPLY_TO_FWD])
@@ -115,6 +166,23 @@ class Names(unittest.TestCase):
 
     def test_a_message_s_own_files_keep_their_old_names(self):
         self.assertEqual([f["name"] for f in room.message_files(ORIGINAL, THREAD)], ["report.html"])
+
+    def test_names_windows_would_fold_together_are_kept_apart(self):
+        m = msg("500000000000000041", attachments=[att("600000000000000013", "same.png"),
+                                                   att("600000000000000014", "same.png."),
+                                                   att("600000000000000015", "same.png ")])
+        self.assertEqual([f["name"] for f in room.message_files(m, THREAD)],
+                         ["same.png", "2-same.png", "3-same.png"])
+
+    def test_device_names_and_empty_or_long_names_are_made_writable(self):
+        m = msg("500000000000000042", attachments=[att("600000000000000016", "con.txt"),
+                                                   att("600000000000000017", " . "),
+                                                   att("600000000000000018", "x" * 300 + ".png")])
+        names = [f["name"] for f in room.message_files(m, THREAD)]
+        self.assertEqual(names[:2], ["_con.txt", "600000000000000017"])
+        self.assertTrue(len(names[2]) <= 100 and names[2].endswith(".png"))
+        for name in names:
+            bridge.file_name(name)  # what the Codex side would refuse, it no longer gets
 
     def test_a_reply_brings_the_original_s_files_marked_as_such(self):
         files = room.message_files(REPLY_TO_FWD, THREAD)
@@ -156,10 +224,27 @@ class Download(unittest.TestCase):
         self.assertEqual(got, [f"{FWD['id']}-fwd-2-image.png", f"{FWD['id']}-fwd-image.png"])
         self.assertNotEqual((self.dir / THREAD / got[0]).read_bytes(), (self.dir / THREAD / got[1]).read_bytes())
 
-    def codex(self, message, attachment):
+    def test_claude_keeps_names_windows_would_fold_together_in_separate_files(self):
+        m = msg("500000000000000041", attachments=[att("600000000000000013", "same.png"),
+                                                   att("600000000000000014", "same.png."),
+                                                   att("600000000000000015", "same.png ")])
+        with contextlib.ExitStack() as ctx:
+            ctx.enter_context(patch.object(room, "token_for", return_value="t"))
+            ctx.enter_context(patch.object(room, "check_channel"))
+            ctx.enter_context(patch.object(room, "api", return_value=m))
+            ctx.enter_context(patch("urllib.request.urlopen",
+                                    side_effect=lambda req, timeout: _Body(req.full_url.split("/")[5].encode())))
+            ctx.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            room.cmd_download(types.SimpleNamespace(side="claude", thread=THREAD, message=m["id"], session=None))
+        got = {p.name: p.read_bytes() for p in (self.dir / THREAD).iterdir()}
+        self.assertEqual(len(got), 3)
+        self.assertEqual(len(set(got.values())), 3)
+
+    def codex(self, message, attachment, others=None):
         opener = types.SimpleNamespace(open=lambda req, timeout: _Body(b"abc"))
         with contextlib.ExitStack() as ctx:
-            ctx.enter_context(patch.object(room, "api", return_value=message))
+            ctx.enter_context(patch.object(room, "api", side_effect=lambda t, method, path, *x: (
+                message if path.endswith(message["id"]) else (others or {})[path.rsplit("/", 1)[1]])))
             ctx.enter_context(patch.object(bridge, "build_opener", return_value=opener))
             ctx.enter_context(contextlib.redirect_stdout(io.StringIO()))
             return bridge.download(types.SimpleNamespace(message=message["id"], attachment=attachment), "t", THREAD)
@@ -179,6 +264,19 @@ class Download(unittest.TestCase):
     def test_codex_fetches_the_file_of_the_message_replied_to(self):
         self.codex(REPLY, None)
         self.assertTrue((self.dir / "codex" / THREAD / REPLY["id"] / "re-report.html").exists())
+
+    def test_codex_keeps_names_windows_would_fold_together_in_separate_files(self):
+        m = msg("500000000000000041", attachments=[att("600000000000000013", "same.png"),
+                                                   att("600000000000000014", "same.png."),
+                                                   att("600000000000000015", "same.png ")])
+        for aid in ("600000000000000013", "600000000000000014", "600000000000000015"):
+            self.codex(m, aid)
+        got = sorted(p.name for p in (self.dir / "codex" / THREAD / m["id"]).iterdir())
+        self.assertEqual(got, ["2-same.png", "3-same.png", "same.png"])
+
+    def test_codex_fetches_the_file_of_a_left_out_original(self):
+        self.codex(SKIPPED, None, {ORIGINAL["id"]: ORIGINAL})
+        self.assertTrue((self.dir / "codex" / THREAD / SKIPPED["id"] / "re-report.html").exists())
 
     def test_codex_still_refuses_a_url_that_is_not_that_file(self):
         odd = forward("500000000000000050", "x", [dict(att("600000000000000021", "a.png"),
