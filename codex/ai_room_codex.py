@@ -547,22 +547,28 @@ def download(args, token, channel):
     message = room.api(token, "GET", f"/channels/{channel}/messages/{mid}")
     if message.get("id") != mid or message.get("channel_id") != channel:
         raise ValueError("Discord 附件回傳的訊息與指定位置不符。")
-    attachments = message.get("attachments", [])
+    # its own files, then those of a message it forwards or replies to, each named apart
+    files = room.message_files(message, channel)
     if args.attachment:
         aid = snowflake(args.attachment)
-        attachments = [attachment for attachment in attachments if attachment.get("id") == aid]
-    if len(attachments) != 1:
+        files = [item for item in files if item["attachment"].get("id") == aid]
+    if len(files) != 1:
+        if not args.attachment and files:
+            listing = "；".join(f"{item['attachment'].get('id')} {item['name']}" for item in files)
+            raise ValueError(f"這則有 {len(files)} 個附件（含轉發、回覆的原訊息），"
+                             f"請用 --attachment 指定編號，一次一個：{listing}")
         raise ValueError("找不到唯一的附件。訊息有多個附件時，請用 --attachment 指定編號。")
-    attachment = attachments[0]
+    attachment = files[0]["attachment"]
+    source = snowflake(files[0]["channel"])  # where it was posted: another thread for a forward
     aid = snowflake(attachment["id"])
-    name = file_name(attachment["filename"])
+    name = file_name(files[0]["name"])
     size = attachment["size"]
     if not isinstance(size, int) or not 0 <= size <= MAX_FILE:
         raise ValueError("附件最多 20 MiB。")
 
     url = urlsplit(attachment["url"])
     if (url.scheme != "https" or url.netloc not in ("cdn.discordapp.com", "media.discordapp.net")
-            or not url.path.startswith(f"/attachments/{channel}/{aid}/")):
+            or not url.path.startswith(f"/attachments/{source}/{aid}/")):
         raise ValueError("附件不是來自這則 Discord 訊息的下載網址。")
     opener = build_opener(NoRedirect)
     with opener.open(Request(url.geturl(), headers={"User-Agent": room.UA}), timeout=30) as response:

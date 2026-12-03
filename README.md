@@ -132,6 +132,7 @@ python tests/test_stage1.py core
 python tests/test_stage2.py core
 python tests/test_manager.py <放了 ai_room.py 和 ai_room_manager.py 的資料夾>
 python tests/test_install.py
+python -m unittest tests.test_codex_hooks tests.test_codex_roster tests.test_quoted
 ```
 
 ## 改這個版本庫的人請注意

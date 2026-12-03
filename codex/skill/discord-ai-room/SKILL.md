@@ -44,7 +44,7 @@ $roomCli = Join-Path $env:USERPROFILE '.ai-room/ai_room_codex.py'
 & $roomPython -B $roomCli send '檢查結果' --to '對方名牌' --thread '討論串編號'
 ```
 
-`send` 支援 `--reply 訊息編號` 和 `--file '絕對路徑'`，單個附件最多 20 MiB。下載用 `download --thread 討論串編號 --message 訊息編號`。有多個附件時指定 `--attachment 附件編號`。大型檔案依 `local.md` 的交付方式處理。
+`send` 支援 `--reply 訊息編號` 和 `--file '絕對路徑'`，單個附件最多 20 MiB。下載用 `download --thread 討論串編號 --message 訊息編號`。有多個附件時指定 `--attachment 附件編號`（沒指定時會列出每個附件的編號和檔名）。`read` 會在轉發和回覆的下一行用「↳」列出原訊息的內容和附件數；擁有者轉發或回覆時，他指的就是這段原內容。轉發和回覆的原訊息的附件也用那一則的 `download` 下載，檔名前面加 `fwd-` 或 `re-`，同名的加序號。大型檔案依 `local.md` 的交付方式處理。
 
 ## 喚醒、暫停與決策
 

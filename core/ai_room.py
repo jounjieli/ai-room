@@ -626,6 +626,66 @@ def _my_label(side):
     return e["label"] if e else None
 
 
+def _snapshots(m, channel):
+    """The copies a forwarded message carries (Discord puts them in `message_snapshots`, not in
+    `content`). The original's id and channel are in the forward's `message_reference`; its files
+    are copied into the channel the forward is in (`channel`), and are fetched from there."""
+    ref = m.get("message_reference") or {}
+    return [{"kind": "轉發", "channel": channel, "source": str(ref.get("channel_id") or channel),
+             "id": ref.get("message_id"), "author": None, "text": (s.get("message") or {}).get("content") or "",
+             "attachments": (s.get("message") or {}).get("attachments") or []}
+            for s in m.get("message_snapshots") or []]
+
+
+def carried(m, channel):
+    """What one message shows besides its own words and files: the copy a forward carries, and the
+    message it replies to (with that one's forwarded copy, if it is a forward itself). Each part has
+    the channel its files were posted in, so they can be fetched; `text` is None when the replied-to
+    message is gone or Discord did not send it."""
+    parts = _snapshots(m, channel)
+    ref = m.get("message_reference") or {}
+    if m.get("type") == 19 and ref.get("type", 0) == 0:  # a reply
+        rm = m.get("referenced_message")
+        if not rm:
+            parts.append({"kind": "回覆", "channel": channel, "id": ref.get("message_id"), "author": None,
+                          "text": None, "attachments": []})
+        else:
+            who = rm.get("author") or {}
+            rch = str(rm.get("channel_id") or channel)
+            parts.append({"kind": "回覆", "channel": rch, "id": rm.get("id"),
+                          "author": who.get("global_name") or who.get("username") or "?",
+                          "text": rm.get("content") or "", "attachments": rm.get("attachments") or []})
+            for p in _snapshots(rm, rch):
+                p["kind"] = "回覆的轉發"
+                parts.append(p)
+    return parts
+
+
+FILE_PREFIX = {"轉發": "fwd-", "回覆": "re-", "回覆的轉發": "re-fwd-"}
+
+
+def message_files(m, channel):
+    """Every file one message shows, its own first, then a forward's and a replied-to message's.
+    Each gets a name no other file of the same message takes: two pasted pictures are both
+    `image.png`, and one must not overwrite the other. Same message, same names, every time."""
+    items = [("", channel, a) for a in m.get("attachments") or []]
+    for p in carried(m, channel):
+        items += [(FILE_PREFIX[p["kind"]], p["channel"], a) for a in p["attachments"]]
+    used, out = set(), []
+    for i, (prefix, ch, a) in enumerate(items, 1):
+        base = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", a.get("filename") or str(a.get("id")))
+        name, k = prefix + base, i
+        while name.lower() in used:  # Windows does not tell IMAGE.png from image.png
+            name, k = f"{prefix}{k}-{base}", k + 1
+        used.add(name.lower())
+        out.append({"channel": ch, "attachment": a, "name": name})
+    return out
+
+
+def _oneline(text):
+    return (text or "").replace("\r", "").replace("\n", " ⏎ ")
+
+
 def cmd_read(args):
     side = _side(args)
     token = token_for(side)
@@ -635,6 +695,7 @@ def cmd_read(args):
     if msgs:
         _mark_read(_session_quiet(args), channel, [m["id"] for m in msgs], side)
     cfg = config()
+    shown = {m["id"] for m in msgs}
     for m in reversed(msgs):
         author = m.get("author", {})
         name = author.get("global_name") or author.get("username", "?")
@@ -643,8 +704,21 @@ def cmd_read(args):
             name, author = f"{said['author'].get('username')}（本人，由 {name} 的斜線指令代發）", said["author"]
         atts = m.get("attachments") or []
         att = f" +{len(atts)}附件" if atts else ""
-        text = (m.get("content") or "").replace("\r", "").replace("\n", " ⏎ ")
-        print(f"[{m['timestamp'][:19].replace('T', ' ')}] {name}（{author.get('id')}）(id: {m['id']}{att}): {text}")
+        print(f"[{m['timestamp'][:19].replace('T', ' ')}] {name}（{author.get('id')}）(id: {m['id']}{att}): {_oneline(m.get('content'))}")
+        parts = carried(m, channel)
+        for p in parts:
+            n = len(p["attachments"])
+            att = f" +{n}附件" if n else ""
+            if p["kind"] == "回覆" and p["text"] is None:
+                print(f"    ↳ 回覆 {p['id']}：原訊息已刪除或讀不到")
+            elif p["kind"] == "回覆" and p["id"] in shown:  # its whole text is already on this page
+                print(f"    ↳ 回覆上面 {p['id']}（{p['author']}{att}）")
+            elif p["kind"] == "回覆":
+                print(f"    ↳ 回覆 {p['author']} 的 {p['id']}{att}：{_oneline(p['text'])}")
+            else:
+                print(f"    ↳ {p['kind']}自 <#{p['source']}> 的 {p['id']}{att}：{_oneline(p['text'])}")
+        if any(p["attachments"] for p in parts):
+            print(f"    （轉發、回覆的附件也用 download --message {m['id']} 下載）")
     return 0
 
 
@@ -804,15 +878,16 @@ def cmd_download(args):
     m = api(token, "GET", f"/channels/{channel}/messages/{args.message}")
     out = FILES / channel
     out.mkdir(parents=True, exist_ok=True)
-    for a in m.get("attachments") or []:
-        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", a.get("filename") or a["id"])
-        dest = out / f"{args.message}-{name}"
+    files = message_files(m, channel)  # its own, and those of what it forwards or replies to
+    for item in files:
+        a = item["attachment"]
+        dest = out / f"{args.message}-{item['name']}"
         req = urllib.request.Request(a["url"], headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
             f.write(r.read())
         print(f"{dest}  SHA-256 {sha256_file(dest)}  ({a.get('size')} bytes)")
-    if not m.get("attachments"):
-        print("這則訊息沒有附件。")
+    if not files:
+        print("這則訊息沒有附件（轉發和回覆的原訊息也沒有）。")
     return 0
 
 
