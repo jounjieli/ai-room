@@ -50,29 +50,42 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-_channel = {"key": None, "data": None}
+_channel = {"key": None, "data": None, "fixed": None}
+FIXED = ("guildId", "channelId", "expectedBotId")
 
 
 def connector():
     """channel.json. The collector runs for days, and another computer joining adds its Bot to
-    wakeAllowFrom here, so it is read again whenever the file changes. While a changed copy will
-    not read (half saved, a typo) the last good one stays in use; `install.py --check` says what
-    is wrong with it."""
+    wakeAllowFrom here, so a changed file is read again and a new wakeAllowFrom takes effect at
+    once. The server, the channel and this side's Bot are fixed for the life of the program: if
+    they change it stops collecting and asks to be started again. Missing, unreadable or with a
+    wakeAllowFrom that is not a list of Discord IDs, it stops collecting until the file is right
+    again: a Bot taken off the list must not keep waking anyone."""
     path = CONNECTOR / "channel.json"
-    try:
-        stat = path.stat()
-        key = (str(path), stat.st_mtime_ns, stat.st_size)
-        if key != _channel["key"]:
-            data = json.loads(path.read_text("utf-8-sig"))
-            _channel.update(key=key, data=data)
-    except (OSError, ValueError):
-        if _channel["data"] is None or _channel["key"][0] != str(path):
-            raise
+    raw = path.read_bytes()  # a few hundred bytes: compared whole, file times can be too coarse
+    key = (str(path), raw)
+    if key != _channel["key"]:
+        data = json.loads(raw.decode("utf-8-sig"))
+        allow = data.get("wakeAllowFrom") if isinstance(data, dict) else None
+        if not isinstance(allow, list):
+            raise ValueError("channel.json 的 wakeAllowFrom 要是一串 Discord 編號。")
+        for item in allow:
+            snowflake(str(item))
+        fixed = (str(path), *(data.get(name) for name in FIXED))
+        if _channel["fixed"] is None or _channel["fixed"][0] != str(path):
+            # Pinned once all three are real IDs: until then config() refuses to run anyway, and
+            # filling in a missing one must not ask for a restart.
+            if all(isinstance(value, str) and SNOWFLAKE.fullmatch(value) for value in fixed[1:]):
+                _channel["fixed"] = fixed
+        elif fixed != _channel["fixed"]:
+            raise ValueError("channel.json 的伺服器、頻道或 expectedBotId 改了，這個收件程式要重開才會用新的："
+                             "先結束它，再用原本的捷徑啟動。改回原值就恢復。")
+        _channel.update(key=key, data=data)
     return _channel["data"]
 
 
 def _forget_channel():
-    _channel.update(key=None, data=None)
+    _channel.update(key=None, data=None, fixed=None)
 
 
 connector.cache_clear = _forget_channel

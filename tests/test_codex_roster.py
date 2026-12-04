@@ -73,33 +73,57 @@ class RosterCheck(unittest.TestCase):
             self.assertEqual(bridge.identity()[1]["id"], BOT)
 
     def test_channel_settings_update_without_restarting(self):
-        """Another computer joining adds its Bot to wakeAllowFrom; the running collector must take it."""
+        """Another computer joining adds its Bot to wakeAllowFrom; the running collector must take it.
+        Taking one off must work too, and nothing else in channel.json changes under it."""
         target = {"guildId": GUILD, "channelId": MAIN, "expectedBotId": BOT, "wakeAllowFrom": [JJ]}
         common = {"guild": GUILD, "main": MAIN}
         bridge.connector.cache_clear()
         self.addCleanup(bridge.connector.cache_clear)
         with tempfile.TemporaryDirectory(prefix="discord-connector-test-") as name, contextlib.ExitStack() as ctx:
             directory = Path(name).resolve()
+            assert directory.is_relative_to(Path(tempfile.gettempdir()).resolve())
             settings = directory / "channel.json"
             ctx.enter_context(patch.object(bridge, "CONNECTOR", directory))
             ctx.enter_context(patch.object(bridge, "shared_config", return_value=common))
 
-            settings.write_text("{", "utf-8")
-            with self.assertRaises(ValueError):  # nothing good read yet: say so
-                bridge.config()
-            settings.write_text(json.dumps(target), "utf-8")
-            self.assertEqual(set(bridge.config()["allow"]), {BOT, JJ})
+            def allowed():
+                return set(bridge.config()["allow"])
 
-            settings.write_text(json.dumps({**target, "wakeAllowFrom": [JJ, PEER_BOT]}), "utf-8")
-            self.assertEqual(set(bridge.config()["allow"]), {BOT, JJ, PEER_BOT})
+            def write(data):
+                settings.write_text(data if isinstance(data, str) else json.dumps(data), "utf-8")
 
-            settings.write_text('{"guildId": ', "utf-8")  # half saved: keep the last good one
-            self.assertEqual(set(bridge.config()["allow"]), {BOT, JJ, PEER_BOT})
+            with self.assertRaises(OSError):  # no file yet
+                allowed()
+            write({**target, "expectedBotId": "<Bot ID>"})
+            with self.assertRaisesRegex(ValueError, "expectedBotId"):
+                allowed()
+            write(target)  # filling it in needs no restart
+            self.assertEqual(allowed(), {BOT, JJ})
+
+            write({**target, "wakeAllowFrom": [JJ, PEER_BOT]})
+            self.assertEqual(allowed(), {BOT, JJ, PEER_BOT})
+            write(target)  # taken off again: no longer wakes anyone
+            self.assertEqual(allowed(), {BOT, JJ})
+
+            write({**target, "wakeAllowFrom": [JJ, PEER_BOT]})
+            self.assertEqual(allowed(), {BOT, JJ, PEER_BOT})
+            for broken in ('{"guildId": ', "[]", {**target, "wakeAllowFrom": PEER_BOT},
+                           {**target, "wakeAllowFrom": [JJ, "peer"]}):
+                write(broken)  # nothing collected while it is wrong, not the old list
+                with self.assertRaises(ValueError):
+                    allowed()
             settings.unlink()
-            self.assertEqual(set(bridge.config()["allow"]), {BOT, JJ, PEER_BOT})
+            with self.assertRaises(OSError):
+                allowed()
+            write(target)
+            self.assertEqual(allowed(), {BOT, JJ})
 
-            settings.write_text(json.dumps(target), "utf-8")
-            self.assertEqual(set(bridge.config()["allow"]), {BOT, JJ})
+            for name_, value in (("expectedBotId", PEER_BOT), ("channelId", TASK), ("guildId", MAIN)):
+                write({**target, name_: value})
+                with self.assertRaisesRegex(ValueError, "重開"):
+                    allowed()
+            write({**target, "wakeAllowFrom": [JJ, PEER_BOT]})  # back to what it started with
+            self.assertEqual(allowed(), {BOT, JJ, PEER_BOT})
 
     def test_shared_authorization_updates_without_restarting(self):
         target = {
