@@ -244,17 +244,21 @@ def register(token, app, cfg):
 _ROSTER = {"t": 0.0, "rows": []}
 
 
-def choices(token, cfg, typed):
-    """The conversations to offer while JJ types the target of /叫 (the roster, kept for 15 seconds)."""
+def choices(token, cfg, typed, here=""):
+    """The conversations to offer while JJ types the target of /叫 (the roster, kept for 15 seconds).
+    Those taking part in the thread or channel he is typing in (`here`) come first and say so;
+    Discord shows at most 25, so they are never the ones cut off."""
     if time.time() - _ROSTER["t"] > 15:
         _ROSTER.update(t=time.time(), rows=roster(token, cfg))
-    out = []
+    first, rest = [], []
     for r in _ROSTER["rows"]:
         for w in r["who"]:
-            shown = f"{w['label']}（{r['machine']}" + (f"・{w['note']}" if w["note"] else "") + "）"
+            inside = bool(here) and here in w["threads"]
+            shown = (f"{w['label']}（" + ("在這個串・" if inside else "") + r["machine"]
+                     + (f"・{w['note']}" if w["note"] else "") + "）")
             if (typed or "").lower() in shown.lower():
-                out.append({"name": shown[:100], "value": w["label"][:100]})
-    return out[:25]
+                (first if inside else rest).append({"name": shown[:100], "value": w["label"][:100]})
+    return (first + rest)[:25]
 
 
 def act(token, cfg, app, name, options):
@@ -316,7 +320,8 @@ def handle(token, cfg, app, it):
         allowed = user in {str(h) for h in (cfg.get("humans") or [])}
         if it.get("type") == 4:  # he is typing the target of /叫
             typed = next((o.get("value") for o in (data.get("options") or []) if o.get("focused")), "")
-            room.api(token, "POST", base, {"type": 8, "data": {"choices": choices(token, cfg, typed) if allowed else []}})
+            here = str(it.get("channel_id") or (it.get("channel") or {}).get("id") or "")
+            room.api(token, "POST", base, {"type": 8, "data": {"choices": choices(token, cfg, typed, here) if allowed else []}})
             return
         if it.get("type") != 2:
             return

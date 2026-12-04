@@ -135,6 +135,21 @@ invoke("叫", {"對象": "沒這個人", "內容": "x"})
 check("/叫 an unknown tag is refused privately", sent[0][2]["data"].get("flags") == 64 and "名冊上沒有" in sent[0][2]["data"]["content"])
 invoke("叫", {"對象": "pc2"}, kind=4)
 check("typing the target offers matching conversations", sent[0][2]["type"] == 8 and [c["value"] for c in sent[0][2]["data"]["choices"]] == ["PC2-訓練"])
+invoke("叫", {"對象": ""}, kind=4)
+offered = sent[0][2]["data"]["choices"]
+check("in a thread, those taking part in it come first and say so",
+      [c["value"] for c in offered] == ["Claude", "PC2-訓練", "Codex"]
+      and "在這個串" in offered[0]["name"] and "在這個串" in offered[1]["name"] and "在這個串" not in offered[2]["name"])
+invoke("叫", {"對象": ""}, kind=4, where={"guild_id": "1", "channel_id": MAIN, "channel": {"id": MAIN}})
+check("in the main channel, those taking part in it come first",
+      [c["value"] for c in sent[0][2]["data"]["choices"]] == ["Claude", "Codex", "PC2-訓練"])
+saved_rows = mgr._ROSTER["rows"]
+mgr._ROSTER["rows"] = [{"machine": "PC9", "who": [{"label": f"其他{i}", "threads": [MAIN], "note": ""} for i in range(30)]
+                                                 + [{"label": "這串的", "threads": [T1], "note": ""}]}]
+invoke("叫", {"對象": ""}, kind=4)
+offered = sent[0][2]["data"]["choices"]
+check("Discord's limit of 25 never cuts off those in this thread", len(offered) == 25 and offered[0]["value"] == "這串的")
+mgr._ROSTER["rows"] = saved_rows
 invoke("叫", {"對象": ""}, user=OTHER, kind=4)
 check("someone else gets no suggestions", sent[0][2]["data"]["choices"] == [])
 invoke("停", user=OTHER)
