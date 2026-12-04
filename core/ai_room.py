@@ -205,11 +205,14 @@ def token_for(side):
     tf = sc.get("token_file")
     if tf:
         try:
-            for line in Path(tf).read_text("ascii").splitlines():
-                if line.startswith("DISCORD_BOT_TOKEN="):
-                    return line.split("=", 1)[1].strip()
+            data = Path(tf).read_bytes()
         except OSError:
-            pass
+            return ""
+        # Notepad may save it with a byte-order mark, and Windows PowerShell's ">" writes UTF-16
+        encoding = "utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+        for line in data.decode(encoding, errors="replace").splitlines():
+            if line.strip().startswith("DISCORD_BOT_TOKEN="):
+                return line.split("=", 1)[1].strip()
     return ""
 
 

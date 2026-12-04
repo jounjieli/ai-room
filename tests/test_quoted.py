@@ -349,5 +349,35 @@ class Download(unittest.TestCase):
             self.codex(odd, None)
 
 
+class TokenFile(unittest.TestCase):
+    """The owner writes the Claude side's token file by hand: Notepad, or PowerShell's ">"."""
+
+    @classmethod
+    def setUpClass(cls):
+        # the Codex bridge puts its own token_for into the core it binds: read the core's own
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ai_room_own", REPO / "core" / "ai_room.py")
+        cls.core = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.core)
+
+    def token(self, data):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "token.env"
+            path.write_bytes(data)
+            with patch.object(self.core, "config", return_value={"sides": {"claude": {"token_file": str(path)}}}):
+                return self.core.token_for("claude")
+
+    def test_plain_with_a_byte_order_mark_and_utf16(self):
+        line = "DISCORD_BOT_TOKEN=fixture.test.credential\r\n"
+        for data in (line.encode("ascii"), b"\xef\xbb\xbf" + line.encode("ascii"), line.encode("utf-16")):
+            with self.subTest(data=data[:4]):
+                self.assertEqual(self.token(data), "fixture.test.credential")
+
+    def test_missing_or_without_the_line_gives_nothing(self):
+        self.assertEqual(self.token(b"something else\n"), "")
+        with patch.object(self.core, "config", return_value={"sides": {"claude": {"token_file": "C:/no/such/file"}}}):
+            self.assertEqual(self.core.token_for("claude"), "")
+
+
 if __name__ == "__main__":
     unittest.main()
