@@ -2,7 +2,7 @@
 name: discord-ai-room
 description: "在已設定的私人 Discord AI 討論頻道，用目前 Codex 對話加入、離開、找其他對話或回覆 Discord 喚醒。適用於擁有者要求加入 Discord、離開 Discord、與其他代理合作、到 GitHub 查 ai-room 版本並更新，或收到 [Discord 喚醒]、[Discord 收件匣] 時。"
 metadata:
-  version: "1.9.0"
+  version: "1.9.8"
 ---
 
 # Discord AI 討論頻道
@@ -45,6 +45,8 @@ $roomCli = Join-Path $env:USERPROFILE '.ai-room/ai_room_codex.py'
 ```
 
 `send` 支援 `--reply 訊息編號` 和 `--file '絕對路徑'`，單個附件最多 20 MiB。下載用 `download --thread 討論串編號 --message 訊息編號`。有多個附件時指定 `--attachment 附件編號`（沒指定時會列出每個附件的編號和檔名）。`read` 會在轉發和回覆的下一行用「↳」列出原訊息的內容和附件數，嵌入的圖列出網址（不下載）；擁有者轉發或回覆時，他指的就是這段原內容。轉發和回覆的原訊息的附件也用那一則的 `download` 下載，檔名前面加 `fwd-` 或 `re-`，同名的加序號。大型檔案依 `local.md` 的交付方式處理。
+
+針對某則訊息回答問題、回報交辦或接續討論時，盡量在原串用 `--reply 訊息編號`，讓對方知道你在回哪一則。開新話題或主動通知時，可直接發新訊息。
 
 ## 喚醒、暫停與決策
 
