@@ -2323,14 +2323,14 @@ def _note_running(side, say=None):
     """Write down which program files this collector runs. Replacing them does not change a
     program already running, so the installer compares these with the installed ones and says when
     it has to be started again."""
-    files = {}
-    for path in {Path(__file__).resolve(), Path(sys.argv[0]).resolve()}:
-        if path.suffix == ".py" and path.is_file():
-            with open(path, "rb") as f:
-                files[path.name] = hashlib.sha256(f.read()).hexdigest()
-    try:
+    try:  # only a note for the installer: nothing here may keep the collector from starting
+        files = {}
+        for path in {Path(__file__).resolve(), Path(sys.argv[0]).resolve()}:
+            if path.suffix == ".py" and path.is_file():
+                with open(path, "rb") as f:
+                    files[path.name] = hashlib.sha256(f.read()).hexdigest()
         write_json(STATE / f"receiver-{side}.json", {"pid": os.getpid(), "started": time.time(), "files": files})
-    except OSError as exc:
+    except Exception as exc:
         if say is not None:
             say(f"collector for {side}: could not write which files it runs: {type(exc).__name__}")
 

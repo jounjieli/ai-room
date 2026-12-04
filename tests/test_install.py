@@ -136,6 +136,15 @@ if os.name == "nt":
     note.write_text(json.dumps({"pid": 4343, "started": 2, "files": files}), "utf-8")
     rc, out = run("--side", "codex", "--check")
     check("started again with the new files: nothing said", "常駐收件要重開" not in out)
+    other = open(inst.ROOM / "state" / "receiver-claude.lock", "a+")
+    msvcrt.locking(other.fileno(), msvcrt.LK_NBLCK, 1)
+    (inst.ROOM / "state" / "receiver-claude.json").write_text(json.dumps(
+        {"pid": 5151, "started": 3, "files": {"ai_room.py": "0" * 64}}), "utf-8")
+    rc, out = run("--side", "codex", "--check")
+    check("the other side's collector running an old core is told too, and which side it is",
+          "Claude 那一邊的收件程式（程序 5151）" in out and "ai_room.py 跟裝好的不一樣" in out
+          and "Codex 那一邊" not in out and "命令列" in out)
+    other.close()
     lock.close()
     rc, out = run("--side", "codex", "--check")
     check("no collector running: nothing said about restarting", "常駐收件要重開" not in out)
