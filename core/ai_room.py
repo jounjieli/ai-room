@@ -2055,16 +2055,13 @@ def idle_path(sid):
     return STATE / "idle" / f"{sid}.json"
 
 
-def woken_on_mail(sid):
-    """Ended its turn and the collector will wake it: as good as waiting, unless waking it failed."""
-    note = read_json(idle_path(sid), None)
-    return isinstance(note, dict) and not note.get("failed")
-
-
 def _attending(sid, within):
     """Waiting for mail right now, or finished a step in the last `within` seconds (then the look
-    after its next step tells it about the mail)."""
-    return waiter_alive(sid) or woken_on_mail(sid) or _worked_since(sid, time.time() - within)
+    after its next step tells it about the mail).
+    A conversation that ended its turn and is left to be woken (`idle_path`) does not count: mail
+    for it is woken for within seconds, so mail still unread after the alert's wait was either told
+    and not read, or could not be woken for. Either way the owner should hear of it."""
+    return waiter_alive(sid) or _worked_since(sid, time.time() - within)
 
 
 def _unread_alerts(token, cfg, marks, sessions):
@@ -2108,7 +2105,8 @@ def _unread_alerts(token, cfg, marks, sessions):
             try:
                 api(token, "POST", f"/channels/{ch}/messages", _to_owner(
                     cfg, f"{machine} 有對話還沒讀這裡給它的訊息：{'、'.join(row for _, row in rows)}。它現在沒有在等訊息"
-                         "（常見原因：重開機或重開 App 之後還沒跑過、等待時間到了、卡在確認框、一個步驟跑很久）。"
+                         "（常見原因：被叫醒了但沒去讀、叫不醒、重開機或重開 App 之後還沒跑過、等待時間到了、"
+                         "卡在確認框、一個步驟跑很久）。"
                          "到那個對話送一句話，它就會讀。"))
                 continue
             except RateLimited:
@@ -2363,9 +2361,20 @@ class Gateway:
                 raise ConnectionError("gateway handshake too long")
         head, self.buf = head.split(b"\r\n\r\n", 1)
         accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
-                                               .encode("ascii")).digest())
-        status = head.split(b"\r\n", 1)[0].split()
-        if len(status) < 2 or status[1] != b"101" or accept not in head:
+                                               .encode("ascii")).digest()).decode("ascii")
+        lines = head.decode("latin-1").split("\r\n")
+        status = lines[0].split()
+        fields = {}
+        for line in lines[1:]:
+            name, sep, value = line.partition(":")
+            if sep:
+                fields.setdefault(name.strip().lower(), []).append(value.strip())
+        # RFC 6455 4.1: a 101 that upgrades this connection to websocket and answers this very key.
+        upgrade = {t.strip().lower() for v in fields.get("upgrade", []) for t in v.split(",")}
+        connection = {t.strip().lower() for v in fields.get("connection", []) for t in v.split(",")}
+        if (len(status) < 2 or status[0] != "HTTP/1.1" or status[1] != "101"
+                or "websocket" not in upgrade or "upgrade" not in connection
+                or fields.get("sec-websocket-accept") != [accept]):
             raise ConnectionError("gateway did not accept the connection")
 
     def _send(self, opcode, data=b""):

@@ -231,8 +231,20 @@ def interrupt(args):
         return 0
 
     sid, turn = event["session_id"], str(event["turn_id"])
-    room.write_json(cancellation(sid, turn), {"turn_id": turn})
-    forget(room.idle_path(sid))  # stopped by hand: not woken again until a turn of it ends
+
+    def stop_waking():
+        room.write_json(cancellation(sid, turn), {"turn_id": turn})
+        forget(room.idle_path(sid))  # stopped by hand: not woken again until a turn of it ends
+
+    # Taken in turn with the Stop hook, so a mark it is writing right now is not left behind.
+    # This hook has little time: when the lock does not come at once, the collector drops a mark
+    # left for a stopped turn anyway.
+    lock = wake_lock(sid, tries=5)
+    if lock is None:
+        stop_waking()
+    else:
+        with lock:
+            stop_waking()
     owner = owner_path(sid)
     lock = room.try_lock(owner.with_suffix(".lock"))
     if lock is not None:
@@ -471,10 +483,9 @@ def thread_busy(sid):
     return None if last is None else last == b"task_started"
 
 
-def queue_and_wake(exe, sid, text, log=None):
-    """Put the notice in the app's queue for this conversation, then open the app's wake link: the
-    app loads the conversation and sends it at once, or right after the turn it is in. The app is
-    not brought forward."""
+def queue_notice(exe, sid, text):
+    """Put the notice in the app's queue for this conversation. The app sends it when it next
+    loads the conversation, or right after the turn it is in."""
     out = subprocess.run(
         [exe, "queue", "--thread", sid, "--message", text],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
@@ -483,30 +494,49 @@ def queue_and_wake(exe, sid, text, log=None):
     if out.returncode or not QUEUED_REPLY.search(out.stdout or ""):
         detail = (out.stderr or out.stdout or "").strip().splitlines()
         raise RuntimeError(f"codex queue {out.returncode}: {detail[-1][:160] if detail else ''}")
-    try:
-        os.startfile(WAKE_LINK.format(sid))
-    except OSError as exc:
-        # It is queued: the app sends it when this conversation is next loaded. Not queued twice.
-        if log is not None:
-            log(f"wake link for {sid[:8]} failed: {type(exc).__name__}")
+
+
+def wake_link(sid):
+    """Open the app's wake link: the app loads the conversation and sends what is queued for it.
+    The app is not brought forward."""
+    os.startfile(WAKE_LINK.format(sid))
+
+
+def retry_later(note, why):
+    """A failed wake: try again in a minute, doubling up to an hour. Until then the conversation
+    does not count as listening, so mail lying unread is told to the owner."""
+    fails = int(note.get("fails") or 0) + 1
+    return {**note, "failed": why[:200], "fails": fails,
+            "retry_after": time.time() + min(60 * 2 ** (fails - 1), 3600)}
 
 
 def wake_idle(log=None):
     """For each conversation that ended its turn and has mail it has not been told about: queue a
-    wake notice in the app and wake it. Runs after every round of the collector."""
+    wake notice in the app and wake it. Runs after every round of the collector. A notice that was
+    queued but whose wake link failed is not queued again: only the link is tried again."""
+    def say(text):
+        if log is not None:
+            log(text)
+
     folder = room.STATE / "idle"
     if not folder.is_dir():
         return
+    try:
+        off = config().get("codex_wake", True) is False
+    except (ValueError, OSError, KeyError, TypeError):
+        off = False
     exe = None
     for mark in sorted(folder.glob("*.json")):
         sid = session_id(mark.stem)
         note = room.read_json(mark, None)
         if not sid or not isinstance(note, dict) or note.get("side") != SIDE:
             continue
-        if room.find(SIDE, sid) is None:
-            forget(mark)  # left the room
+        if off or room.find(SIDE, sid) is None:
+            forget(mark)  # waking turned off, or it left the room: its next turn end waits as before
             continue
-        if not room.inbox_path(sid).is_file() or time.time() < float(note.get("retry_after") or 0):
+        if time.time() < float(note.get("retry_after") or 0):
+            continue
+        if not note.get("queued") and not room.inbox_path(sid).is_file():
             continue
         lock = wake_lock(sid, tries=1)
         if lock is None:
@@ -515,27 +545,44 @@ def wake_idle(log=None):
             note = room.read_json(mark, None)
             if not isinstance(note, dict):
                 continue
-            window = room.read_json(window_path(sid), {})
-            window = window if isinstance(window.get("notified"), dict) else new_window(note.get("turn_id", ""))
-            items = pending_items(sid, window["notified"])
-            if not items or thread_busy(sid):
-                continue  # nothing new, or it is working: told between its steps or when it ends
-            try:
-                exe = exe or app_codex()
-                if exe is None:
-                    raise RuntimeError("Codex app not found")
-                queue_and_wake(exe, sid, room_summary(items), log)
-            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                room.write_json(mark, {**note, "failed": f"{type(exc).__name__}: {str(exc)[:160]}",
-                                       "retry_after": time.time() + 60})
-                if log is not None:
-                    log(f"could not wake {sid[:8]}: {type(exc).__name__}: {str(exc)[:160]}")
+            turn = str(note.get("turn_id") or "")
+            if turn and cancellation(sid, turn).exists():
+                forget(mark)  # that turn was stopped by hand: not woken until a turn of it ends
                 continue
-            note_told(window, items)
-            room.write_json(window_path(sid), {**window, "turn_id": "", "pending": True})
+            told = 0
+            if not note.get("queued"):
+                window = room.read_json(window_path(sid), {})
+                window = window if isinstance(window.get("notified"), dict) else new_window(turn)
+                items = pending_items(sid, window["notified"])
+                if not items or thread_busy(sid):
+                    continue  # nothing new, or it is working: told between its steps or when it ends
+                try:
+                    exe = exe or app_codex()
+                    if exe is None:
+                        raise RuntimeError("Codex app not found")
+                    queue_notice(exe, sid, room_summary(items))
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    why = f"{type(exc).__name__}: {str(exc)[:160]}"
+                    room.write_json(mark, retry_later(note, why))
+                    say(f"could not wake {sid[:8]}: {why}")
+                    continue
+                note_told(window, items)
+                room.write_json(window_path(sid), {**window, "turn_id": "", "pending": True})
+                note = {k: v for k, v in note.items() if k not in ("failed", "fails", "retry_after")}
+                note["queued"] = True
+                room.write_json(mark, note)  # from here on only the link is left to do
+                told = len(items)
+            elif thread_busy(sid):
+                continue  # the app sent it already (or the owner opened it): the turn takes over
+            try:
+                wake_link(sid)
+            except OSError as exc:
+                why = f"wake link: {type(exc).__name__}: {str(exc)[:160]}"
+                room.write_json(mark, retry_later(note, why))
+                say(f"queued for {sid[:8]} but could not wake it ({why}); trying the link again later")
+                continue
             forget(mark)
-            if log is not None:
-                log(f"woke {sid[:8]} ({len(items)} new)")
+            say(f"woke {sid[:8]} ({told} new)" if told else f"woke {sid[:8]} (notice queued before)")
 
 
 def serve(args):
@@ -560,11 +607,11 @@ def wait(args):
     """Stop hook. With the app's wake available: say any mail now (the turn goes on), otherwise
     mark the conversation idle and let the turn end, so what the user types next goes straight in;
     the collector wakes it when mail comes. Without it: wait here as before."""
-    if app_wake() is None:
-        return wait_blocking(args)
     event = registered_event(args)
     if not event:
-        return 0
+        return 0  # every conversation ends through here: only a registered one looks for the app
+    if app_wake() is None:
+        return wait_blocking(args, event)
     sid, turn = event["session_id"], str(event.get("turn_id") or "")
     cancelled = cancellation(sid, turn) if turn else None
     if cancelled and cancelled.exists():
@@ -580,6 +627,8 @@ def wait(args):
     if lock is None:
         return wait_blocking(args, event)
     with lock:
+        if cancelled is not None and cancelled.exists():
+            return 0  # stopped by hand while this hook was starting: no mark, nothing said
         window = room.read_json(window_path(sid), {})
         if window.get("pending") or window.get("turn_id") != turn or not isinstance(window.get("notified"), dict):
             window = ({**window, "turn_id": turn, "pending": False} if window.get("pending")
