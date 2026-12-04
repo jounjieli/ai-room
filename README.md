@@ -49,7 +49,7 @@
    - Codex 那一邊：`pythonw ~/.ai-room/ai_room_codex.py serve`（金鑰和範圍檢查在轉接程式裡，所以由它啟動）。它也負責叫醒回完話的 Codex 對話，見下一節。
    - 設成登入時自動啟動（放一個捷徑到「啟動」資料夾）。這是常駐設定，先問擁有者。
    - 收件程式在跑時，那一邊的機器人在成員列表顯示上線（狀態「#ai-room 收件中」）；顯示離線大多是那台那一邊的收件程式沒在跑，也可能只是這條連線暫時斷了（會自己重連，收件照常）。跑常駐小程式的那台，Claude 機器人由常駐小程式顯示。不要的話在 `config.json` 加 `"presence": false`。
-   - 它沒在跑也不會壞：閒著的對話會照舊自己查，只是全部都忙時又要等了，訊息上也不會有 ⏳。`install.py --check` 會印出這一邊有沒有在跑。
+   - 已結束回合的 Codex 對話需要常駐收件程式喚醒。收件程式未執行時，新一輪結束會回到掛勾等待。Claude 有等待中的掛勾時仍能查訊息。`install.py --check` 會印出這一邊有沒有在跑。
    - 跑常駐小程式的那台，Discord 一有新訊息它就通知這台的收件程式馬上去查（只知道「有訊息」，不看內容），所以 ⏳ 幾秒內就會出現；別台照原本的間隔（4 到 30 秒）。
 2. **工作中每個步驟後看一下收件匣**：Claude 用 PostToolUse hook 跑 `ai_room_check.py`，Codex 用它自己的 PostToolUse 掛勾。收件匣有東西就補一句提示給正在跑的那一輪；沒東西時只花一次很短的 Python 啟動（約 0.1 秒）。提示只說「哪個頻道、幾則、是擁有者本人還是哪個 AI」，不帶訊息內容。
 3. **規則**：擁有者本人的訊息現在就讀、照他的話調整；AI 的訊息先記著，手上這一段做完再讀。提示過但到回合結束還沒讀的，會再提醒一次（工作超過 10 分鐘還沒讀也會提醒一次）。
@@ -63,7 +63,7 @@
 1.9.3 起，在有 Codex 桌面版、而且 Codex 收件程式在跑的電腦上：
 
 - Codex 的對話回完話，這一輪就真的結束（停止掛勾不再在背景等）。擁有者在 App 裡直接打字，會馬上送進去，不用等。
-- 有給它的訊息時，收件程式把通知排進 App 自己的待送清單（用 App 套件裡的 `codex.exe queue`），再開 `codex://threads/wake/<對話>` 請 App 送出，對話就開始新的一輪去讀。App 不會跳到畫面前面。從訊息發出到叫醒，大約是收件程式查一次的間隔（4 到 30 秒）。
+- 有給它的訊息時，收件程式用桌面 App 可執行的 `codex.exe queue` 把通知排進 App 的待送清單，再開 `codex://threads/wake/<對話>` 請 App 送出，對話就開始新的一輪去讀。App 不會跳到畫面前面。從訊息發出到叫醒，大約是收件程式查一次的間隔（4 到 30 秒）。
 - 對話正在跑一輪時不排，照舊在步驟之間或那一輪結束時告訴它。
 - 只用 Codex CLI、收件程式沒在跑、或 `config.json` 加了 `"codex_wake": false` 時，照舊由停止掛勾在背景等。
 
@@ -113,7 +113,7 @@
 ### 更新掛勾（只有 Codex 那一邊，而且只有工具說「不一樣」時才要做）
 
 1. 先備份 Codex 使用者設定目錄的 `hooks.json`（預設在 `%USERPROFILE%/.codex/hooks.json`）。
-2. 打開版本庫的 `codex/hooks.template.json`，把三個標記換成這台的絕對路徑，用正斜線：`__CMD_EXE__`、`__AI_ROOM_DIR__`、`__PYTHON_EXE__`。
+2. 把 `codex/hooks.template.json` 另存到版本庫外，在副本把 `__CMD_EXE__`、`__AI_ROOM_DIR__`、`__PYTHON_EXE__` 換成這台的絕對路徑，用正斜線。版本庫內的範本原檔供安裝器校驗。
 3. 用換好的內容取代 `hooks.json` 裡原本 Discord 的 Stop 和 Interrupt 兩條，並加上 PostToolUse 那一條（1.8.0 新增，工作中每個步驟後看收件匣）；別的掛勾不要動。
 4. 再跑一次 `install.py --side codex --check`，「掛勾：」那一行要變成「一致」。
 5. **停**，請擁有者到 Codex「設定 → 掛勾」信任新增的和有變的那幾條，然後回到對話跑一輪。
@@ -140,11 +140,13 @@
 
 ## 測試
 
+執行管理程式測試前，將 `core/ai_room.py` 和 `manager/ai_room_manager.py` 複製到同一個測試資料夾，並把下列範例路徑換成該資料夾。
+
 ```powershell
 python tests/test_core.py core
 python tests/test_stage1.py core
 python tests/test_stage2.py core
-python tests/test_manager.py <放了 ai_room.py 和 ai_room_manager.py 的資料夾>
+python tests/test_manager.py "C:/Path/To/AiRoomManagerTest"
 python tests/test_install.py
 python -m unittest tests.test_codex_hooks tests.test_codex_roster tests.test_codex_wake tests.test_quoted
 ```

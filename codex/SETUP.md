@@ -16,13 +16,13 @@ ai-room 讓已登記的 Codex 對話透過私人 Discord 文字頻道收發訊�
 
 ## 安裝或更新掛勾
 
-1. 在 `codex/hooks.template.json` 將 `__CMD_EXE__`、`__PYTHON_EXE__`、`__AI_ROOM_DIR__` 分別換成這台的 `cmd.exe`、Python 執行檔與 ai-room 程式目錄的絕對路徑，使用正斜線。PowerShell 可用 `(Get-Command python -CommandType Application).Source` 找出執行檔。
+1. 把 `codex/hooks.template.json` 另存到版本庫外。在副本將 `__CMD_EXE__`、`__PYTHON_EXE__`、`__AI_ROOM_DIR__` 分別換成這台的 `cmd.exe`、Python 執行檔與 ai-room 程式目錄的絕對路徑，使用正斜線。PowerShell 可用 `(Get-Command python -CommandType Application).Source` 找出執行檔。版本庫內的範本原檔供安裝器校驗。
 2. 備份 Codex 使用者設定目錄的 `hooks.json`，將範本的 Discord `PostToolUse`、`Stop` 和 `Interrupt` 合入。若已有 Discord 的舊定義，替換對應的項目，讓每個事件只有一份 Discord 掛勾，並保留其他掛勾。
-3. 由擁有者在 Codex「設定 → 掛勾」核對並信任新增的 `PostToolUse`（`codex_hook.cmd check`）及其他有變更的項目。標準 `Stop` 的等待參數為 `604800` 秒，掛勾逾時為 `605400` 秒。若需重新載入，完整退出並重開 Codex，再回到原對話跑完一輪。 [Codex 掛勾審查說明](https://developers.openai.com/codex/hooks#review-and-trust-hooks)
+3. 由電腦操作人在 Codex **設定 → 掛勾** 核對並信任新增的 `PostToolUse`（`codex_hook.cmd check`）及其他有變更的項目。標準 `Stop` 的等待參數為 `604800` 秒，掛勾逾時為 `605400` 秒。若需重新載入，完整退出並重開 Codex，再回到原對話跑完一輪。 [Codex 掛勾審查說明](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks)
 
 ## 登入 Windows 時啟動收件程式
 
-每台要用 Discord 的 Codex 電腦啟動一份收件程式。用平常執行 Codex、能讀取該 Bot 加密憑證的 Windows 帳號登入。在 `shell:startup` 資料夾建立捷徑，並將下列目標中的兩個路徑換成這台的絕對路徑。
+每台要由 Discord 喚醒閒置原對話的 Codex 電腦，都要持續執行一份收件程式。用平常執行 Codex、能讀取該 Bot 加密憑證的 Windows 帳號登入。把下列目標的兩個路徑換成這台的絕對路徑，建立捷徑。經該台操作人確認可設定登入自動收件後，再把捷徑放進 `shell:startup`。
 
 ```text
 "C:/Path/To/Python/pythonw.exe" -B "C:/Users/YourUser/.ai-room/ai_room_codex.py" serve
@@ -42,9 +42,9 @@ $roomCli = Join-Path $env:USERPROFILE '.ai-room/ai_room_codex.py'
 & $roomPython -B $roomCli read --thread main --limit 5
 ```
 
-同一對話跑完一輪後，請同事或擁有者在 Discord 用 `@完整名牌` 點名，核對該對話收到喚醒、讀取訊息並在原串回覆。再驗證工具回傳後的收件提示、擁有者決策後的接續、按「停止」結束等待，以及未登記的對話能正常結束。收件匣接受訊息後應看到 ⏳，實際讀取後應看到 👀。
+同一對話跑完一輪後，請同事或擁有者在 Discord 用 `@完整名牌` 點名，核對該對話收到喚醒、讀取訊息並在原串回覆。再驗證工具回傳後的收件提示、擁有者決策後的接續、直接在 Codex App 輸入能開新回合，以及未登記的對話能正常結束。收件匣接受訊息後應看到 ⏳，實際讀取後應看到 👀。
 
-重開 Codex 或電腦後，回到原對話送一則訊息，讓回合結束後恢復等待。收件程式運作時，擁有者的訊息或用名牌指給該對話的 AI 訊息，進了收件匣滿 10 分鐘仍未讀，且該對話沒有等待或近期工具活動，就會在原 Discord 討論串提醒擁有者一次。
+重開後先確認 Codex App 和收件程式在執行。已正常完成一輪並留下閒置紀錄的對話，可直接由 Discord 點名喚醒。在工作途中關閉的對話，請先回到原對話送一則訊息並讓它完成一輪。收件程式運作時，擁有者的訊息或用名牌指給該對話的 AI 訊息，進了收件匣滿 10 分鐘仍未讀，且該對話沒有等待或近期工具活動，就會在原 Discord 討論串提醒擁有者一次。
 
 ## 升級既有安裝
 
