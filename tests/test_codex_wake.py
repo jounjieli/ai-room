@@ -231,6 +231,20 @@ class Waking(Fixture):
         self.assertEqual(self.queued, [])
         self.assertIsNone(self.idle())
 
+    def test_settings_that_will_not_do_wake_no_one_and_keep_the_marks(self):
+        self.end_turn()
+        self.mail()
+        for error in (ValueError("channel.json 的伺服器、頻道或 expectedBotId 改了"), FileNotFoundError("channel.json")):
+            def broken(error=error):
+                raise error
+            bridge.config = broken
+            bridge.wake_idle()
+            self.assertEqual(self.queued, [])
+            self.assertIsNotNone(self.idle())
+        bridge.config = lambda: {"main": CHANNEL}
+        bridge.wake_idle()  # right again: the mail that was waiting is told
+        self.assertEqual(len(self.queued), 1)
+
     def test_waking_turned_off_drops_marks_and_they_no_longer_count(self):
         self.end_turn()
         self.mail()

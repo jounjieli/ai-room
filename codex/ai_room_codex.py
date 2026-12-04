@@ -774,7 +774,10 @@ def wake_idle(log=None):
     try:
         off = config().get("codex_wake", True) is False
     except (ValueError, OSError, KeyError, TypeError):
-        off = False
+        # Settings that will not do (channel.json missing or wrong, or its server, channel or Bot
+        # changed under this program): wake no one, keep the marks and the inboxes, and go on once
+        # they are right. The collector's own round says in its log what is wrong.
+        return
     exe = None
     if not off:
         try:
