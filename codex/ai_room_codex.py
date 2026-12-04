@@ -50,9 +50,32 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-@lru_cache(maxsize=1)
+_channel = {"key": None, "data": None}
+
+
 def connector():
-    return json.loads((CONNECTOR / "channel.json").read_text("utf-8-sig"))
+    """channel.json. The collector runs for days, and another computer joining adds its Bot to
+    wakeAllowFrom here, so it is read again whenever the file changes. While a changed copy will
+    not read (half saved, a typo) the last good one stays in use; `install.py --check` says what
+    is wrong with it."""
+    path = CONNECTOR / "channel.json"
+    try:
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        if key != _channel["key"]:
+            data = json.loads(path.read_text("utf-8-sig"))
+            _channel.update(key=key, data=data)
+    except (OSError, ValueError):
+        if _channel["data"] is None or _channel["key"][0] != str(path):
+            raise
+    return _channel["data"]
+
+
+def _forget_channel():
+    _channel.update(key=None, data=None)
+
+
+connector.cache_clear = _forget_channel
 
 
 def config():
