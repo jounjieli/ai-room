@@ -10,7 +10,7 @@ What it never touches: config.json, registry.json, local.md, state/, tokens, hoo
 
 It also says whether this computer's Codex hooks.json still matches the hook template of this
 version. It never edits hooks.json: that, and asking JJ to trust the changed hook, stay manual
-(README, "更新掛勾"). For the Claude side it says whether settings.json has the two hooks of this
+(README, "更新掛勾"). For the Claude side it says whether settings.json has the three hooks of this
 version, and for either side whether an always-on collector is running. Both are only reported.
 
 Either every file is replaced or none is: if one cannot be written, the ones already replaced are
@@ -129,7 +129,7 @@ def claude_hooks_state():
                                        ("PostToolUse（工作中每個步驟後看收件匣）", has("PostToolUse", "ai_room_check.py")))
                if not there]
     if missing:
-        return False, "這台 Claude 的 settings.json 還沒有：" + "、".join(missing) + "。照 claude/settings-hook.json 加（README「更新掛勾」）。"
+        return False, "這台 Claude 的 settings.json 還沒有：" + "、".join(missing) + "。照 claude/settings-hook.json 加（DEPLOYMENT.md「Claude 桌面 App 的 Code 工作階段」第 2 步；改設定，先問擁有者）。"
     return True, "這台 Claude 的 settings.json 三個掛勾都在。"
 
 
