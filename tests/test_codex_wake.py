@@ -42,9 +42,10 @@ class Fixture(unittest.TestCase):
         self.queued, self.linked = [], []
         self.saved = {name: getattr(bridge, name) for name in
                       ("app_wake", "app_codex", "queue_notice", "wake_link", "thread_busy", "wait_blocking",
-                       "wake_lock", "config", "check_channel", "identity")}
+                       "wake_lock", "config", "check_channel", "identity", "app_queue_has")}
         self.read_event = room.read_event
-        self.room_saved = {name: getattr(room, name) for name in ("config", "api", "waiter_alive", "_worked_since")}
+        self.room_saved = {name: getattr(room, name) for name in
+                           ("config", "api", "waiter_alive", "_worked_since", "write_json")}
         self.paths = {name: getattr(room, name) for name in ("ROOT", "REGISTRY", "CONFIG", "STATE", "FILES")}
         room.ROOT, room.REGISTRY, room.CONFIG = HOME, HOME / "registry.json", HOME / "config.json"
         room.STATE, room.FILES = HOME / "state", HOME / "files"
@@ -57,6 +58,8 @@ class Fixture(unittest.TestCase):
         bridge.queue_notice = lambda exe, sid, text: self.queued.append((exe, sid, text))
         bridge.wake_link = lambda sid: self.linked.append(sid)
         bridge.wait_blocking = lambda args, event=None: "blocking"
+        bridge.app_queue_has = lambda sid, digest, since: False
+        bridge.ACCEPTED.clear()
         self.out = io.StringIO()
         self.stdout, sys.stdout = sys.stdout, self.out
 
@@ -204,11 +207,12 @@ class Waking(Fixture):
         self.mail()
 
         def broken(exe, sid, text):
-            raise RuntimeError("codex queue 1: no such thread")
+            raise bridge.QueueRefused("codex queue 1: no such thread")
         bridge.queue_notice = broken
         bridge.wake_idle()
         note = self.idle()
         self.assertIn("no such thread", note["failed"])
+        self.assertNotIn("queuing", note)  # it said no: nothing to settle, just try again later
         self.assertEqual(self.linked, [])
         bridge.queue_notice = lambda exe, sid, text: self.queued.append(sid)
         bridge.wake_idle()  # within the minute: not yet
@@ -298,6 +302,224 @@ class Waking(Fixture):
         window = room.read_json(bridge.window_path(SID), {})
         self.assertEqual(window["turn_id"], "turn-2")
         self.assertFalse(window["pending"])
+
+
+class AfterQueuing(Fixture):
+    """Codex.exe has said yes: the notice is not queued a second time, and the link is opened,
+    whichever file write fails afterwards."""
+
+    def end_turn(self, turn="turn-1"):
+        self.event(turn)
+        bridge.wait(Args())
+        self.out.truncate(0), self.out.seek(0)
+
+    def failing(self, broken, times):
+        """Make writes for which broken(path, data) is true fail the next `times` times."""
+        real, left = self.room_saved["write_json"], [times]
+
+        def write_json(path, data):
+            if left[0] > 0 and broken(Path(path), data):
+                left[0] -= 1
+                raise PermissionError(13, "held by another program", str(path))
+            return real(path, data)
+        room.write_json = write_json
+        return left
+
+    def window_write(self, path, data):
+        return path == bridge.window_path(SID)
+
+    def queued_mark(self, path, data):
+        return path == room.idle_path(SID) and data.get("queued")
+
+    def test_a_window_write_failing_once_is_tried_again_at_once(self):
+        self.end_turn()
+        self.mail()
+        self.failing(self.window_write, 1)
+        bridge.wake_idle()
+        self.assertEqual((len(self.queued), self.linked), (1, [SID]))
+        self.assertTrue(room.read_json(bridge.window_path(SID), {})["pending"])
+        bridge.wake_idle()
+        self.assertEqual(len(self.queued), 1)
+
+    def test_a_window_that_cannot_be_written_is_repaired_later_without_queuing_again(self):
+        self.end_turn()
+        self.mail()
+        left = self.failing(self.window_write, 3)
+        bridge.wake_idle()
+        self.assertEqual((len(self.queued), self.linked, left), (1, [], [0]))
+        note = self.idle()
+        self.assertTrue(note["queued"])
+        self.assertIn(CHANNEL, note["told"])  # the mark keeps what the notice told
+        room.write_json(room.idle_path(SID), {**note, "retry_after": 0})
+        bridge.wake_idle()
+        self.assertEqual((len(self.queued), self.linked), (1, [SID]))
+        window = room.read_json(bridge.window_path(SID), {})
+        self.assertTrue(window["pending"])
+        self.assertEqual(window["notified"][CHANNEL], int(MID))
+        self.end_turn("turn-2")  # the woken turn ends without reading: not said again
+        self.assertIsNone(self.printed())
+
+    def test_a_queued_mark_failing_once_is_tried_again_at_once(self):
+        self.end_turn()
+        self.mail()
+        self.failing(self.queued_mark, 1)
+        bridge.wake_idle()
+        self.assertEqual((len(self.queued), self.linked), (1, [SID]))
+        self.assertIsNone(self.idle())
+        self.assertEqual(bridge.ACCEPTED, {})
+
+    def test_a_queued_mark_that_cannot_be_written_is_kept_in_memory(self):
+        self.end_turn()
+        self.mail()
+        self.failing(self.queued_mark, 10)
+        bridge.wake_link = lambda sid: (_ for _ in ()).throw(OSError("no handler"))
+        bridge.wake_idle()
+        self.assertEqual(len(self.queued), 1)
+        self.assertIn("queuing", self.idle())  # the file still says it was being queued
+        self.assertIn(SID, bridge.ACCEPTED)
+        room.write_json = self.room_saved["write_json"]
+        bridge.wake_link = lambda sid: self.linked.append(sid)
+        bridge.wake_idle()  # this process knows codex.exe said yes: only the link
+        self.assertEqual((len(self.queued), self.linked), (1, [SID]))
+        self.assertEqual(bridge.ACCEPTED, {})
+
+    def test_an_idle_mark_that_cannot_be_written_queues_nothing(self):
+        self.end_turn()
+        self.mail()
+        self.failing(lambda path, data: path == room.idle_path(SID) and "queuing" in data, 3)
+        bridge.wake_idle()
+        self.assertEqual((self.queued, self.linked), ([], []))
+        bridge.wake_idle()
+        self.assertEqual((len(self.queued), self.linked), (1, [SID]))
+
+
+class UnknownResult(Fixture):
+    """Codex.exe timed out, or this process stopped before its answer was written: the app's queue
+    is looked at before anything is queued again."""
+
+    def setUp(self):
+        super().setUp()
+        self.event()
+        bridge.wait(Args())
+        self.mail()
+        calls = self.queued
+
+        def times_out(exe, sid, text):
+            calls.append((exe, sid, text))
+            raise bridge.QueueUnknown("codex queue TimeoutExpired")
+        bridge.queue_notice = times_out
+        self.logs = []
+        bridge.wake_idle(self.logs.append)
+        bridge.queue_notice = lambda exe, sid, text: calls.append((exe, sid, text))
+
+    def in_queue(self, sid, digest, since):
+        exe, queued_sid, text = self.queued[0]
+        self.assertEqual(sid, queued_sid)
+        self.assertEqual(digest, bridge.notice_digest(text))  # looked for by this notice's words
+        self.assertLessEqual(since, time.time())
+        return True
+
+    def test_unknown_leaves_the_mark_queuing_and_opens_nothing(self):
+        self.assertEqual((len(self.queued), self.linked), (1, []))
+        self.assertIn("queuing", self.idle())
+        self.assertIn("unknown", self.logs[-1])
+
+    def test_found_in_the_app_queue_only_the_link_is_left(self):
+        bridge.app_queue_has = self.in_queue
+        bridge.wake_idle()
+        self.assertEqual((len(self.queued), self.linked), (1, [SID]))
+        self.assertTrue(room.read_json(bridge.window_path(SID), {})["pending"])
+
+    def test_not_in_the_app_queue_it_waits_then_queues_again(self):
+        bridge.wake_idle()  # too soon: it may be on its way
+        self.assertEqual((len(self.queued), self.linked), (1, []))
+        note = self.idle()
+        room.write_json(room.idle_path(SID), {**note, "queuing": {**note["queuing"], "at": 0}})
+        bridge.thread_busy = lambda sid: True
+        bridge.wake_idle()  # a turn is running: it was sent, or the owner opened it
+        self.assertEqual((len(self.queued), self.linked), (1, []))
+        bridge.thread_busy = lambda sid: False
+        bridge.wake_idle()
+        self.assertEqual((len(self.queued), self.linked), (2, [SID]))
+
+    def test_a_restarted_collector_finds_a_notice_it_queued(self):
+        bridge.app_queue_has = lambda sid, digest, since: None  # the queue cannot be read
+        bridge.wake_idle()
+        self.assertEqual(len(self.queued), 1)
+        bridge.app_queue_has = self.in_queue
+        bridge.wake_idle()
+        self.assertEqual((len(self.queued), self.linked), (1, [SID]))
+
+    def test_a_turn_ending_meanwhile_replaces_the_mark(self):
+        self.event("turn-2")
+        bridge.wait(Args())  # told at the end of that turn
+        self.assertEqual(self.printed()["decision"], "block")
+        self.assertIsNone(self.idle())
+
+
+class AppQueue(unittest.TestCase):
+    def test_only_this_notice_in_the_newest_queue_file_counts(self):
+        import sqlite3
+        notice, now = "[Discord 喚醒] fixture notice", time.time()
+        digest = bridge.notice_digest(notice)
+        payload = lambda text: json.dumps({"input": [{"type": "text", "text": text}]})
+        with tempfile.TemporaryDirectory() as folder:
+            saved = os.environ.get("CODEX_HOME")
+            os.environ["CODEX_HOME"] = folder
+            try:
+                self.assertIsNone(bridge.app_queue_has(SID, digest, now))
+                rows = {1: [(OTHER, payload(notice), now)],  # an older file is not read
+                        2: [(SID, payload("the owner's own queued words"), now),
+                            (OTHER, payload(notice), now),
+                            (SID, payload(notice), now - 3600)]}  # an earlier notice, long ago
+                for n, items in rows.items():
+                    con = sqlite3.connect(Path(folder) / f"queue_{n}.sqlite")
+                    con.execute("create table queued_items (id text primary key, thread_id text, "
+                                "payload_json text, queue_order integer, created_at_ms integer, "
+                                "updated_at_ms integer)")
+                    for i, (thread, body, when) in enumerate(items):
+                        con.execute("insert into queued_items values (?, ?, ?, ?, ?, 0)",
+                                    (f"x{i}", thread, body, i, int(when * 1000)))
+                    con.commit()
+                    con.close()
+                self.assertIs(bridge.app_queue_has(SID, digest, now), False)
+                con = sqlite3.connect(Path(folder) / "queue_2.sqlite")
+                con.execute("insert into queued_items values ('y', ?, ?, 9, ?, 0)",
+                            (SID, payload(notice), int(now * 1000)))
+                con.commit()
+                con.close()
+                self.assertIs(bridge.app_queue_has(SID, digest, now), True)
+            finally:
+                if saved is None:
+                    os.environ.pop("CODEX_HOME", None)
+                else:
+                    os.environ["CODEX_HOME"] = saved
+
+    def test_queue_answers_are_told_apart(self):
+        import subprocess
+        saved = subprocess.run
+
+        class Done:
+            def __init__(self, code, out):
+                self.returncode, self.stdout, self.stderr = code, out, ""
+        cases = [
+            (lambda *a, **k: Done(0, "Queued message 00000000-0000-4000-8000-000000000001 for thread x"), None),
+            (lambda *a, **k: Done(2, "error: no such thread"), bridge.QueueRefused),
+            (lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("codex.exe")), bridge.QueueRefused),
+            (lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired("codex", 60)), bridge.QueueUnknown),
+            (lambda *a, **k: Done(0, "something else"), bridge.QueueUnknown),
+        ]
+        try:
+            for run, expected in cases:
+                subprocess.run = run
+                with self.subTest(expected=expected):
+                    if expected is None:
+                        bridge.queue_notice("codex.exe", SID, "x")
+                    else:
+                        with self.assertRaises(expected):
+                            bridge.queue_notice("codex.exe", SID, "x")
+        finally:
+            subprocess.run = saved
 
 
 class UnreadAlert(Fixture):

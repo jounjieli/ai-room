@@ -36,6 +36,8 @@ APP_PACKAGE = "OpenAI.Codex"
 WAKE_LINK = "codex://threads/wake/{}"
 QUEUED_REPLY = re.compile(r"Queued message [0-9a-f-]{36} for thread ")
 TASK_EVENT = re.compile(rb'"type":"(task_started|task_complete|turn_aborted)"')
+SETTLE_SECONDS = 120
+ACCEPTED = {}  # conversation -> what a notice codex.exe accepted told, until its idle mark says so
 POWERSHELL = (Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" /
               "v1.0" / "powershell.exe")
 
@@ -442,13 +444,18 @@ def app_wake():
     return app_codex()
 
 
+def codex_dbs(name):
+    """Codex's own databases of one kind (state_5.sqlite, queue_1.sqlite...), newest first."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    dbs = sorted(home.glob(f"{name}_*.sqlite"),
+                 key=lambda p: int(p.stem.split("_")[-1]) if p.stem.split("_")[-1].isdigit() else -1)
+    return list(reversed(dbs))
+
+
 def session_log(sid):
     """The file Codex writes this conversation's events to, from its own thread list."""
     import sqlite3
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    dbs = sorted(home.glob("state_*.sqlite"),
-                 key=lambda p: int(p.stem.split("_")[-1]) if p.stem.split("_")[-1].isdigit() else -1)
-    for db in reversed(dbs):
+    for db in codex_dbs("state"):
         try:
             con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=2)
             try:
@@ -483,17 +490,76 @@ def thread_busy(sid):
     return None if last is None else last == b"task_started"
 
 
+class QueueRefused(RuntimeError):
+    """codex.exe could not be started or said no: nothing was queued."""
+
+
+class QueueUnknown(RuntimeError):
+    """codex.exe stopped, or answered something else, before saying it queued the notice: it may
+    be queued or not."""
+
+
 def queue_notice(exe, sid, text):
     """Put the notice in the app's queue for this conversation. The app sends it when it next
-    loads the conversation, or right after the turn it is in."""
-    out = subprocess.run(
-        [exe, "queue", "--thread", sid, "--message", text],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
-        creationflags=subprocess.CREATE_NO_WINDOW, cwd=str(room.ROOT),
-    )
-    if out.returncode or not QUEUED_REPLY.search(out.stdout or ""):
-        detail = (out.stderr or out.stdout or "").strip().splitlines()
-        raise RuntimeError(f"codex queue {out.returncode}: {detail[-1][:160] if detail else ''}")
+    loads the conversation, or right after the turn it is in. Returns only when codex.exe said it
+    queued it."""
+    try:
+        out = subprocess.run(
+            [exe, "queue", "--thread", sid, "--message", text],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            creationflags=subprocess.CREATE_NO_WINDOW, cwd=str(room.ROOT),
+        )
+    except OSError as exc:
+        raise QueueRefused(f"codex queue did not start: {type(exc).__name__}: {str(exc)[:120]}") from exc
+    except subprocess.SubprocessError as exc:  # timed out: it may have queued before it was stopped
+        raise QueueUnknown(f"codex queue {type(exc).__name__}") from exc
+    detail = (out.stderr or out.stdout or "").strip().splitlines()
+    last = detail[-1][:160] if detail else ""
+    if out.returncode:
+        raise QueueRefused(f"codex queue {out.returncode}: {last}")
+    if not QUEUED_REPLY.search(out.stdout or ""):
+        raise QueueUnknown(f"codex queue answered: {last}")
+
+
+def notice_digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item)
+
+
+def app_queue_has(sid, digest, since):
+    """Is this very notice (same conversation, same words, put there at or after `since`) still
+    waiting in the app's queue? None when the queue cannot be read. Read-only. Other items the
+    owner queued for the same conversation do not count."""
+    import sqlite3
+    for db in codex_dbs("queue")[:1]:
+        try:
+            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=2)
+            try:
+                rows = con.execute("select payload_json from queued_items where thread_id = ? "
+                                   "and created_at_ms >= ?", (sid, int((since - 60) * 1000))).fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return None
+        for (payload,) in rows:
+            try:
+                found = list(strings(json.loads(payload)))
+            except (TypeError, ValueError):
+                found = [str(payload)]
+            if any(notice_digest(text) == digest for text in found):
+                return True
+        return False
+    return None
 
 
 def wake_link(sid):
@@ -510,10 +576,39 @@ def retry_later(note, why):
             "retry_after": time.time() + min(60 * 2 ** (fails - 1), 3600)}
 
 
+def save_state(path, data, tries=3):
+    """Write a state file. One held for a moment by another program (a virus scanner, a backup)
+    gets two more tries. False when it still could not be written."""
+    for attempt in range(tries):
+        try:
+            room.write_json(path, data)
+            return True
+        except OSError:
+            if attempt + 1 < tries:
+                time.sleep(0.2)
+    return False
+
+
+def without(note, *keys):
+    return {k: v for k, v in note.items() if k not in keys}
+
+
+def accepted(note, told):
+    """The idle mark once codex.exe has queued the notice: from here on only the link is left, and
+    the mark itself says what the notice told, so the record of what was said can be rebuilt."""
+    told = {str(k): v for k, v in (told or {}).items() if type(v) is int} if isinstance(told, dict) else {}
+    return {**without(note, "queuing", "failed", "fails", "retry_after"), "queued": True, "told": told}
+
+
 def wake_idle(log=None):
     """For each conversation that ended its turn and has mail it has not been told about: queue a
-    wake notice in the app and wake it. Runs after every round of the collector. A notice that was
-    queued but whose wake link failed is not queued again: only the link is tried again."""
+    wake notice in the app and wake it. Runs after every round of the collector.
+
+    The idle mark goes through: plain -> "queuing" (written before codex.exe is run) -> "queued"
+    (codex.exe said yes) -> gone (the link opened). A notice is queued once: when writing down a
+    "yes" fails, this process remembers it (ACCEPTED); when the result is unknown (codex.exe timed
+    out, or this process stopped before the answer was written), the app's queue is looked at
+    before anything is queued again."""
     def say(text):
         if log is not None:
             log(text)
@@ -526,6 +621,99 @@ def wake_idle(log=None):
     except (ValueError, OSError, KeyError, TypeError):
         off = False
     exe = None
+
+    def wake_one(sid, mark):
+        nonlocal exe
+        note = room.read_json(mark, None)
+        if not isinstance(note, dict):
+            return
+        turn = str(note.get("turn_id") or "")
+        if turn and cancellation(sid, turn).exists():
+            forget(mark)  # that turn was stopped by hand: not woken until a turn of it ends
+            ACCEPTED.pop(sid, None)
+            return
+        attempt = note.get("queuing") if isinstance(note.get("queuing"), dict) else None
+        if attempt is None and not note.get("queued"):
+            ACCEPTED.pop(sid, None)  # a turn has ended since: its Stop hook wrote this mark
+        if attempt is not None and not note.get("queued"):
+            if sid in ACCEPTED:
+                note = accepted(note, ACCEPTED[sid])  # codex.exe said yes; writing that down failed
+            else:
+                waiting = app_queue_has(sid, str(attempt.get("digest") or ""), float(attempt.get("at") or 0))
+                if waiting:
+                    note = accepted(note, attempt.get("told"))
+                    ACCEPTED[sid] = note["told"]
+                    say(f"{sid[:8]}: the notice whose result was unknown is in the app's queue")
+                elif thread_busy(sid) or time.time() - float(attempt.get("at") or 0) < SETTLE_SECONDS:
+                    return  # it may be on its way; a turn that starts ends through the Stop hook
+                else:
+                    note = without(note, "queuing")
+                    say(f"{sid[:8]}: the notice whose result was unknown is not in the app's queue"
+                        f"{' (the queue could not be read)' if waiting is None else ''}"
+                        " and no turn ran; queuing it again")
+            if note.get("queued") and save_state(mark, note):
+                ACCEPTED.pop(sid, None)
+        told = 0
+        if not note.get("queued"):
+            window = room.read_json(window_path(sid), {})
+            window = window if isinstance(window.get("notified"), dict) else new_window(turn)
+            items = pending_items(sid, window["notified"])
+            if not items or thread_busy(sid):
+                return  # nothing new, or it is working: told between its steps or when it ends
+            exe = exe or app_codex()
+            if exe is None:
+                save_state(mark, retry_later(note, "Codex app not found"))
+                say(f"could not wake {sid[:8]}: Codex app not found")
+                return
+            said, text = {"notified": {}}, room_summary(items)
+            note_told(said, items)
+            note = {**without(note, "queuing"),
+                    "queuing": {"at": time.time(), "told": said["notified"], "digest": notice_digest(text)}}
+            if not save_state(mark, note):
+                say(f"could not write {sid[:8]}'s idle mark; nothing queued, next round")
+                return
+            try:
+                queue_notice(exe, sid, text)
+            except QueueUnknown as exc:
+                say(f"{sid[:8]}: result of queuing unknown ({exc}); the app's queue is looked at"
+                    " before trying again")
+                return  # the mark says "queuing": the next rounds settle it
+            except (QueueRefused, OSError, RuntimeError) as exc:
+                why = f"{type(exc).__name__}: {str(exc)[:160]}"
+                save_state(mark, retry_later(without(note, "queuing"), why))
+                say(f"could not wake {sid[:8]}: {why}")
+                return
+            ACCEPTED[sid] = said["notified"]
+            note = accepted(note, said["notified"])
+            if save_state(mark, note):
+                ACCEPTED.pop(sid, None)
+            else:
+                say(f"queued for {sid[:8]} but could not write its idle mark; kept in memory")
+            told = len(items)
+        elif thread_busy(sid):
+            return  # the app sent it already (or the owner opened it): the turn takes over
+        window = room.read_json(window_path(sid), {})
+        window = window if isinstance(window.get("notified"), dict) else new_window(turn)
+        before = dict(window["notified"])
+        for key, position in (note.get("told") or {}).items():
+            window["notified"][key] = max(position, window["notified"].get(key, 0))
+        if not window.get("pending") or window["notified"] != before:
+            # what the notice told, and that the turn it starts takes this record over
+            if not save_state(window_path(sid), {**window, "turn_id": "", "pending": True}):
+                save_state(mark, retry_later(note, "could not write what the notice told"))
+                say(f"queued for {sid[:8]} but could not write what it told; trying again later")
+                return
+        try:
+            wake_link(sid)
+        except OSError as exc:
+            why = f"wake link: {type(exc).__name__}: {str(exc)[:160]}"
+            save_state(mark, retry_later(note, why))
+            say(f"queued for {sid[:8]} but could not wake it ({why}); trying the link again later")
+            return
+        forget(mark)
+        ACCEPTED.pop(sid, None)
+        say(f"woke {sid[:8]} ({told} new)" if told else f"woke {sid[:8]} (notice queued before)")
+
     for mark in sorted(folder.glob("*.json")):
         sid = session_id(mark.stem)
         note = room.read_json(mark, None)
@@ -533,56 +721,17 @@ def wake_idle(log=None):
             continue
         if off or room.find(SIDE, sid) is None:
             forget(mark)  # waking turned off, or it left the room: its next turn end waits as before
+            ACCEPTED.pop(sid, None)
             continue
         if time.time() < float(note.get("retry_after") or 0):
             continue
-        if not note.get("queued") and not room.inbox_path(sid).is_file():
+        if not (note.get("queued") or note.get("queuing")) and not room.inbox_path(sid).is_file():
             continue
         lock = wake_lock(sid, tries=1)
         if lock is None:
             continue  # its turn is ending right now: next round
         with lock:
-            note = room.read_json(mark, None)
-            if not isinstance(note, dict):
-                continue
-            turn = str(note.get("turn_id") or "")
-            if turn and cancellation(sid, turn).exists():
-                forget(mark)  # that turn was stopped by hand: not woken until a turn of it ends
-                continue
-            told = 0
-            if not note.get("queued"):
-                window = room.read_json(window_path(sid), {})
-                window = window if isinstance(window.get("notified"), dict) else new_window(turn)
-                items = pending_items(sid, window["notified"])
-                if not items or thread_busy(sid):
-                    continue  # nothing new, or it is working: told between its steps or when it ends
-                try:
-                    exe = exe or app_codex()
-                    if exe is None:
-                        raise RuntimeError("Codex app not found")
-                    queue_notice(exe, sid, room_summary(items))
-                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                    why = f"{type(exc).__name__}: {str(exc)[:160]}"
-                    room.write_json(mark, retry_later(note, why))
-                    say(f"could not wake {sid[:8]}: {why}")
-                    continue
-                note_told(window, items)
-                room.write_json(window_path(sid), {**window, "turn_id": "", "pending": True})
-                note = {k: v for k, v in note.items() if k not in ("failed", "fails", "retry_after")}
-                note["queued"] = True
-                room.write_json(mark, note)  # from here on only the link is left to do
-                told = len(items)
-            elif thread_busy(sid):
-                continue  # the app sent it already (or the owner opened it): the turn takes over
-            try:
-                wake_link(sid)
-            except OSError as exc:
-                why = f"wake link: {type(exc).__name__}: {str(exc)[:160]}"
-                room.write_json(mark, retry_later(note, why))
-                say(f"queued for {sid[:8]} but could not wake it ({why}); trying the link again later")
-                continue
-            forget(mark)
-            say(f"woke {sid[:8]} ({told} new)" if told else f"woke {sid[:8]} (notice queued before)")
+            wake_one(sid, mark)
 
 
 def serve(args):
