@@ -32,6 +32,12 @@ MESSAGE_PATH = re.compile(r"/channels/([0-9]{17,20})/messages(?:/[0-9]{17,20}|\?
 REACTION_PATH = re.compile(
     r"/channels/([0-9]{17,20})/messages/[0-9]{17,20}/reactions/(?:%E2%8F%B3|%F0%9F%91%80)/@me"
 )
+APP_PACKAGE = "OpenAI.Codex"
+WAKE_LINK = "codex://threads/wake/{}"
+QUEUED_REPLY = re.compile(r"Queued message [0-9a-f-]{36} for thread ")
+TASK_EVENT = re.compile(rb'"type":"(task_started|task_complete|turn_aborted)"')
+POWERSHELL = (Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" /
+              "v1.0" / "powershell.exe")
 
 shared_config = room.config
 discord_api = room.api
@@ -167,8 +173,10 @@ def label(value):
 
 def cli_command():
     cli = Path(__file__).resolve().as_posix()
-    python = Path(sys.executable).as_posix()
-    return f'& "{python}" -B "{cli}"'
+    python = Path(sys.executable)
+    if python.name.lower() == "pythonw.exe" and python.with_name("python.exe").is_file():
+        python = python.with_name("python.exe")  # the collector runs windowless; commands must print
+    return f'& "{python.as_posix()}" -B "{cli}"'
 
 
 def room_summary(items):
@@ -224,6 +232,7 @@ def interrupt(args):
 
     sid, turn = event["session_id"], str(event["turn_id"])
     room.write_json(cancellation(sid, turn), {"turn_id": turn})
+    forget(room.idle_path(sid))  # stopped by hand: not woken again until a turn of it ends
     owner = owner_path(sid)
     lock = room.try_lock(owner.with_suffix(".lock"))
     if lock is not None:
@@ -308,6 +317,8 @@ def check(args):
         busy.touch()
     except OSError:
         pass
+    forget(room.idle_path(sid))  # working: mail now is told between steps, not by waking it
+    adopt_window(sid, turn)
 
     marker = room.STATE / "codex-checks" / f"{sid}.json"
     lock = room.try_lock(marker.with_suffix(".lock"))
@@ -334,8 +345,259 @@ def check(args):
     return 0
 
 
+def forget(path):
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def window_path(sid):
+    return room.STATE / "codex-windows" / f"{sid}.json"
+
+
+def wake_lock(sid, tries=50):
+    """The Stop hook and the collector take turns on one conversation: a turn ending and mail
+    arriving at the same moment must not both decide nothing needs doing."""
+    path = room.STATE / "codex-wake" / f"{sid}.lock"
+    for _ in range(tries):
+        lock = room.try_lock(path)
+        if lock is not None:
+            return lock
+        time.sleep(0.1)
+    return None
+
+
+def new_window(turn):
+    return {"turn_id": turn, "expires": time.time() + MAX_IDLE_SECONDS, "notified": {}}
+
+
+def adopt_window(sid, turn):
+    """A wake leaves its record of what it said marked pending: the turn it started takes it over,
+    so the end of that turn does not say the same mail again."""
+    path = window_path(sid)
+    if not room.read_json(path, {}).get("pending"):
+        return
+    lock = wake_lock(sid, tries=20)
+    if lock is None:
+        return
+    with lock:
+        window = room.read_json(path, {})
+        if window.get("pending"):
+            room.write_json(path, {**window, "turn_id": turn, "pending": False})
+
+
+def note_told(window, items):
+    for item in items:
+        key, position = notice_position(item)
+        window["notified"][key] = max(position, window["notified"].get(key, 0))
+
+
+def app_codex():
+    """The codex.exe inside the Codex desktop app (its Microsoft Store package), or None. Queuing
+    uses the app's own copy: a separately installed CLI may be another version and write the
+    shared queue database in a way this app does not expect."""
+    cache = room.STATE / "codex-app.json"
+    known = room.read_json(cache, {}).get("exe")
+    if known and Path(known).is_file():
+        return known
+    try:
+        out = subprocess.run(
+            [str(POWERSHELL), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+             f"(Get-AppxPackage -Name {APP_PACKAGE}).InstallLocation"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in (out.stdout or "").splitlines():
+        exe = Path(line.strip()) / "app" / "resources" / "codex.exe" if line.strip() else None
+        if exe is not None and exe.is_file():
+            room.write_json(cache, {"exe": str(exe)})
+            return str(exe)
+    return None
+
+
+def app_wake():
+    """The app's codex.exe when a conversation can be left to end its turn and be woken later:
+    the app is there, waking is not turned off ("codex_wake": false), and this computer's
+    collector is running (it is what wakes them). None: wait in the Stop hook as before."""
+    try:
+        if config().get("codex_wake", True) is False or not room.receiver_alive(SIDE):
+            return None
+    except (ValueError, OSError, KeyError, TypeError):
+        return None
+    return app_codex()
+
+
+def session_log(sid):
+    """The file Codex writes this conversation's events to, from its own thread list."""
+    import sqlite3
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    dbs = sorted(home.glob("state_*.sqlite"),
+                 key=lambda p: int(p.stem.split("_")[-1]) if p.stem.split("_")[-1].isdigit() else -1)
+    for db in reversed(dbs):
+        try:
+            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=2)
+            try:
+                row = con.execute("select rollout_path from threads where id = ?", (sid,)).fetchone()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+        if row and row[0]:
+            path = Path(str(row[0]).removeprefix("\\\\?\\"))
+            if path.is_file():
+                return path
+    return None
+
+
+def thread_busy(sid):
+    """Is this conversation in the middle of a turn? Its last turn event says (read from the end of
+    its event file). None when that cannot be told."""
+    try:
+        path = session_log(sid)
+        if path is None:
+            return None
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 4 * 1024 * 1024))
+            tail = f.read()
+    except OSError:
+        return None
+    last = None
+    for found in TASK_EVENT.finditer(tail):
+        last = found.group(1)
+    return None if last is None else last == b"task_started"
+
+
+def queue_and_wake(exe, sid, text, log=None):
+    """Put the notice in the app's queue for this conversation, then open the app's wake link: the
+    app loads the conversation and sends it at once, or right after the turn it is in. The app is
+    not brought forward."""
+    out = subprocess.run(
+        [exe, "queue", "--thread", sid, "--message", text],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+        creationflags=subprocess.CREATE_NO_WINDOW, cwd=str(room.ROOT),
+    )
+    if out.returncode or not QUEUED_REPLY.search(out.stdout or ""):
+        detail = (out.stderr or out.stdout or "").strip().splitlines()
+        raise RuntimeError(f"codex queue {out.returncode}: {detail[-1][:160] if detail else ''}")
+    try:
+        os.startfile(WAKE_LINK.format(sid))
+    except OSError as exc:
+        # It is queued: the app sends it when this conversation is next loaded. Not queued twice.
+        if log is not None:
+            log(f"wake link for {sid[:8]} failed: {type(exc).__name__}")
+
+
+def wake_idle(log=None):
+    """For each conversation that ended its turn and has mail it has not been told about: queue a
+    wake notice in the app and wake it. Runs after every round of the collector."""
+    folder = room.STATE / "idle"
+    if not folder.is_dir():
+        return
+    exe = None
+    for mark in sorted(folder.glob("*.json")):
+        sid = session_id(mark.stem)
+        note = room.read_json(mark, None)
+        if not sid or not isinstance(note, dict) or note.get("side") != SIDE:
+            continue
+        if room.find(SIDE, sid) is None:
+            forget(mark)  # left the room
+            continue
+        if not room.inbox_path(sid).is_file() or time.time() < float(note.get("retry_after") or 0):
+            continue
+        lock = wake_lock(sid, tries=1)
+        if lock is None:
+            continue  # its turn is ending right now: next round
+        with lock:
+            note = room.read_json(mark, None)
+            if not isinstance(note, dict):
+                continue
+            window = room.read_json(window_path(sid), {})
+            window = window if isinstance(window.get("notified"), dict) else new_window(note.get("turn_id", ""))
+            items = pending_items(sid, window["notified"])
+            if not items or thread_busy(sid):
+                continue  # nothing new, or it is working: told between its steps or when it ends
+            try:
+                exe = exe or app_codex()
+                if exe is None:
+                    raise RuntimeError("Codex app not found")
+                queue_and_wake(exe, sid, room_summary(items), log)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                room.write_json(mark, {**note, "failed": f"{type(exc).__name__}: {str(exc)[:160]}",
+                                       "retry_after": time.time() + 60})
+                if log is not None:
+                    log(f"could not wake {sid[:8]}: {type(exc).__name__}: {str(exc)[:160]}")
+                continue
+            note_told(window, items)
+            room.write_json(window_path(sid), {**window, "turn_id": "", "pending": True})
+            forget(mark)
+            if log is not None:
+                log(f"woke {sid[:8]} ({len(items)} new)")
+
+
+def serve(args):
+    """The collector, waking conversations that ended their turn when mail comes for them."""
+    log = room.collector_log(SIDE)
+    poll = room.poll_once
+
+    def poll_and_wake(side):
+        try:
+            return poll(side)
+        finally:
+            try:
+                wake_idle(log)
+            except Exception as exc:
+                log(f"wake round failed: {type(exc).__name__}: {str(exc)[:120]}")
+
+    room.poll_once = poll_and_wake
+    return room.cmd_serve(args)
+
+
 def wait(args):
+    """Stop hook. With the app's wake available: say any mail now (the turn goes on), otherwise
+    mark the conversation idle and let the turn end, so what the user types next goes straight in;
+    the collector wakes it when mail comes. Without it: wait here as before."""
+    if app_wake() is None:
+        return wait_blocking(args)
     event = registered_event(args)
+    if not event:
+        return 0
+    sid, turn = event["session_id"], str(event.get("turn_id") or "")
+    cancelled = cancellation(sid, turn) if turn else None
+    if cancelled and cancelled.exists():
+        return 0
+    try:
+        config()
+        check_channel(token_for(SIDE), config()["main"])
+    except (ValueError, OSError, RuntimeError, KeyError, TypeError, AttributeError,
+            subprocess.SubprocessError, room.RateLimited):
+        print(json.dumps({"systemMessage": "Discord 等待沒啟動：請確認本機 Discord 設定、Bot 加密憑證與頻道存取。"}))
+        return 0
+    lock = wake_lock(sid)
+    if lock is None:
+        return wait_blocking(args, event)
+    with lock:
+        window = room.read_json(window_path(sid), {})
+        if window.get("pending") or window.get("turn_id") != turn or not isinstance(window.get("notified"), dict):
+            window = ({**window, "turn_id": turn, "pending": False} if window.get("pending")
+                      and isinstance(window.get("notified"), dict) else new_window(turn))
+        items = pending_items(sid, window["notified"])
+        if items:
+            note_told(window, items)
+            room.write_json(window_path(sid), window)
+            forget(room.idle_path(sid))
+            print(json.dumps({"decision": "block", "reason": room_summary(items)}, ensure_ascii=True))
+            return 0
+        room.write_json(window_path(sid), window)
+        room.write_json(room.idle_path(sid), {"side": SIDE, "turn_id": turn, "since": time.time()})
+    return 0
+
+
+def wait_blocking(args, event=None):
+    event = event if event is not None else registered_event(args)
     if not event or not math.isfinite(args.lifetime) or args.lifetime <= 0:
         return 0
     idle_seconds = min(args.lifetime, MAX_IDLE_SECONDS)
@@ -650,7 +912,7 @@ def main():
 
     bind_room()
     if args.action == "serve":
-        return room.cmd_serve(args)
+        return serve(args)
     if args.action == "wait":
         return wait(args)
     if args.action == "interrupt":

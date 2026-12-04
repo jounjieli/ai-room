@@ -44,6 +44,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -65,6 +66,7 @@ QUEUED, SEEN = "⏳", "👀"  # on a message: waiting in a conversation's inbox 
 REMIND_IDLE, REMIND_BUSY = 20, 600  # an unread notice is repeated once: when the turn ends / while still working
 UNREAD_ALERT = 600  # mail unread this long by a conversation that is neither waiting nor working: tell the owner
 UNRESOLVED_TELL = 300  # the owner's message names a role we still cannot look up after this long: tell him
+GATEWAY_HOST, GATEWAY_PATH = "gateway.discord.gg", "/?v=10&encoding=json"
 
 _HEADER = re.compile(r"^\s*[\[［]([^\]］]{1,40})[\]］]\s*(?:→|->|➡)\s*[\[［]([^\]］]{1,200})[\]］]")
 _AT = re.compile(r"^\s*((?:[@＠][^\s@＠：:，,。！？!?、；;]{1,40}[\s，,]*)+)")
@@ -2046,10 +2048,23 @@ def waiter_alive(sid):
     return began is not None and began <= noted + 10
 
 
+def idle_path(sid):
+    """A conversation that ended its turn and is woken from outside when mail comes (Codex: the
+    collector queues a message in the app and wakes it). Written when its turn ends, removed when
+    it is woken or starts working."""
+    return STATE / "idle" / f"{sid}.json"
+
+
+def woken_on_mail(sid):
+    """Ended its turn and the collector will wake it: as good as waiting, unless waking it failed."""
+    note = read_json(idle_path(sid), None)
+    return isinstance(note, dict) and not note.get("failed")
+
+
 def _attending(sid, within):
     """Waiting for mail right now, or finished a step in the last `within` seconds (then the look
     after its next step tells it about the mail)."""
-    return waiter_alive(sid) or _worked_since(sid, time.time() - within)
+    return waiter_alive(sid) or woken_on_mail(sid) or _worked_since(sid, time.time() - within)
 
 
 def _unread_alerts(token, cfg, marks, sessions):
@@ -2244,11 +2259,12 @@ def poke(side):
         pass
 
 
-def serve(side, standby=False, stop=None, log=None):
+def serve(side, standby=False, stop=None, log=None, on_start=None):
     """Collect mail for every conversation of this side, whether or not any of them is idle.
     Without this, mail is only collected by an idle conversation's waiter, so when all of them are
     busy nothing arrives until one finishes its turn. One per side and computer: a second one
-    leaves (or, with `standby`, takes over when the first is gone). Returns 0 when it leaves."""
+    leaves (or, with `standby`, takes over when the first is gone). Returns 0 when it leaves.
+    `on_start` is called once, when this one has become the collector."""
     def say(text):
         try:
             if log is not None:
@@ -2270,6 +2286,12 @@ def serve(side, standby=False, stop=None, log=None):
                         time.sleep(1.0 if tries < 5 else 5.0)
                         continue
                     say(f"collector for {side} started")
+                    if on_start is not None:
+                        try:
+                            on_start()
+                        except Exception as exc:
+                            say(f"collector for {side}: start-up extra failed: {type(exc).__name__}")
+                        on_start = None
                 if lock is None:
                     lock = try_lock(STATE / f"poller-{side}.lock")
                     if lock is None:  # a waiter still collects (it lets go within seconds of seeing us)
@@ -2311,9 +2333,200 @@ def collector_log(side):
     return log
 
 
+# ---------------------------------------------------------------- shown as online
+
+class Gateway:
+    """The least of a websocket client that Discord's gateway needs, from the standard library
+    only, so no computer has to install a package for it: connect, send JSON, read whole JSON
+    messages, answer pings. `recv` returns None when nothing came within the socket's timeout,
+    keeping whatever part of a frame had arrived."""
+
+    def __init__(self, host=GATEWAY_HOST, path=GATEWAY_PATH, timeout=30, sock=None):
+        import base64
+        if sock is None:
+            import socket
+            import ssl
+            raw = socket.create_connection((host, 443), timeout=timeout)
+            sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+        self.sock, self.buf, self.partial = sock, b"", b""
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: {UA}\r\n\r\n")
+                     .encode("ascii"))
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("gateway closed during the handshake")
+            head += chunk
+            if len(head) > 65536:
+                raise ConnectionError("gateway handshake too long")
+        head, self.buf = head.split(b"\r\n\r\n", 1)
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+                                               .encode("ascii")).digest())
+        status = head.split(b"\r\n", 1)[0].split()
+        if len(status) < 2 or status[1] != b"101" or accept not in head:
+            raise ConnectionError("gateway did not accept the connection")
+
+    def _send(self, opcode, data=b""):
+        n = len(data)
+        head = bytes([0x80 | opcode])
+        if n < 126:
+            head += bytes([0x80 | n])
+        elif n < 65536:
+            head += bytes([0x80 | 126]) + n.to_bytes(2, "big")
+        else:
+            head += bytes([0x80 | 127]) + n.to_bytes(8, "big")
+        mask = os.urandom(4)
+        self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def send(self, obj):
+        self._send(1, json.dumps(obj).encode("utf-8"))
+
+    def _frame(self):
+        b = self.buf
+        if len(b) < 2:
+            return None
+        fin, op, masked, n, i = b[0] & 0x80, b[0] & 0x0F, b[1] & 0x80, b[1] & 0x7F, 2
+        if n == 126:
+            if len(b) < 4:
+                return None
+            n, i = int.from_bytes(b[2:4], "big"), 4
+        elif n == 127:
+            if len(b) < 10:
+                return None
+            n, i = int.from_bytes(b[2:10], "big"), 10
+        if n > 16 * 1024 * 1024:
+            raise ConnectionError("gateway frame too large")
+        mask = b""
+        if masked:
+            if len(b) < i + 4:
+                return None
+            mask, i = b[i:i + 4], i + 4
+        if len(b) < i + n:
+            return None
+        data, self.buf = b[i:i + n], b[i + n:]
+        if mask:
+            data = bytes(x ^ mask[k % 4] for k, x in enumerate(data))
+        return fin, op, data
+
+    def recv(self):
+        import socket
+        while True:
+            frame = self._frame()
+            if frame is None:
+                try:
+                    chunk = self.sock.recv(65536)
+                except (socket.timeout, TimeoutError):
+                    return None
+                if not chunk:
+                    raise ConnectionError("gateway closed")
+                self.buf += chunk
+                continue
+            fin, op, data = frame
+            if op == 9:
+                self._send(10, data)  # ping: pong
+            elif op == 8:
+                code = int.from_bytes(data[:2], "big") if len(data) >= 2 else 0
+                raise ConnectionError(f"gateway closed the connection ({code})")
+            elif op in (0, 1, 2):
+                self.partial += data
+                if fin:
+                    whole, self.partial = self.partial, b""
+                    return json.loads(whole.decode("utf-8"))
+
+    def close(self):
+        try:
+            self._send(8, (1000).to_bytes(2, "big"))
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+def _presence_session(token, stop, activity, say, connect=Gateway):
+    """One gateway connection that asks for no events (intents 0): the bot is shown online while
+    it lasts, and nothing said in the server reaches this program."""
+    gw = connect()
+    try:
+        gw.sock.settimeout(60)
+        hello = gw.recv()
+        if not isinstance(hello, dict) or hello.get("op") != 10:
+            raise ConnectionError("gateway did not say hello")
+        beat = hello["d"]["heartbeat_interval"] / 1000.0
+        gw.send({"op": 2, "d": {
+            "token": token, "intents": 0,
+            "properties": {"os": "windows", "browser": "ai-room", "device": "ai-room"},
+            "presence": {"status": "online", "afk": False, "since": None,
+                         "activities": [{"name": activity, "type": 4, "state": activity}]}}})
+        gw.sock.settimeout(5)
+        seq, acked, next_beat = None, True, time.time() + beat * 0.5
+        while not (stop is not None and stop.is_set()):
+            if time.time() >= next_beat:
+                if not acked:
+                    raise ConnectionError("heartbeat not acknowledged")
+                gw.send({"op": 1, "d": seq})
+                acked, next_beat = False, time.time() + beat
+            msg = gw.recv()
+            if msg is None:
+                continue
+            if msg.get("s") is not None:
+                seq = msg["s"]
+            op = msg.get("op")
+            if op == 11:
+                acked = True
+            elif op == 1:
+                gw.send({"op": 1, "d": seq})
+            elif op in (7, 9):
+                raise ConnectionError(f"gateway asked for a new connection (op {op})")
+            elif op == 0 and msg.get("t") == "READY":
+                say("online")
+    finally:
+        gw.close()
+
+
+def presence(side, stop=None, log=None, activity="#ai-room 收件中"):
+    """Keep this side's bot shown as online for as long as this collector lives, so that online
+    means: this computer's collector for this side is running and mail to it is being picked up.
+    Off with "presence": false in config.json. The token is never written anywhere."""
+    def say(text):
+        try:
+            if log is not None:
+                log(f"presence for {side}: {text}")
+        except Exception:
+            pass
+
+    if config().get("presence", True) is False:
+        return
+    wait = 5.0
+    while not (stop is not None and stop.is_set()):
+        started = time.time()
+        try:
+            _presence_session(token_for(side), stop, activity, say)
+        except Exception as exc:
+            say(f"connection ended: {type(exc).__name__}: {str(exc)[:120]}")
+        wait = 5.0 if time.time() - started > 300 else min(wait * 2, 300.0)
+        if stop is not None:
+            stop.wait(wait)
+        else:
+            time.sleep(wait)
+
+
 def cmd_serve(args):
     side = args.side or "claude"
-    return serve(side, log=collector_log(side))
+    log = collector_log(side)
+    stop = threading.Event()
+
+    def show_online():
+        threading.Thread(target=presence, args=(side,), kwargs={"stop": stop, "log": log},
+                         daemon=True, name="presence").start()
+
+    try:
+        return serve(side, log=log, on_start=show_online)
+    finally:
+        stop.set()
 
 
 def cmd_check(args, event=None):

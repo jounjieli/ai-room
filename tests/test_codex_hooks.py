@@ -29,6 +29,7 @@ bridge.config = lambda: {"main": channel}
 bridge.check_channel = lambda *args: None
 bridge.identity = lambda: ("fixture.test.credential", {"bot": True, "id": bot})
 bridge.room.poll_once = lambda side: False
+bridge.app_wake = lambda: None  # these tests cover waiting in the Stop hook
 
 def api(token, method, path, body=None, files=None):
     assert method == "GET"
