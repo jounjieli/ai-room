@@ -2285,6 +2285,7 @@ def serve(side, standby=False, stop=None, log=None, on_start=None):
                         time.sleep(1.0 if tries < 5 else 5.0)
                         continue
                     say(f"collector for {side} started")
+                    _note_running(side, say)
                     if on_start is not None:
                         try:
                             on_start()
@@ -2316,6 +2317,22 @@ def serve(side, standby=False, stop=None, log=None, on_start=None):
         for f in (lock, alive):
             if f is not None:
                 f.close()
+
+
+def _note_running(side, say=None):
+    """Write down which program files this collector runs. Replacing them does not change a
+    program already running, so the installer compares these with the installed ones and says when
+    it has to be started again."""
+    files = {}
+    for path in {Path(__file__).resolve(), Path(sys.argv[0]).resolve()}:
+        if path.suffix == ".py" and path.is_file():
+            with open(path, "rb") as f:
+                files[path.name] = hashlib.sha256(f.read()).hexdigest()
+    try:
+        write_json(STATE / f"receiver-{side}.json", {"pid": os.getpid(), "started": time.time(), "files": files})
+    except OSError as exc:
+        if say is not None:
+            say(f"collector for {side}: could not write which files it runs: {type(exc).__name__}")
 
 
 def collector_log(side):

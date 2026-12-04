@@ -407,10 +407,16 @@ def note_told(window, items):
         window["notified"][key] = max(position, window["notified"].get(key, 0))
 
 
+def known_record(cache):
+    known = room.read_json(cache, {})
+    return known if isinstance(known, dict) else {}
+
+
 def app_codex():
-    """The codex.exe inside the Codex desktop app (its Microsoft Store package), or None. Queuing
-    uses the app's own copy: a separately installed CLI may be another version and write the
-    shared queue database in a way this app does not expect."""
+    """The Codex desktop app's own codex.exe, or None. Queuing uses the app's own copy: a separately
+    installed CLI may be another version and write the shared queue database in a way this app does
+    not expect. Which copy that is, the collector finds out (check_app); until then, the one inside
+    the app's Microsoft Store package."""
     cache = room.STATE / "codex-app.json"
     known = room.read_json(cache, {}).get("exe")
     if known and Path(known).is_file():
@@ -427,7 +433,7 @@ def app_codex():
     for line in (out.stdout or "").splitlines():
         exe = Path(line.strip()) / "app" / "resources" / "codex.exe" if line.strip() else None
         if exe is not None and exe.is_file():
-            room.write_json(cache, {"exe": str(exe)})
+            room.write_json(cache, {**known_record(cache), "exe": str(exe)})
             return str(exe)
     return None
 
@@ -441,7 +447,120 @@ def app_wake():
             return None
     except (ValueError, OSError, KeyError, TypeError):
         return None
-    return app_codex()
+    exe = app_codex()
+    if exe is not None and not app_runs(exe):
+        return None  # the collector found no copy of codex.exe it can run here: nobody could wake it
+    return exe
+
+
+def app_runs(exe):
+    """False only when the collector tried this codex.exe, and every other copy of the app's, and
+    none could be run here. Until it has looked: True, as before."""
+    known = room.read_json(room.STATE / "codex-app.json", {})
+    return not (isinstance(known, dict) and known.get("exe") == str(exe) and known.get("runs") is False)
+
+
+def sha256_of(path):
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def inside(path, folder):
+    try:
+        path, folder = os.path.normcase(os.path.abspath(path)), os.path.normcase(os.path.abspath(folder))
+        return os.path.commonpath([path, folder]) == folder
+    except ValueError:  # another drive
+        return False
+
+
+def app_candidates():
+    """The app's own codex.exe, best first. 1) The one its running app-server was started from: on
+    some computers Windows lets only the app itself run the programs inside its package, and the app
+    then runs a copy it put in the user's folder. 2) The one inside the package. 3) The app's copies
+    in the user's folder that are the same file as the one in the package.
+
+    Only the app's own: a running one counts when its command line says app-server and the program
+    that started it is inside the installed package; one outside the package must be the same file
+    as the package's. When the package's cannot be read, nothing outside the package counts."""
+    script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        f"$loc=(Get-AppxPackage -Name {APP_PACKAGE}).InstallLocation;'PKG|'+$loc;"
+        "if ($loc) { $in=$loc.TrimEnd('\\')+'\\';"
+        " Get-CimInstance Win32_Process -Filter \"Name='codex.exe'\" |"
+        " Where-Object { $_.CommandLine -match '(^|\\s)app-server(\\s|$)' } | ForEach-Object {"
+        " $p=Get-CimInstance Win32_Process -Filter \"ProcessId=$($_.ParentProcessId)\";"
+        " if ($_.ExecutablePath -and $p.ExecutablePath -and"
+        " $p.ExecutablePath.StartsWith($in, [StringComparison]::OrdinalIgnoreCase)) { 'RUN|'+$_.ExecutablePath } } }"
+    )
+    try:
+        out = subprocess.run(
+            [str(POWERSHELL), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW, timeout=30,
+        ).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    running, location = [], None
+    for line in out.splitlines():
+        kind, _, value = line.strip().partition("|")
+        if kind == "PKG" and value:
+            location = Path(value)
+        elif kind == "RUN" and value:
+            running.append(value)
+    if location is None:
+        return []
+    package = location / "app" / "resources" / "codex.exe"
+    digest = sha256_of(package)
+    copies = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "OpenAI" / "Codex" / "bin"
+
+    def the_apps(exe):
+        return inside(exe, location) or (digest is not None and sha256_of(exe) == digest)
+
+    found = [exe for exe in running if the_apps(exe)] + [str(package)]
+    if digest and copies.is_dir():
+        for copy in sorted(copies.glob("*/codex.exe"), key=lambda p: p.stat().st_mtime, reverse=True):
+            if sha256_of(copy) == digest:
+                found.append(str(copy))
+    return [exe for exe in dict.fromkeys(found) if Path(exe).is_file()]
+
+
+def check_app(log=None, force=False):
+    """The collector finds out which copy of the app's codex.exe it can run, and writes it down for
+    queuing and for the Stop hooks. Looked at when the collector starts, every 10 minutes (the app
+    may have been updated, or started, and moved to another copy), and after one did not start."""
+    cache = room.STATE / "codex-app.json"
+    known = room.read_json(cache, {})
+    known = known if isinstance(known, dict) else {}
+    if not force and time.time() - float(known.get("checked") or 0) < 600:
+        return known.get("exe") if known.get("runs") is not False else None
+    tried, candidates = [], app_candidates()
+    for exe in candidates:
+        try:
+            out = subprocess.run(
+                [exe, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=30, creationflags=subprocess.CREATE_NO_WINDOW, cwd=str(room.ROOT),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            tried.append(f"{exe}: {type(exc).__name__}: {str(exc)[:100]}")
+            continue
+        if out.returncode == 0 and (out.stdout or "").strip():
+            room.write_json(cache, {"exe": exe, "runs": True, "checked": time.time()})
+            if log is not None and (known.get("exe") != exe or known.get("runs") is not True):
+                log(f"codex.exe for queuing: {exe}" + (f" (could not run: {'; '.join(tried)})" if tried else ""))
+            return exe
+        tried.append(f"{exe}: exit {out.returncode}")
+    first = known.get("exe") or (candidates[0] if candidates else None)
+    room.write_json(cache, {"exe": first, "runs": False, "checked": time.time(), "why": "; ".join(tried)[:600]})
+    if log is not None and known.get("runs") is not False:
+        log("no copy of codex.exe can be run here: conversations wait in the background as before"
+            + (f" ({'; '.join(tried)[:300]})" if tried else " (Codex app not found)"))
+    return None
 
 
 def codex_dbs(name):
@@ -621,6 +740,11 @@ def wake_idle(log=None):
     except (ValueError, OSError, KeyError, TypeError):
         off = False
     exe = None
+    if not off:
+        try:
+            check_app(log)  # looked at again every 10 minutes; otherwise only read
+        except Exception as exc:
+            say(f"could not look for a codex.exe that runs: {type(exc).__name__}: {str(exc)[:120]}")
 
     def wake_one(sid, mark):
         nonlocal exe
@@ -665,6 +789,10 @@ def wake_idle(log=None):
                 save_state(mark, retry_later(note, "Codex app not found"))
                 say(f"could not wake {sid[:8]}: Codex app not found")
                 return
+            if not app_runs(exe):
+                save_state(mark, retry_later(note, "no copy of codex.exe can be run on this computer"))
+                say(f"could not wake {sid[:8]}: no copy of codex.exe can be run on this computer")
+                return
             said, text = {"notified": {}}, room_summary(items)
             note_told(said, items)
             note = {**without(note, "queuing"),
@@ -673,7 +801,20 @@ def wake_idle(log=None):
                 say(f"could not write {sid[:8]}'s idle mark; nothing queued, next round")
                 return
             try:
-                queue_notice(exe, sid, text)
+                try:
+                    queue_notice(exe, sid, text)
+                except QueueRefused as exc:
+                    if "did not start" not in str(exc):
+                        raise
+                    failed, exe = exe, None
+                    try:
+                        exe = check_app(log, force=True)  # that copy stopped working: look for one that runs
+                    except Exception as again:
+                        say(f"could not look for a codex.exe that runs: {type(again).__name__}")
+                    if exe is None or exe == failed:
+                        raise  # the rest of this round reads what check_app wrote down
+                    say(f"{sid[:8]}: {failed} did not start; trying {exe} once")
+                    queue_notice(exe, sid, text)  # it never started: nothing was queued the first time
             except QueueUnknown as exc:
                 say(f"{sid[:8]}: result of queuing unknown ({exc}); the app's queue is looked at"
                     " before trying again")
@@ -749,6 +890,11 @@ def serve(args):
                 log(f"wake round failed: {type(exc).__name__}: {str(exc)[:120]}")
 
     room.poll_once = poll_and_wake
+    try:
+        if config().get("codex_wake", True) is not False:
+            check_app(log, force=True)
+    except Exception as exc:
+        log(f"could not look for a codex.exe that runs: {type(exc).__name__}: {str(exc)[:120]}")
     return room.cmd_serve(args)
 
 

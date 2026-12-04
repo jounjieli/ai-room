@@ -112,6 +112,34 @@ if os.name == "nt":
     rc, out = run("--side", "claude", "--check")
     check("and its absence too", "常駐收件：這一邊現在沒有在跑" in out)
 
+if os.name == "nt":
+    import hashlib, msvcrt
+    lock = open(inst.ROOM / "state" / "receiver-codex.lock", "a+")
+    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    note = inst.ROOM / "state" / "receiver-codex.json"
+    note.unlink(missing_ok=True)
+    rc, out = run("--side", "codex", "--check")
+    check("a collector started before 1.9.6 cannot tell what it runs: said so, with how to restart it",
+          "1.9.6 以前的版本啟動的" in out and "ai_room_codex.py serve" in out)
+    digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+    files = {"ai_room.py": digest(core), "ai_room_codex.py": digest(bridge)}
+    note.write_text(json.dumps({"pid": 4242, "started": 1, "files": files}), "utf-8")
+    rc, out = run("--side", "codex", "--check")
+    check("a collector running the installed files: nothing said", "常駐收件要重開" not in out)
+    bridge.write_text("old bridge", "utf-8")
+    rc, out = run("--side", "codex")
+    check("after an update it says the collector still runs the old file, by number and name",
+          rc == 0 and "程序 4242" in out and "ai_room_codex.py 跟裝好的不一樣" in out and "Stop-Process -Id 4242" in out)
+    rc, out = run("--side", "codex", "--check")
+    check("and keeps saying it when nothing is left to update", "程式都是最新的" in out and "程序 4242" in out)
+    files["ai_room_codex.py"] = digest(bridge)
+    note.write_text(json.dumps({"pid": 4343, "started": 2, "files": files}), "utf-8")
+    rc, out = run("--side", "codex", "--check")
+    check("started again with the new files: nothing said", "常駐收件要重開" not in out)
+    lock.close()
+    rc, out = run("--side", "codex", "--check")
+    check("no collector running: nothing said about restarting", "常駐收件要重開" not in out)
+
 tmp = home / "repo"
 shutil.copytree(REPO, tmp, ignore=shutil.ignore_patterns(".git", "__pycache__"))
 inst.REPO = tmp

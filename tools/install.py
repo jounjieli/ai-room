@@ -148,6 +148,31 @@ def collector_running(side):
         return True
 
 
+def collector_stale(side):
+    """A running collector keeps the files it started with: replacing them does not change it. It
+    writes down which files it runs (state/receiver-<side>.json, from 1.9.6 on). Returns what to
+    tell when it runs other files than the installed ones, or cannot tell; None when all is well.
+    Said on every run, --check too, until it is started again."""
+    if not collector_running(side):
+        return None
+    how = ("結束它（PowerShell：Stop-Process -Id <程序編號>），再用原本開它的方式啟動一次："
+           "「啟動」資料夾裡的捷徑（README「常駐收件」），或登出再登入。重開前，對話照舊收得到訊息。")
+    try:
+        record = json.loads((ROOM / "state" / f"receiver-{side}.json").read_text("utf-8"))
+        pid, files = int(record["pid"]), dict(record["files"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ("常駐收件要重開：這一邊的收件程式是 1.9.6 以前的版本啟動的，看不出它跑的是哪一版；"
+                "剛更新過的話，它還在跑舊版。" + how.replace("<程序編號>", "<它的程序編號>")
+                + "（找它：工作管理員裡指令有 " + ("ai_room_codex.py serve" if side == "codex" else
+                                                  "ai_room_manager.py 或 ai_room.py serve") + " 的 pythonw）")
+    old = [name for name, digest in sorted(files.items())
+           if not (ROOM / name).is_file() or sha(ROOM / name).lower() != str(digest).lower()]
+    if not old:
+        return None
+    return (f"常駐收件要重開：這一邊的收件程式（程序 {pid}）還在跑舊版（{'、'.join(old)} 跟裝好的不一樣）。"
+            + how.replace("<程序編號>", str(pid)))
+
+
 def commit():
     try:
         r = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
@@ -257,6 +282,9 @@ def main(argv=None):
         print("等待 Discord 的程式下一次啟動就會用新版：讓對話跑完一輪即可。")
         if any(rel.startswith("manager/") for _, _, rel in todo):
             print("常駐程式要重開才會用新版：結束正在跑的 ai_room_manager.py，再用 pythonw 啟動一次。")
+    stale = collector_stale(args.side)
+    if stale:
+        print(stale)
 
     if not args.check:
         sides[args.side] = {"version": version, "commit": commit(), "when": time.strftime("%Y-%m-%d %H:%M:%S")}

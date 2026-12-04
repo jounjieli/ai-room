@@ -42,7 +42,8 @@ class Fixture(unittest.TestCase):
         self.queued, self.linked = [], []
         self.saved = {name: getattr(bridge, name) for name in
                       ("app_wake", "app_codex", "queue_notice", "wake_link", "thread_busy", "wait_blocking",
-                       "wake_lock", "config", "check_channel", "identity", "app_queue_has")}
+                       "wake_lock", "config", "check_channel", "identity", "app_queue_has", "check_app",
+                       "app_candidates")}
         self.read_event = room.read_event
         self.room_saved = {name: getattr(room, name) for name in
                            ("config", "api", "waiter_alive", "_worked_since", "write_json")}
@@ -59,6 +60,7 @@ class Fixture(unittest.TestCase):
         bridge.wake_link = lambda sid: self.linked.append(sid)
         bridge.wait_blocking = lambda args, event=None: "blocking"
         bridge.app_queue_has = lambda sid, digest, since: False
+        bridge.check_app = lambda log=None, force=False: "codex.exe"
         bridge.ACCEPTED.clear()
         self.out = io.StringIO()
         self.stdout, sys.stdout = sys.stdout, self.out
@@ -520,6 +522,192 @@ class AppQueue(unittest.TestCase):
                             bridge.queue_notice("codex.exe", SID, "x")
         finally:
             subprocess.run = saved
+
+
+class Done:
+    def __init__(self, code, out=""):
+        self.returncode, self.stdout, self.stderr = code, out, ""
+
+
+class WhichCopy(Fixture):
+    """On some computers Windows lets only the Codex app itself run the programs inside its package
+    (WinError 5 for anyone else), and the app runs a copy it put in the user's folder. The collector
+    finds the copy it can run, and when none runs, conversations wait in the background as before."""
+
+    def setUp(self):
+        super().setUp()
+        bridge.check_app = self.saved["check_app"]
+        bridge.app_candidates = self.saved["app_candidates"]
+        self.run = bridge.subprocess.run
+        self.addCleanup(setattr, bridge.subprocess, "run", self.run)
+        self.local = os.environ.get("LOCALAPPDATA")
+        self.addCleanup(lambda: os.environ.__setitem__("LOCALAPPDATA", self.local) if self.local
+                        else os.environ.pop("LOCALAPPDATA", None))
+        self.logged = []
+
+    def file(self, *parts, data=b"same"):
+        path = HOME.joinpath(*parts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def versions(self, works):
+        def run(argv, **kwargs):
+            if argv[0] not in works:
+                raise PermissionError(13, "Access is denied")
+            return Done(0, "codex-cli 0.171.0")
+        bridge.subprocess.run = run
+
+    def test_the_copy_the_running_app_uses_comes_first_then_the_package_then_same_copies(self):
+        package = self.file("pkg", "app", "resources", "codex.exe")
+        bin_ = HOME / "local" / "OpenAI" / "Codex" / "bin"
+        running = self.file("local", "OpenAI", "Codex", "bin", "a1", "codex.exe")
+        same = self.file("local", "OpenAI", "Codex", "bin", "b2", "codex.exe")
+        self.file("local", "OpenAI", "Codex", "bin", "c3", "codex.exe", data=b"an older one")
+        stranger = self.file("elsewhere", "codex.exe", data=b"some other codex")
+        os.environ["LOCALAPPDATA"] = str(HOME / "local")
+        listing = "\n".join([f"PKG|{HOME / 'pkg'}", f"RUN|{stranger}", f"RUN|{running}", ""])
+        bridge.subprocess.run = lambda argv, **kwargs: Done(0, listing)
+        self.assertEqual(bridge.app_candidates(), [str(running), str(package), str(same)])
+        self.assertTrue(bin_.is_dir())
+
+    def test_when_the_package_cannot_be_read_nothing_outside_it_counts(self):
+        running = self.file("local", "OpenAI", "Codex", "bin", "a1", "codex.exe")
+        stranger = self.file("elsewhere", "codex.exe")
+        os.environ["LOCALAPPDATA"] = str(HOME / "local")
+        listing = "\n".join([f"PKG|{HOME / 'pkg'}", f"RUN|{stranger}", f"RUN|{running}", ""])
+        bridge.subprocess.run = lambda argv, **kwargs: Done(0, listing)
+        self.assertEqual(bridge.app_candidates(), [])  # the package's own is not there either
+
+    def test_an_old_cache_and_a_copy_that_is_not_the_same_file(self):
+        """Installed before this version: the cache names the package's codex.exe, which Windows does
+        not let anyone but the app run here, and the copy in the user's folder is another file."""
+        package = self.file("pkg", "app", "resources", "codex.exe")
+        other = self.file("local", "OpenAI", "Codex", "bin", "a1", "codex.exe", data=b"not the same")
+        os.environ["LOCALAPPDATA"] = str(HOME / "local")
+        room.write_json(room.STATE / "codex-app.json", {"exe": str(package)})
+        listing = "\n".join([f"PKG|{HOME / 'pkg'}", f"RUN|{other}", ""])
+        bridge.subprocess.run = lambda argv, **kwargs: Done(0, listing)
+        self.assertEqual(bridge.app_candidates(), [str(package)])
+        bridge.app_candidates = self.saved["app_candidates"]
+        self.versions({str(other)})  # the other file would run, but it is not the app's
+        real = bridge.subprocess.run
+
+        def run(argv, **kwargs):
+            return Done(0, listing) if "powershell" in str(argv[0]).lower() else real(argv, **kwargs)
+        bridge.subprocess.run = run
+        self.assertIsNone(bridge.check_app(self.logged.append))  # the old cache has no "checked": looked at now
+        known = room.read_json(room.STATE / "codex-app.json", {})
+        self.assertEqual((known["exe"], known["runs"]), (str(package), False))
+        bridge.app_codex = self.saved["app_codex"]
+        self.assertEqual(bridge.app_codex(), str(package))
+        self.assertFalse(bridge.app_runs(bridge.app_codex()))  # so conversations wait in the background
+
+    def test_no_package_no_candidates(self):
+        bridge.subprocess.run = lambda argv, **kwargs: Done(0, "PKG|\n")
+        self.assertEqual(bridge.app_candidates(), [])
+
+    def test_the_first_copy_that_runs_is_written_down_and_used(self):
+        bridge.app_candidates = lambda: ["inside.exe", "copy.exe"]
+        self.versions({"copy.exe"})
+        self.assertEqual(bridge.check_app(self.logged.append, force=True), "copy.exe")
+        known = room.read_json(room.STATE / "codex-app.json", {})
+        self.assertEqual((known["exe"], known["runs"]), ("copy.exe", True))
+        self.assertTrue(bridge.app_runs("copy.exe"))
+        self.assertIn("copy.exe", self.logged[0])
+        self.assertIn("Access is denied", self.logged[0])
+        bridge.app_candidates = lambda: self.fail("looked again within 10 minutes")
+        self.assertEqual(bridge.check_app(self.logged.append), "copy.exe")
+
+    def test_when_no_copy_runs_conversations_wait_in_the_background_and_none_is_queued(self):
+        bridge.app_candidates = lambda: ["inside.exe"]
+        self.versions(set())
+        self.assertIsNone(bridge.check_app(self.logged.append, force=True))
+        self.assertIn("wait in the background", self.logged[0])
+        self.assertFalse(bridge.app_runs("inside.exe"))
+        bridge.app_codex = lambda: "inside.exe"
+        saved = (bridge.app_wake, room.receiver_alive)
+        try:
+            bridge.app_wake, room.receiver_alive = self.saved["app_wake"], (lambda side: True)
+            self.assertIsNone(bridge.app_wake())  # the Stop hook waits as before
+        finally:
+            bridge.app_wake, room.receiver_alive = saved
+        room.write_json(room.idle_path(SID), {"side": "codex", "turn_id": "turn-1", "since": time.time()})
+        self.mail()
+        bridge.wake_idle()
+        self.assertEqual(self.queued, [])
+        self.assertIn("no copy of codex.exe", self.idle()["failed"])
+
+    def test_still_none_is_looked_at_again_after_10_minutes(self):
+        room.write_json(room.STATE / "codex-app.json",
+                        {"exe": "inside.exe", "runs": False, "checked": time.time() - 601})
+        bridge.app_candidates = lambda: ["inside.exe", "copy.exe"]
+        self.versions({"copy.exe"})
+        self.assertEqual(bridge.check_app(self.logged.append), "copy.exe")
+
+    def test_a_copy_that_stops_starting_makes_the_collector_look_again(self):
+        looked = []
+        bridge.check_app = lambda log=None, force=False: looked.append(force) or "codex.exe"
+        room.write_json(room.idle_path(SID), {"side": "codex", "turn_id": "turn-1", "since": time.time()})
+        self.mail()
+
+        def refused(exe, sid, text):
+            raise bridge.QueueRefused("codex queue did not start: PermissionError: [WinError 5] Access is denied")
+        bridge.queue_notice = refused
+        bridge.wake_idle()
+        self.assertIn(True, looked)
+        self.assertIn("did not start", self.idle()["failed"])
+
+    def test_another_copy_that_runs_is_tried_at_once_and_kept_for_the_round(self):
+        (HOME / "registry.json").write_text(json.dumps({"version": 1, "sessions": [
+            {"side": "codex", "session": SID, "label": "Codex", "threads": [CHANNEL]},
+            {"side": "codex", "session": OTHER, "label": "Codex-2", "threads": [CHANNEL]}]}), "utf-8")
+        bridge.app_codex = lambda: "inside.exe"
+        bridge.check_app = lambda log=None, force=False: "copy.exe" if force else "inside.exe"
+        tried = []
+
+        def queue(exe, sid, text):
+            tried.append((exe, sid))
+            if exe == "inside.exe":
+                raise bridge.QueueRefused("codex queue did not start: PermissionError: [WinError 5] Access is denied")
+        bridge.queue_notice = queue
+        for sid, mid in ((SID, MID), (OTHER, MID2)):
+            room.write_json(room.idle_path(sid), {"side": "codex", "turn_id": "turn-1", "since": time.time()})
+            self.mail(mid, sid)
+        bridge.wake_idle()
+        self.assertEqual(tried, [("inside.exe", SID), ("copy.exe", SID), ("copy.exe", OTHER)])
+        self.assertEqual(sorted(self.linked), sorted([SID, OTHER]))  # both woken in this round, no wait
+        self.assertIsNone(self.idle(SID))
+        self.assertIsNone(self.idle(OTHER))
+
+    def test_the_same_copy_again_or_none_is_not_tried_twice(self):
+        bridge.check_app = lambda log=None, force=False: None if force else "codex.exe"
+        tried = []
+
+        def queue(exe, sid, text):
+            tried.append(exe)
+            raise bridge.QueueRefused("codex queue did not start: PermissionError: [WinError 5] Access is denied")
+        bridge.queue_notice = queue
+        room.write_json(room.idle_path(SID), {"side": "codex", "turn_id": "turn-1", "since": time.time()})
+        self.mail()
+        bridge.wake_idle()
+        self.assertEqual(tried, ["codex.exe"])
+        self.assertIn("did not start", self.idle()["failed"])
+
+    def test_a_refusal_that_is_not_about_starting_is_not_retried(self):
+        looked = []
+        bridge.check_app = lambda log=None, force=False: looked.append(force) or "copy.exe"
+        tried = []
+
+        def queue(exe, sid, text):
+            tried.append(exe)
+            raise bridge.QueueRefused("codex queue 2: no such thread")
+        bridge.queue_notice = queue
+        room.write_json(room.idle_path(SID), {"side": "codex", "turn_id": "turn-1", "since": time.time()})
+        self.mail()
+        bridge.wake_idle()
+        self.assertEqual(tried, ["codex.exe"])
+        self.assertNotIn(True, looked)
 
 
 class UnreadAlert(Fixture):
