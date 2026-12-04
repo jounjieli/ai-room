@@ -34,6 +34,8 @@ REPO = Path(__file__).resolve().parent.parent
 ROOM = Path(os.environ.get("AI_ROOM_HOME") or Path.home() / ".ai-room")
 CODEX = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 CLAUDE = Path(os.environ.get("CLAUDE_HOME") or Path.home() / ".claude")
+# Where the Codex side reads channel.json: fixed in ai_room_codex.py, not under CODEX_HOME.
+CONNECTOR = Path.home() / ".codex" / "mcp" / "discord"
 RECORD = ROOM / "installed.json"
 HOOKS_TEMPLATE = "codex/hooks.template.json"
 MARKS = re.compile(r"__(CMD_EXE|AI_ROOM_DIR|PYTHON_EXE)__")
@@ -186,7 +188,7 @@ def settings_state(side):
     point elsewhere."""
     files = [ROOM / "config.json"]
     if side == "codex":
-        files.append(CODEX / "mcp" / "discord" / "channel.json")
+        files.append(CONNECTOR / "channel.json")
     told = []
     for path in files:
         if not path.exists():

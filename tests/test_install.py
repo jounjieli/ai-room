@@ -10,6 +10,7 @@ os.environ["CLAUDE_HOME"] = str(home / "claude")
 spec = importlib.util.spec_from_file_location("inst", REPO / "tools" / "install.py")
 inst = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(inst)
+inst.CONNECTOR = home / "connector"  # the Codex side's channel.json; not under CODEX_HOME
 ok = True
 
 
@@ -133,8 +134,19 @@ for root in ("null", "[]", '"text"'):
 settings.write_text(json.dumps({"guild": "1"}), "utf-16")
 rc, out = run("--side", "claude", "--check")
 check("a config.json saved as UTF-16 is reported", "不是 UTF-8" in out)
+settings.write_text(json.dumps({"guild": "1"}), "utf-8")
+(inst.CODEX / "mcp" / "discord").mkdir(parents=True, exist_ok=True)
+(inst.CODEX / "mcp" / "discord" / "channel.json").write_text(json.dumps({"expectedBotId": "1"}), "utf-8")
 rc, out = run("--side", "codex", "--check")
-check("the Codex side also looks at channel.json", "channel.json" in out)
+check("with a custom CODEX_HOME the Codex side looks for channel.json where the collector reads it",
+      str(inst.CONNECTOR / "channel.json") in out and str(inst.CODEX / "mcp") not in out)
+inst.CONNECTOR.mkdir(parents=True, exist_ok=True)
+(inst.CONNECTOR / "channel.json").write_text("{", "utf-8")
+rc, out = run("--side", "codex", "--check")
+check("a broken channel.json there is reported", "設定：" in out and "channel.json" in out)
+(inst.CONNECTOR / "channel.json").write_text(json.dumps({"expectedBotId": "1"}), "utf-8")
+rc, out = run("--side", "codex", "--check")
+check("a good channel.json there and a good config.json: nothing to say", "設定：" not in out)
 settings.unlink()
 if os.name == "nt":
     import msvcrt
