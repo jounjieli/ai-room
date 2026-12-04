@@ -1032,9 +1032,15 @@ def download(args, token, channel):
         raise ValueError("附件不是來自這則 Discord 訊息的下載網址。")
     opener = build_opener(NoRedirect)
     with opener.open(Request(url.geturl(), headers={"User-Agent": room.UA}), timeout=30) as response:
-        data = response.read(size + 1)
-    if len(data) != size:
-        raise ValueError("附件實際大小與 Discord 回傳的大小不符。")
+        data = response.read(MAX_FILE + 1)
+        headers = getattr(response, "headers", None)
+        length = headers.get("Content-Length") if headers is not None else None
+    # Discord may list a picture by the size of a smaller copy it made, while the file link
+    # gives back the original, so the listed size says nothing about whether all of it came
+    if len(data) > MAX_FILE:
+        raise ValueError("附件最多 20 MiB。")
+    if length is not None and str(length).strip().isdigit() and int(length) != len(data):
+        raise ValueError("附件沒有下載完整：收到的大小與伺服器說的不同。")
 
     root = (room.FILES / SIDE).resolve()
     dest = (root / channel / mid / name).resolve()
@@ -1048,7 +1054,7 @@ def download(args, token, channel):
         os.link(temp_path, dest)
     finally:
         temp_path.unlink()
-    print(json.dumps({"path": str(dest), "size": size, "sha256": hashlib.sha256(data).hexdigest()},
+    print(json.dumps({"path": str(dest), "size": len(data), "sha256": hashlib.sha256(data).hexdigest()},
                      ensure_ascii=False))
     return 0
 

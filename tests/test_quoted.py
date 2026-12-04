@@ -3,6 +3,7 @@ message's own, and two files with one name never overwrite each other. Fake Disc
 
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import sys
@@ -215,8 +216,9 @@ class Names(unittest.TestCase):
 
 
 class _Body:
-    def __init__(self, data):
+    def __init__(self, data, headers=None):
         self.data = data
+        self.headers = headers or {}
 
     def read(self, n=-1):
         return self.data
@@ -264,14 +266,45 @@ class Download(unittest.TestCase):
         self.assertEqual(len(got), 3)
         self.assertEqual(len(set(got.values())), 3)
 
-    def codex(self, message, attachment, others=None):
-        opener = types.SimpleNamespace(open=lambda req, timeout: _Body(b"abc"))
+    def codex(self, message, attachment, others=None, body=None, out=None):
+        opener = types.SimpleNamespace(open=lambda req, timeout: body or _Body(b"abc"))
         with contextlib.ExitStack() as ctx:
             ctx.enter_context(patch.object(room, "api", side_effect=lambda t, method, path, *x: (
                 message if path.endswith(message["id"]) else (others or {})[path.rsplit("/", 1)[1]])))
             ctx.enter_context(patch.object(bridge, "build_opener", return_value=opener))
-            ctx.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            ctx.enter_context(contextlib.redirect_stdout(out or io.StringIO()))
             return bridge.download(types.SimpleNamespace(message=message["id"], attachment=attachment), "t", THREAD)
+
+    def test_codex_takes_a_picture_bigger_than_the_size_discord_lists(self):
+        # Discord lists the size of a smaller copy; the link gives the whole original back
+        m = msg("500000000000000061", attachments=[att("600000000000000031", "image.png", size=3)])
+        out = io.StringIO()
+        self.codex(m, None, body=_Body(b"original", {"Content-Length": "8"}), out=out)
+        self.assertEqual((self.dir / "codex" / THREAD / m["id"] / "image.png").read_bytes(), b"original")
+        self.assertEqual(json.loads(out.getvalue())["size"], 8)
+
+    def test_codex_refuses_a_file_cut_short(self):
+        m = msg("500000000000000062", attachments=[att("600000000000000032", "image.png", size=3)])
+        with self.assertRaises(ValueError):
+            self.codex(m, None, body=_Body(b"orig", {"Content-Length": "8"}))
+        self.assertFalse((self.dir / "codex" / THREAD / m["id"] / "image.png").exists())
+
+    def test_codex_refuses_a_file_over_the_limit(self):
+        m = msg("500000000000000063", attachments=[att("600000000000000033", "big.bin", size=3)])
+        with patch.object(bridge, "MAX_FILE", 4), self.assertRaises(ValueError):
+            self.codex(m, None, body=_Body(b"12345"))
+
+    def test_claude_reports_the_bytes_that_came(self):
+        m = msg("500000000000000064", attachments=[att("600000000000000034", "image.png", size=3)])
+        out = io.StringIO()
+        with contextlib.ExitStack() as ctx:
+            ctx.enter_context(patch.object(room, "token_for", return_value="t"))
+            ctx.enter_context(patch.object(room, "check_channel"))
+            ctx.enter_context(patch.object(room, "api", return_value=m))
+            ctx.enter_context(patch("urllib.request.urlopen", side_effect=lambda req, timeout: _Body(b"original")))
+            ctx.enter_context(contextlib.redirect_stdout(out))
+            room.cmd_download(types.SimpleNamespace(side="claude", thread=THREAD, message=m["id"], session=None))
+        self.assertIn("(8 bytes)", out.getvalue())
 
     def test_codex_lists_the_choices_when_a_forward_has_several(self):
         with self.assertRaises(ValueError) as caught:

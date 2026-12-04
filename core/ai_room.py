@@ -964,8 +964,9 @@ def cmd_download(args):
         dest = out / f"{args.message}-{item['name']}"
         req = urllib.request.Request(a["url"], headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
-            f.write(r.read())
-        print(f"{dest}  SHA-256 {sha256_file(dest)}  ({a.get('size')} bytes)")
+            n = f.write(r.read())
+        # the bytes that came, not the size Discord lists: for a picture that can be a smaller copy's
+        print(f"{dest}  SHA-256 {sha256_file(dest)}  ({n} bytes)")
     if not files:
         print("這則訊息沒有附件（轉發和回覆的原訊息也沒有）。")
     return 0
