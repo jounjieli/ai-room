@@ -373,6 +373,12 @@ class TokenFile(unittest.TestCase):
             with self.subTest(data=data[:4]):
                 self.assertEqual(self.token(data), "fixture.test.credential")
 
+    def test_settings_saved_with_a_byte_order_mark_are_read(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            path.write_bytes(json.dumps({"guild": "1"}).encode("utf-8-sig"))
+            self.assertEqual(self.core.read_json(path, {}), {"guild": "1"})
+
     def test_missing_or_without_the_line_gives_nothing(self):
         self.assertEqual(self.token(b"something else\n"), "")
         with patch.object(self.core, "config", return_value={"sides": {"claude": {"token_file": "C:/no/such/file"}}}):

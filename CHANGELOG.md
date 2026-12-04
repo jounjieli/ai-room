@@ -1,5 +1,17 @@
 # 改動紀錄
 
+## 1.9.7（2026-12-04）
+
+第二次從零部署演練找到的，都是第一次安裝手寫設定時會踩到、而且錯誤訊息指錯方向的地方。
+
+- 程式讀 `config.json` 和狀態檔時，接受開頭帶 BOM 的檔（Windows PowerShell 存的 UTF-8 會帶）。以前會當成空的設定，之後報的錯跟真正原因無關（Claude 那邊 `KeyError 'guild'`，Codex 那邊「本機 Discord 設定與共用 AI 討論頻道不一致」）。
+- `install.py`（`--check` 也是）會檢查手寫的設定，有問題直接說是哪個檔、哪裡錯。檢查的檔：`~/.ai-room/config.json`；Codex 那一邊另查 `.codex/mcp/discord/channel.json`。會說的情形：
+  - 還沒有這個檔。
+  - JSON 格式不對：附行、欄，並提示最常見的原因「路徑用了反斜線」。
+  - 不是 UTF-8 存的。
+  - 還留著範本的 `<…>` 佔位字。
+- `install.py` 的掛勾檢查以前會把還留著 `__AI_ROOM_DIR__`、`__PYTHON_EXE__`、`__CMD_EXE__` 標記的設定算成「一致」或「都在」，現在會說哪一個事件還沒換。
+
 ## 1.9.6（2026-12-04）
 
 - 修：有的電腦上，閒著的 Codex 對話叫不醒。收件程式要用 Codex App 自己的 `codex.exe` 把通知排進 App，以前一律用 App 套件裡那支（`WindowsApps/OpenAI.Codex_…/app/resources/codex.exe`）。有的電腦上 Windows 只讓 App 自己執行套件裡的程式，別人去跑就回「存取被拒」（WinError 5），所以每次叫醒都排不進去；那種電腦上，App 自己跑的是它複製到使用者資料夾的那份（`%LOCALAPPDATA%/OpenAI/Codex/bin/…/codex.exe`，內容一樣）。

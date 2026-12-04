@@ -36,6 +36,7 @@ CODEX = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 CLAUDE = Path(os.environ.get("CLAUDE_HOME") or Path.home() / ".claude")
 RECORD = ROOM / "installed.json"
 HOOKS_TEMPLATE = "codex/hooks.template.json"
+MARKS = re.compile(r"__(CMD_EXE|AI_ROOM_DIR|PYTHON_EXE)__")
 
 
 def sha(p):
@@ -102,7 +103,8 @@ def hooks_state():
             for mark in ("__CMD_EXE__", "__AI_ROOM_DIR__", "__PYTHON_EXE__"):
                 shape = shape.replace(re.escape(mark), ".+?")
             found = [h for g in (mine.get(event) or []) for h in g.get("hooks", [])
-                     if re.fullmatch(shape, h.get("command", "")) and h.get("timeout") == want.get("timeout")]
+                     if re.fullmatch(shape, h.get("command", "")) and h.get("timeout") == want.get("timeout")
+                     and not MARKS.search(h.get("command", ""))]
             if not found:
                 wrong.append(event)
     if wrong:
@@ -123,6 +125,13 @@ def claude_hooks_state():
     def has(event, needle):
         return any(needle in json.dumps(h, ensure_ascii=False)
                    for g in (mine.get(event) or []) if isinstance(g, dict) for h in g.get("hooks", []))
+
+    left = sorted({event for event, groups in mine.items() if isinstance(groups, list)
+                   for g in groups if isinstance(g, dict) for h in g.get("hooks", [])
+                   if "ai_room" in json.dumps(h, ensure_ascii=False) and MARKS.search(json.dumps(h, ensure_ascii=False))})
+    if left:
+        return False, (f"{path} 的 {'、'.join(left)} 還有沒換掉的標記（__AI_ROOM_DIR__、__PYTHON_EXE__），"
+                       "要換成這台的絕對路徑（正斜線）。")
 
     missing = [name for name, there in (("Stop（閒著時等訊息）", has("Stop", "ai_room.py")),
                                        ("SessionStart（重開後不用先跑一輪就開始等）", has("SessionStart", "ai_room.py")),
@@ -146,6 +155,36 @@ def collector_running(side):
         return False
     except OSError:
         return True
+
+
+def settings_state(side):
+    """What is wrong with the hand-written settings the programs read, or None. Unreadable, the
+    programs quietly treat them as empty, so nothing is collected or woken and the errors they give
+    point elsewhere."""
+    files = [ROOM / "config.json"]
+    if side == "codex":
+        files.append(CODEX / "mcp" / "discord" / "channel.json")
+    told = []
+    for path in files:
+        if not path.exists():
+            told.append(f"還沒有 {path}（第一次安裝照 DEPLOYMENT.md「從 GitHub 安裝及填寫本機設定」寫）。")
+            continue
+        try:
+            data = json.loads(path.read_text("utf-8-sig"))
+        except UnicodeDecodeError:
+            told.append(f"{path} 不是 UTF-8 存的（例如 Windows PowerShell 的 > 會存成 UTF-16），程式讀不懂；用記事本另存成 UTF-8。")
+            continue
+        except ValueError as exc:
+            told.append(f"{path} 的 JSON 格式不對（第 {getattr(exc, 'lineno', '?')} 行第 {getattr(exc, 'colno', '?')} 欄："
+                        f"{getattr(exc, 'msg', exc)}），程式會當成空的，什麼都收不到。常見原因：路徑用了反斜線，改成正斜線。")
+            continue
+        except OSError as exc:
+            told.append(f"讀不到 {path}（{type(exc).__name__}）。")
+            continue
+        text = json.dumps(data, ensure_ascii=False)
+        if re.search(r"<[^<>]{1,40}>", text):  # the templates' placeholders look like <伺服器編號>
+            told.append(f"{path} 裡還有範本的佔位字，要換成這次部署的實際值。")
+    return "設定：" + " ".join(told) if told else None
 
 
 def collector_stale(side):
@@ -267,6 +306,9 @@ def main(argv=None):
               "裝完程式後請照 README 的「更新掛勾」做，並請 JJ 到 Codex「設定 → 掛勾」重新信任。這個工具不會改 hooks.json。"))
     else:
         print("掛勾：" + claude_hooks_state()[1] + "這個工具不會改 settings.json。")
+    problem = settings_state(args.side)
+    if problem:
+        print(problem)
     print("常駐收件：" + ("這一邊有在跑。" if collector_running(args.side) else
                       "這一邊現在沒有在跑。沒有它，忙碌中的對話要等那一輪結束才收得到訊息，訊息上也不會有 ⏳（README「常駐收件」）。"))
 

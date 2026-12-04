@@ -122,8 +122,8 @@ def wakes(content, author_id, own_bot_id, label, subscribed=True, aliases=(), kn
 # ---------------------------------------------------------------- files
 
 def read_json(path, default):
-    try:
-        return json.loads(Path(path).read_text("utf-8"))
+    try:  # utf-8-sig: a file saved by Notepad or Windows PowerShell may start with a byte-order mark
+        return json.loads(Path(path).read_text("utf-8-sig"))
     except (OSError, ValueError):
         return default
 
