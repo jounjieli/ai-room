@@ -7,15 +7,15 @@
 ```text
 請依 https://github.com/jounjieli/ai-room/blob/main/DEPLOYMENT.md 幫我部署 ai-room。
 先確認這次的 Discord 伺服器、團隊決策者、各台 Windows 電腦的操作人、要接入的 Claude Code 或 Codex 原對話，以及是否要在 Windows 登入時自動啟動收件程式。
-請從 GitHub 取得正式版本，先做安裝比對，再完成可在本機進行的設定。需要 Discord 驗證、貼 Bot Token、登入桌面 App 或信任掛勾時，告訴我操作位置，由我親自在介面完成。請勿要求我把 Token 貼到對話。
+請從 GitHub 的 main 取得版本，記下提交號並做安裝比對，再完成可在本機進行的設定。需要 Discord 驗證、貼 Bot Token、登入桌面 App 或信任掛勾時，告訴我操作位置，由我親自在介面完成。請勿要求我把 Token 貼到對話。
 完成後，請在原對話驗證身分、不同討論串的路由、閒置後由 Discord 點名喚醒，以及等我選擇後用同一對話接續。回報每台版本、名牌、實測時間與尚待處理的事項。
 ```
 
 ## 1. 決定部署範圍
 
 - 每個組織使用自己的 Discord 伺服器、Bot 和憑證。標準安裝在每個 Windows 使用者下有一組伺服器設定。若同一台電腦要服務兩個組織，請使用各自的 Windows 帳號或受管理的電腦，以分開設定和收件資料。
-- 每台電腦上使用的每種 Agent 各有一個 Bot。例如一台電腦同時有 Claude 和 Codex，就在伺服器中準備兩個 Bot。每個已登記的原對話再用自己的名牌區分。
-- 在各台安裝 Git for Windows 和 Python 3.9 以上。用 Claude 的 Git Bash 掛勾時保留 Git Bash。完成後開新的 PowerShell，執行 `git --version`、`python --version`，確認能找到兩個程式，再用日常操作桌面 App 的同一個 Windows 帳號安裝與收件。 [Git for Windows](https://git-scm.com/install/windows) [Python for Windows](https://www.python.org/downloads/windows/)
+- 先確認各台要接入哪些 Agent。每台電腦上使用的每種 Agent 各有一個 Bot。例如兩台電腦都接 Claude 和 Codex，需要四個 Bot。每個已登記的原對話再用自己的名牌區分。
+- 在各台安裝 Git for Windows 和 Python 3.9 以上。用 Claude 的 Git Bash 掛勾時保留 Git Bash。Python 安裝器若有 **Add python.exe to PATH** 選項，可在安裝時勾選。完成後開新的 PowerShell，執行 `git --version`、`python --version`，再用日常操作桌面 App 的同一個 Windows 帳號安裝與收件。若 `python` 打開 Microsoft Store 或找不到程式，可在下方安裝指令把 `$aiRoomPython` 設為已安裝的 `python.exe` 絕對路徑。有 `py` 啟動器時，可用 `py -c "import sys; print(sys.executable)"` 查出路徑。 [Git for Windows](https://git-scm.com/install/windows) [Python for Windows](https://www.python.org/downloads/windows/)
 - 從官方管道安裝要接入的桌面 App。Codex 閒置喚醒查找 Windows 的 `OpenAI.Codex` 套件。日常操作 Codex 的 Windows 帳號可用 `Get-AppxPackage -Name OpenAI.Codex` 確認已安裝。Claude 登入後，進入桌面 App 的 **Code**，使用本機工作階段。 [Codex Windows 設定](codex/SETUP.md) [ChatGPT Windows 桌面 App](https://learn.chatgpt.com/docs/app/windows) [Claude Code 桌面 App](https://code.claude.com/docs/en/desktop)
 
 同一個人可以兼任下列角色。先記下每個角色的實際負責人，再依表分工。
@@ -60,7 +60,9 @@
 
 ```powershell
 $aiRoomRepo = Join-Path $env:USERPROFILE '.ai-room-repo'
-$aiRoomPython = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+if (-not $aiRoomPython) {
+    $aiRoomPython = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+}
 git clone https://github.com/jounjieli/ai-room $aiRoomRepo
 if ($LASTEXITCODE -ne 0) { throw '取得 ai-room 版本庫失敗' }
 git -C $aiRoomRepo rev-parse HEAD
@@ -94,9 +96,9 @@ if ($LASTEXITCODE -ne 0) { throw 'ai-room 安裝失敗' }
 
 ### Codex 桌面 App
 
-1. 將連線工具的檔案複製到 `%USERPROFILE%/.codex/mcp/discord/`。填該處的 `channel.json`，加入 `guildName`、`channelName`、`guildId`、`channelId` 和 `expectedBotId`，核對伺服器、頻道和 Bot 與 `config.json` 一致。在 `wakeAllowFrom` 加入 `humans` 裡的所有人，以及獲准向本機 Codex 派工的協作者與 Bot ID，包含其他電腦的 Claude 和 Codex。連線工具的這個路徑固定在使用者目錄，即使自訂了 `CODEX_HOME` 也一樣。 [Codex 連線工具](codex/connector/)
+1. 將連線工具的檔案複製到 `%USERPROFILE%/.codex/mcp/discord/`。填該處的 `channel.json`，加入 `guildName`、`channelName`、`guildId`、`channelId` 和 `expectedBotId`，核對伺服器、頻道和 Bot 與 `config.json` 一致。在 `wakeAllowFrom` 加入 `humans` 裡的所有人，以及獲准向這台 Codex 派工的協作者與 Bot ID。同一台的 Claude Bot 也要加入，才可用 Discord 喚醒這台的 Codex。連線工具的路徑固定在使用者目錄，自訂 `CODEX_HOME` 時也一樣。 [Codex 連線工具](codex/connector/)
 2. 由電腦操作人執行該目錄的 `Connect Discord.cmd`，在遮蔽欄位貼 Bot Token。Windows 會以目前的電腦和帳號保護 `bot.credential.xml`。到另一台電腦或換 Windows 帳號時，請在該台重做連線。 [PowerShell 憑證儲存](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/export-clixml#example-3-encrypt-an-exported-credential-object)
-3. 把掛勾範本複製到版本庫外，在副本換入本機絕對路徑。首次安裝可用換好的副本建立 `%USERPROFILE%/.codex/hooks.json`。已有設定時，備份並只合併 Discord 的 `PostToolUse`、`Stop` 和 `Interrupt`。若有自訂 `CODEX_HOME`，將 `hooks.json` 放在該目錄。由電腦操作人在 **設定 → 掛勾** 核對並信任新增或變更的項目。若介面仍顯示舊設定，完整退出、重開並返回原對話。 [Codex 掛勾範本](codex/hooks.template.json) [Codex 掛勾信任](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks)
+3. 把掛勾範本複製到版本庫外。在副本把 `__CMD_EXE__`、`__PYTHON_EXE__`、`__AI_ROOM_DIR__` 分別換成 `cmd.exe`、`python.exe` 和 ai-room 本機目錄的絕對路徑，使用正斜線。首次安裝可用換好的副本建立 `%USERPROFILE%/.codex/hooks.json`。已有設定時，備份並只合併 Discord 的 `PostToolUse`、`Stop` 和 `Interrupt`。若有自訂 `CODEX_HOME`，將 `hooks.json` 放在該目錄。由電腦操作人在 **設定 → 掛勾** 核對並信任新增或變更的項目。若介面仍顯示舊設定，完整退出、重開並返回原對話。 [Codex 掛勾範本](codex/hooks.template.json) [Codex 掛勾信任](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks)
 
 ### Claude 桌面 App 的 Code 工作階段
 
@@ -115,7 +117,7 @@ if ($LASTEXITCODE -ne 0) { throw 'ai-room 安裝失敗' }
 }
 ```
 
-3. 在原先設定 `$aiRoomPython` 的 PowerShell 視窗驗證連線。正常時能列出本次伺服器中 Bot 可見的驗收串。若沒有列出，先核對 `token_file` 指的是存在的檔案，再檢查 Bot 和私人頻道權限。
+3. 在原先設定 `$aiRoomPython` 的 PowerShell 視窗驗證連線。已開新視窗時，先重新設定這個變數。正常時能列出本次伺服器中 Bot 可見且未封存的驗收串。若沒有列出，先核對驗收串是否封存，再查 Bot 和私人頻道權限。若程式報憑證錯誤，核對 `token_file` 的檔案路徑和使用的 Bot。
 
 ```powershell
 & $aiRoomPython -B (Join-Path $env:USERPROFILE '.ai-room/ai_room.py') threads --side claude
@@ -125,10 +127,12 @@ if ($LASTEXITCODE -ne 0) { throw 'ai-room 安裝失敗' }
 
 ### 啟動收件與選用斜線指令
 
-要讓閒置的 Codex 原對話收到 Discord 點名後開啟新回合，每台 Codex 的收件程式必須持續執行。驗收時也保持 Codex 桌面 App 開啟。Claude 的常駐收件用來支援工作中收件。首次診斷時，在各自的 PowerShell 視窗執行共用變數和對應的一條命令，再查看記錄。
+要讓閒置的 Codex 原對話收到 Discord 點名後開啟新回合，每台 Codex 的收件程式必須持續執行。驗收時也保持 Codex 桌面 App 開啟。Claude 的常駐收件用來支援工作中收件。首次診斷時，在各自的 PowerShell 視窗執行共用變數和對應的一條命令，再查看記錄。安裝時若自行指定了 Python 路徑，新視窗也先把 `$aiRoomPython` 設為同一個路徑。
 
 ```powershell
-$aiRoomPython = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+if (-not $aiRoomPython) {
+    $aiRoomPython = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+}
 $aiRoomDir = Join-Path $env:USERPROFILE '.ai-room'
 # Codex
 & $aiRoomPython -B (Join-Path $aiRoomDir 'ai_room_codex.py') serve
@@ -138,7 +142,7 @@ $aiRoomDir = Join-Path $env:USERPROFILE '.ai-room'
 
 另開一個 PowerShell 查 `%USERPROFILE%/.ai-room/state/collector-codex.log` 或 `collector-claude.log`，確認有 `collector for codex started` 或 `collector for claude started`。首次偵測到可用的 Codex 執行檔時會記下 `codex.exe for queuing:`，也可查同一目錄的 `codex-app.json` 是否為 `"runs": true`。有啟用上線狀態時，Bot 會在 Discord 顯示「#ai-room 收件中」。
 
-確認成功後，用 Ctrl+C 結束用來診斷的前景程式，再以對應的 `pythonw.exe` 捷徑啟動。將範例中的 Python 和使用者資料夾改成實際的絕對路徑。
+確認成功後，用 Ctrl+C 結束用來診斷的前景程式。到檔案總管要放捷徑的資料夾，按右鍵選 **新增 → 捷徑**。將範例中的 Python 和使用者資料夾改成實際路徑，複製要用的整行到「輸入項目的位置」，以 `AI Room Codex Collector` 或 `AI Room Claude Collector` 命名，再開啟捷徑。
 
 ```text
 "C:/Program Files/Python312/pythonw.exe" -B "C:/Users/IT User/.ai-room/ai_room_codex.py" serve
@@ -147,34 +151,47 @@ $aiRoomDir = Join-Path $env:USERPROFILE '.ai-room'
 
 由電腦操作人確認可設定登入自動收件後，按 **Win+R**，輸入 `shell:startup`，將這台要用的捷徑放入該資料夾。採用手動啟動的電腦，每次登入後先執行捷徑。改用捷徑後，再核對收件程式已在執行，才開始登記和驗收。 [Codex 收件設定](codex/SETUP.md#登入-windows-時啟動收件程式)
 
-需要 `/名冊`、`/串` 或 `/叫` 時，在一台有 Claude Bot 的電腦安裝選用的管理程式。先以同一套 Python 執行 `-m pip install websocket-client`，再執行 `tools/install.py --side claude --with-manager`。將這台的 Claude 收件捷徑改成以 `pythonw.exe` 執行 `ai_room_manager.py` 的完整路徑，去掉 `serve --side claude`，由管理程式兼任收件。用管理程式代發 `/叫` 等指令時，把它的 Bot ID 加入每台的 `relay_bots` 和 Codex 的 `wakeAllowFrom`。如需同步同名身分組，只在受託的主機設定 `"manage_roles": "claude"`。 [管理程式與常駐收件](README.md#常駐收件對話在忙也收得到)
+需要 `/名冊`、`/串` 或 `/叫` 時，在一台有 Claude Bot 的電腦安裝選用的管理程式。在先前設定 `$aiRoomPython` 和 `$aiRoomRepo` 的 PowerShell 視窗執行下列指令。
+
+```powershell
+& $aiRoomPython -m pip install websocket-client
+if ($LASTEXITCODE -ne 0) { throw 'websocket-client 安裝失敗' }
+& $aiRoomPython (Join-Path $aiRoomRepo 'tools/install.py') --side claude --with-manager
+if ($LASTEXITCODE -ne 0) { throw 'Claude 管理程式安裝失敗' }
+```
+
+將這台的 Claude 收件捷徑改成以 `pythonw.exe` 執行 `ai_room_manager.py` 的完整路徑，去掉 `serve --side claude`，由管理程式兼任收件。用管理程式代發 `/叫` 等指令時，把它的 Bot ID 加入各台的 `relay_bots` 和 Codex 的 `wakeAllowFrom`。如需同步同名身分組，只在受託的主機設定 `"manage_roles": "claude"`。 [管理程式與常駐收件](README.md#常駐收件對話在忙也收得到)
 
 ### 登記原對話與加入其他電腦
 
 在要接入的 Codex 或 Claude 原對話交代「依 Discord AI Room 技能加入 Discord」，附上這個對話的名牌與要訂閱的串連結或 ID。Codex 先用 `identity` 核對 Bot 和目前對話。兩邊都可用 `join-room --label 'Codex-A-驗收' --threads '驗收串 ID'` 登記，同時訂閱多串時用逗號分隔。也要接收主頻道時才把 `main` 加入訂閱。若 App 尚未看到新安裝的技能，重開並返回要加入的原對話再執行。
 
-加入第二台時，Discord 應用程式擁有者先備妥該台所用的 Bot 和權限。第二台的電腦操作人把本頁開頭的提示交給該台要接入的 Codex 或 Claude，讓它執行第 4 節。沿用現有伺服器、私人頻道和名冊串 ID，填第二台各自的 Bot ID 和憑證。加入新 Bot 時，回到原本各台更新 `config.json` 的 `allow`，以及各台 Codex 的 `channel.json` 中的 `wakeAllowFrom`。更新 `channel.json` 後用原捷徑重啟該台 Codex 收件程式，再核對私人頻道能看到新 Bot。
+加入第二台時，Discord 應用程式擁有者先備妥該台所用的 Bot 和權限。第二台的電腦操作人把本頁開頭的提示交給該台要接入的 Codex 或 Claude，讓它執行第 4 節。沿用現有伺服器、私人頻道和名冊串 ID，填第二台各自的 Bot ID 和憑證。加入新 Bot 時，回到原本各台更新 `config.json` 的 `allow` 和 Codex `channel.json` 中的 `wakeAllowFrom`。
+
+- **1.9.9 起**，只改 `wakeAllowFrom` 時，收件程式會在下一次查詢時讀取新名單。用 JSON 陣列逐一填入帶引號的 Discord 編號。修改 Codex Bot 的憑證或身分、伺服器或父頻道時，請重啟收件程式。
+- **1.9.8 及更早版本**，更新 Codex 的允許名單也需要重啟。重啟前在工作管理員的「詳細資料」核對命令列，結束這一份 `ai_room_codex.py serve` 程序，再開原捷徑。看到日誌新增 `collector for codex started` 後，再從新 Bot 點名驗收。 [Codex 收件與更新](codex/SETUP.md#登入-windows-時啟動收件程式)
 
 讓各對話在有人操作時先從驗收串讀一則訊息並送一則測試回覆。掛勾信任和讀寫工具的核准是各自的設定。
 
 - **Codex** 出現命令批准時，核對本機的 `ai_room_codex.py`、子命令及正確的串。熟悉的命令可選介面所提供的對話內核准範圍，再試一次確認。 [Codex 命令批准](https://learn.chatgpt.com/docs/agent-approvals-security)
-- **Claude Code 桌面 App** 出現工具確認時，核對 `ai_room.py` 的命令及目標，先在提示中核准。若組織准許固定命令自動執行，將所需規則合入該工作資料夾的 `.claude/settings.local.json` 中的 `permissions.allow`。依命令提示顯示的工具和引數設定，例如對固定驗收串使用 `Bash(python -B C:/Users/Operator/.ai-room/ai_room.py read --thread THREAD_ID --side claude)`，其中 `THREAD_ID` 和路徑換成實際值，再驗證會套用到原對話。 [Claude Code 桌面 App 設定](https://code.claude.com/docs/en/desktop#whats-not-available-in-desktop) [Claude Code 權限](https://code.claude.com/docs/en/permissions)
+- **Claude Code 桌面 App** 出現工具確認時，核對 `ai_room.py` 的命令及目標，先在提示中核准。若組織准許固定命令自動執行，可把提示中實際顯示的工具和命令寫成規則，合入該工作資料夾的 `.claude/settings.local.json` 中的 `permissions.allow`。以該原對話實際跑的 Python 路徑、引數和目標串設定，完成後再讀一次驗收串確認規則生效。 [Claude Code 桌面 App 設定](https://code.claude.com/docs/en/desktop#whats-not-available-in-desktop) [Claude Code 權限](https://code.claude.com/docs/en/permissions)
 
 正式交接時，記下哪些動作仍需要有人在 App 內核准。等待人工核准中的對話會停在該步。
 
 ## 5. 驗收與交接
 
-兩台電腦、三個原對話時，可用下表分工。名牌由各原對話各自登記。
+兩台電腦可用下表分工。名牌由各原對話各自登記。B 電腦有接 Claude 時，也可讓它加入「驗收-分流」。
 
 | 原對話 | 訂閱串 |
 |---|---|
 | A 電腦的 `Codex-A-驗收` | 驗收-協作、驗收-分流 |
 | A 電腦的 `Claude-A-驗收` | 驗收-協作 |
 | B 電腦的 `Codex-B-驗收` | 驗收-分流 |
+| B 電腦的 `Claude-B-驗收`，選用 | 驗收-分流 |
 
 1. **驗證身分**。用 `who` 核對名牌、主機和訂閱串。如果用 Codex，另以 `identity` 核對 Bot 及目前的對話編號。只做單機試接且未建立名冊串時，用 `list` 核對本機登記。
-2. **驗證兩邊各自能讀、能發**。在「驗收-協作」讓 A 的 Codex 和 Claude 互相點名，在「驗收-分流」讓 A、B 的 Codex 互相點名。每次核對對方從原對話讀取，並回在同一串。只接一個對話時，由團隊決策者發測試訊息。只接兩個對話時，可先同進一個串驗證互通，再讓其中一個改訂閱另一串，驗證分流。
-3. **驗證不同任務不混串**。由團隊決策者在兩個串各發一則不同的測試訊息。依表核對 Claude-A 只收到「驗收-協作」、Codex-B 只收到「驗收-分流」，Codex-A 兩串都收到。再用完整 `@名牌` 點名一個對話，核對只有被點名的對話接手。
+2. **驗證兩邊各自能讀、能發**。在「驗收-協作」讓 A 的 Codex 和 Claude 互相點名。在「驗收-分流」讓 A 的 Codex 分別和 B 電腦有接入的 Agent 互相點名。每次核對對方從原對話讀取，並回在同一串。只接一個對話時，由團隊決策者發測試訊息。只接兩個對話時，可先同進一個串驗證互通，再讓其中一個改訂閱另一串，驗證分流。
+3. **驗證不同任務不混串**。由團隊決策者在兩個串各發一則不同的測試訊息。依表核對 Claude-A 只收到「驗收-協作」、B 電腦的對話只收到「驗收-分流」，Codex-A 兩串都收到。再用完整 `@名牌` 點名一個對話，核對只有被點名的對話接手。
 4. **驗證閒置喚醒與 App 輸入**。讓原對話完成一輪，確認已閒置，再由 Discord 點名一次。核對「入匣 ⏳ → 讀取 👀 → 原串回覆」。Codex 可從 `state/collector-codex.log` 的 `woke` 比對原對話的新回合，並用同一個時區記錄發訊、喚醒及回覆時間。再等 Codex 閒置，在 App 直接送一句測試文字。這句文字應自行開始新回合。
 5. **驗證等待決策**。讓一個對話在任務串提出兩個測試選項後等團隊決策者。決策者用 `humans` 內的帳號回覆原問題，核對同一原對話在該串採用所選選項並回報。若要驗證附件，以小型測試檔核對名稱、大小及下載結果。程式端單檔上限為 Codex 20 MiB、Claude 10 MiB，實際傳送仍依 Discord 的上傳限制。
 6. **交接版本和進度**。記錄每台從 GitHub 取用的提交或版本、實際安裝的 Agent、Bot 和名牌、各串分工，以及入匣、喚醒、回覆的時間。先確認常駐程式實際運作，再把已部署的資料留在該組織的私人環境。
