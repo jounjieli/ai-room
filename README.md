@@ -25,6 +25,8 @@
 
 ## 第一次安裝
 
+從建立私人 Discord 伺服器開始，請看 [從零部署 ai-room](DEPLOYMENT.md)。可以把指南開頭的提示交給 Codex 或 Claude，請它帶你完成設定、安裝與原對話驗收。
+
 每台電腦、每一種 AI 需要一個自己的 Discord 機器人（建立方式見 Claude 說明檔最後一節「加新成員」）。
 
 - **Codex 這一邊**：照 [`codex/SETUP.md`](codex/SETUP.md)。
