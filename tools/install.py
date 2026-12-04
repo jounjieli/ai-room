@@ -157,6 +157,29 @@ def collector_running(side):
         return True
 
 
+def strings_in(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from strings_in(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings_in(item)
+
+
+def placeholders():
+    """The placeholder values of this version's setting templates, like "<伺服器編號>"."""
+    found = set()
+    for rel in ("codex/config.template.json", "claude/config.template.json", "codex/connector/channel.json"):
+        try:
+            data = json.loads((REPO / rel).read_text("utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        found.update(v for v in strings_in(data) if v.startswith("<") and v.endswith(">"))
+    return found
+
+
 def settings_state(side):
     """What is wrong with the hand-written settings the programs read, or None. Unreadable, the
     programs quietly treat them as empty, so nothing is collected or woken and the errors they give
@@ -181,9 +204,12 @@ def settings_state(side):
         except OSError as exc:
             told.append(f"讀不到 {path}（{type(exc).__name__}）。")
             continue
-        text = json.dumps(data, ensure_ascii=False)
-        if re.search(r"<[^<>]{1,40}>", text):  # the templates' placeholders look like <伺服器編號>
-            told.append(f"{path} 裡還有範本的佔位字，要換成這次部署的實際值。")
+        if not isinstance(data, dict):
+            told.append(f"{path} 最外層要是一個 {{…}} 物件，現在是 {type(data).__name__}；照範本的樣子寫。")
+            continue
+        left = sorted(placeholders() & set(strings_in(data)))
+        if left:
+            told.append(f"{path} 裡還有範本的佔位字（{'、'.join(left)}），要換成這次部署的實際值。")
     return "設定：" + " ".join(told) if told else None
 
 
