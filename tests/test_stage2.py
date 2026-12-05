@@ -256,7 +256,12 @@ check("it never repeats what the mail says", "重開機前寄的" not in said[0]
 posts.clear()
 a.poll_once("claude"); a.poll_once("claude")
 check("said once: not again while that is still the oldest unread", alerts() == [])
-a._mark_read(S1, T1, [u1, u2], "claude"); a.poll_once("claude")
+u1x = new(T1, CX, "[Codex]→[Claude]：後來又寄的")
+a.poll_once("claude"); age(u1x, 700); age(u1, 2 * 86400)
+a.poll_once("claude"); a.poll_once("claude")
+check("the oldest unread leaving the marks after two days makes the next one the oldest: not news",
+      u1 not in marks() and alerts() == [])
+a._mark_read(S1, T1, [u1, u2, u1x], "claude"); a.poll_once("claude")
 u3 = new(T1, JJ, "這個串的人看一下")
 a.poll_once("claude")
 check("the owner's own message counts without a tag", marks()[u3].get("alert") == [S1, S3])

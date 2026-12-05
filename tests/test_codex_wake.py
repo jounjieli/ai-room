@@ -742,10 +742,27 @@ class UnreadAlert(Fixture):
         now = time.time()
         for since in (now - 2000, now):  # mail before the mark (told, unread) and after it (not woken)
             with self.subTest(since=since):
+                room._unclaim(f"unread-{SID}-{CHANNEL}")  # each case on its own, as if never told
                 room.write_json(room.idle_path(SID), {"side": "codex", "turn_id": "turn-2", "since": since})
                 posted = self.alerts(MID if since < now else MID2, now - 1000)
                 self.assertEqual(len(posted), 1)
                 self.assertIn("@Codex", posted[0][1]["content"])
+
+    def test_told_once_until_it_reads_what_it_was_told_about(self):
+        old = time.time() - 1000
+        self.assertEqual(len(self.alerts(MID, old)), 1)
+        self.assertEqual(self.alerts(MID, old), [])
+        self.assertEqual(self.alerts(MID2, old), [])  # MID left the marks unread: MID2 the oldest is no news
+        room._mark_read(SID, CHANNEL, [MID])
+        self.assertEqual(len(self.alerts(MID2, old)), 1)  # it read that one, and mail lies unread again
+        self.assertEqual(self.alerts(MID2, old), [])
+
+    def test_told_by_an_earlier_version(self):
+        room._claim(f"unread-{SID}-{CHANNEL}-{MID}")  # 1.9.9 and before: one note per message
+        self.assertEqual(self.alerts(MID, time.time() - 1000), [])
+        self.assertEqual(self.alerts(MID2, time.time() - 1000), [])
+        room._mark_read(SID, CHANNEL, [MID])
+        self.assertEqual(len(self.alerts(MID2, time.time() - 1000)), 1)
 
     def test_recent_mail_or_recent_work_is_not_alerted(self):
         room.write_json(room.idle_path(SID), {"side": "codex", "turn_id": "turn-2", "since": time.time()})

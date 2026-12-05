@@ -1283,17 +1283,25 @@ def _msg_time(mid):
     return ((int(mid) >> 22) + 1420070400000) / 1000.0
 
 
-def _claim(key):
-    """True only for the first caller on this computer (both sides share this folder)."""
+def _claim(key, note=""):
+    """True only for the first caller on this computer (both sides share this folder). `note` is
+    kept in the claim for whoever looks at it later."""
     d = STATE / "claims"
     d.mkdir(parents=True, exist_ok=True)
     try:
-        os.close(os.open(str(d / key), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-        return True
+        fd = os.open(str(d / key), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
         return False
     except OSError:
         return True  # cannot tell: twice is better than never
+    try:
+        if note:
+            os.write(fd, note.encode("utf-8"))
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return True
 
 
 def _unclaim(key):
@@ -2068,12 +2076,34 @@ def _attending(sid, within):
     return waiter_alive(sid) or _worked_since(sid, time.time() - within)
 
 
+def _alert_claim(sid, ch, mid):
+    """May the owner be told now that this conversation has left mail unread in this thread, the
+    oldest being `mid`? Once told, not again while the message he was told about is still unread
+    by it: older mail leaving the marks after two days makes a newer message the oldest, but that
+    is not news. Told again once it has read that message and mail lies unread again, or two days
+    on, when the note is pruned with the other claims."""
+    key = f"unread-{sid}-{ch}"
+    try:
+        said = (STATE / "claims" / key).read_text("utf-8").strip()
+    except OSError:
+        said = None
+    if said is not None:
+        seen = read_json(STATE / "read" / f"{sid}.json", {}).get(ch)
+        if not (isinstance(seen, list) and said in seen):
+            return None
+        _unclaim(key)
+    elif (STATE / "claims" / f"{key}-{mid}").exists():
+        _claim(key, mid)  # told under 1.9.9 and before, which kept one note per message
+        return None
+    return key if _claim(key, mid) else None
+
+
 def _unread_alerts(token, cfg, marks, sessions):
     """Tell the owner, once, about mail that has lain unread for `unread_alert` seconds (config,
     default UNREAD_ALERT; 0 turns this off) while its conversation is neither waiting nor working.
     Only his own messages and AI messages written to that conversation by its tag count. Said in
     the thread the mail is in, one message for all conversations concerned there; not said again
-    until the oldest unread message there is a different one.
+    while the message it was said about is still unread (see _alert_claim).
     An alert Discord cannot take just now is not kept to be sent later (by then the mail may have
     been read): it is given up and judged afresh on the next round."""
     try:
@@ -2099,8 +2129,8 @@ def _unread_alerts(token, cfg, marks, sessions):
             continue
         if sid not in attending:
             attending[sid] = _attending(sid, after)
-        key = f"unread-{sid}-{ch}-{mid}"
-        if not attending[sid] and _claim(key):
+        key = None if attending[sid] else _alert_claim(sid, ch, mid)
+        if key:
             due.setdefault(ch, []).append((key, f"@{labels[sid]}（{n} 則，最早的等了 {int((now - t) // 60)} 分鐘）"))
     machine = cfg.get("machine", "這台")
     limited = False
