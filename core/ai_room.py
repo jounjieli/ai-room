@@ -1157,6 +1157,7 @@ def _fold_acks(side, marks):
                 e = marks.get(str(mid))
                 if e and e.get("ch") == ack.get("ch") and ack.get("sid") in e.get("waiting", []):
                     e["waiting"].remove(ack["sid"])
+            _alert_read(ack.get("sid"), ack.get("ch"), ack.get("ids") or [])
         try:
             t.unlink()
         except OSError:
@@ -2076,12 +2077,27 @@ def _attending(sid, within):
     return waiter_alive(sid) or _worked_since(sid, time.time() - within)
 
 
+def _alert_read(sid, ch, ids):
+    """`read` showed this conversation these messages in this thread (from _fold_acks): if the one
+    the owner was told about is among them, mail left unread there from now on is news again."""
+    if not (isinstance(sid, str) and re.fullmatch(r"[\w-]{1,80}", sid) and str(ch).isdigit()):
+        return
+    key = f"unread-{sid}-{ch}"
+    try:
+        said = (STATE / "claims" / key).read_text("utf-8").strip()
+    except OSError:
+        return
+    if said and said in {str(i) for i in ids}:
+        _unclaim(key)
+
+
 def _alert_claim(sid, ch, mid):
     """May the owner be told now that this conversation has left mail unread in this thread, the
     oldest being `mid`? Once told, not again while the message he was told about is still unread
     by it: older mail leaving the marks after two days makes a newer message the oldest, but that
-    is not news. Told again once it has read that message and mail lies unread again, or two days
-    on, when the note is pruned with the other claims."""
+    is not news. Told again once it has read that message and mail lies unread again (seen here in
+    its last 500 reads, or by _alert_read as the read comes in), or two days on, when the note is
+    pruned with the other claims."""
     key = f"unread-{sid}-{ch}"
     try:
         said = (STATE / "claims" / key).read_text("utf-8").strip()

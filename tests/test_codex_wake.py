@@ -757,6 +757,16 @@ class UnreadAlert(Fixture):
         self.assertEqual(len(self.alerts(MID2, old)), 1)  # it read that one, and mail lies unread again
         self.assertEqual(self.alerts(MID2, old), [])
 
+    def test_read_long_since_pushed_out_of_the_recent_reads_still_counts(self):
+        old = time.time() - 1000
+        self.assertEqual(len(self.alerts(MID, old)), 1)
+        room._mark_read(SID, CHANNEL, [MID], "codex")  # read before the collector came round
+        room._mark_read(SID, CHANNEL, [str(600000000000000000 + i) for i in range(600)], "codex")
+        self.assertNotIn(MID, room.read_json(room.STATE / "read" / f"{SID}.json", {})[CHANNEL])
+        room._fold_acks("codex", {})
+        self.assertEqual(len(self.alerts(MID2, old)), 1)
+        self.assertEqual(self.alerts(MID2, old), [])
+
     def test_told_by_an_earlier_version(self):
         room._claim(f"unread-{SID}-{CHANNEL}-{MID}")  # 1.9.9 and before: one note per message
         self.assertEqual(self.alerts(MID, time.time() - 1000), [])
