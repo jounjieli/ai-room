@@ -767,6 +767,32 @@ class UnreadAlert(Fixture):
         self.assertEqual(len(self.alerts(MID2, old)), 1)
         self.assertEqual(self.alerts(MID2, old), [])
 
+    def test_damaged_files_hold_back_only_their_own_thread(self):
+        other, mid3, old = "200000000000000009", "500000000000000003", time.time() - 1000
+        claims = room.STATE / "claims"
+        claims.mkdir(parents=True, exist_ok=True)
+        (claims / f"unread-{SID}-{CHANNEL}").write_bytes(b"\xff" + MID.encode())
+        room._mark_read(SID, CHANNEL, [MID], "codex")
+        room._mark_read(SID, other, [MID2], "codex")
+        marks = {MID2: {"ch": other, "waiting": [SID], "t": old}}
+        room._fold_acks("codex", marks)
+        self.assertEqual(marks[MID2]["waiting"], [])  # the other thread's read is folded in
+        self.assertEqual(list(room.STATE.glob("acks-codex.jsonl*")), [])  # nothing left to go round again
+        room.waiter_alive = lambda sid: False
+        room._worked_since = lambda sid, t: False
+        for note, reads in ((MID.encode(), "[]"), (b"\xff" + MID.encode(), "{}")):
+            with self.subTest(note=note, reads=reads):
+                (claims / f"unread-{SID}-{CHANNEL}").write_bytes(note)
+                (room.STATE / "read" / f"{SID}.json").write_text(reads, "utf-8")
+                room._unclaim(f"unread-{SID}-{other}")
+                posted = []
+                room.api = lambda token, method, path, body=None, files=None: posted.append(path)
+                room._unread_alerts("fixture.test.credential", {"unread_alert": 600, "humans": ["300000000000000001"]},
+                                    {MID: {"alert": [SID], "waiting": [SID], "ch": CHANNEL, "t": old},
+                                     mid3: {"alert": [SID], "waiting": [SID], "ch": other, "t": old}},
+                                    [{"session": SID, "label": "Codex"}])
+                self.assertEqual(posted, [f"/channels/{other}/messages"])
+
     def test_told_by_an_earlier_version(self):
         room._claim(f"unread-{SID}-{CHANNEL}-{MID}")  # 1.9.9 and before: one note per message
         self.assertEqual(self.alerts(MID, time.time() - 1000), [])

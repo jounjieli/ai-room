@@ -2077,16 +2077,23 @@ def _attending(sid, within):
     return waiter_alive(sid) or _worked_since(sid, time.time() - within)
 
 
+def _alert_note(key):
+    """The message an unread alert was about, or None if none was given. A damaged note reads as
+    text no message id can match: it holds back only its own conversation and thread."""
+    try:
+        return (STATE / "claims" / key).read_bytes().decode("utf-8", "replace").strip()
+    except OSError:
+        return None
+
+
 def _alert_read(sid, ch, ids):
     """`read` showed this conversation these messages in this thread (from _fold_acks): if the one
     the owner was told about is among them, mail left unread there from now on is news again."""
-    if not (isinstance(sid, str) and re.fullmatch(r"[\w-]{1,80}", sid) and str(ch).isdigit()):
+    if not (isinstance(sid, str) and re.fullmatch(r"[\w-]{1,80}", sid) and str(ch).isdigit()
+            and isinstance(ids, list)):
         return
     key = f"unread-{sid}-{ch}"
-    try:
-        said = (STATE / "claims" / key).read_text("utf-8").strip()
-    except OSError:
-        return
+    said = _alert_note(key)
     if said and said in {str(i) for i in ids}:
         _unclaim(key)
 
@@ -2099,12 +2106,10 @@ def _alert_claim(sid, ch, mid):
     its last 500 reads, or by _alert_read as the read comes in), or two days on, when the note is
     pruned with the other claims."""
     key = f"unread-{sid}-{ch}"
-    try:
-        said = (STATE / "claims" / key).read_text("utf-8").strip()
-    except OSError:
-        said = None
+    said = _alert_note(key)
     if said is not None:
-        seen = read_json(STATE / "read" / f"{sid}.json", {}).get(ch)
+        reads = read_json(STATE / "read" / f"{sid}.json", {})
+        seen = reads.get(ch) if isinstance(reads, dict) else None
         if not (isinstance(seen, list) and said in seen):
             return None
         _unclaim(key)
