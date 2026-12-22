@@ -1,9 +1,10 @@
 """The quick look between two steps of a busy conversation: is there mail for it?
 
 Meant for a hook that runs after every tool call (Claude Code: PostToolUse), so it has to be
-cheap. When nothing is waiting it only starts Python, reads the hook's input and looks at one
-file. Only when something is waiting does it load ai_room.py, which then tells the conversation
-in the hook's own words (never the text of a message) that mail has arrived.
+cheap. When nothing is waiting it only starts Python, reads the hook's input and looks at a few
+small files (in the Claude desktop app one more: the note of its app session, see below). Only when
+something is waiting does it load ai_room.py, which then tells the conversation in the hook's own
+words (never the text of a message) that mail has arrived.
 
 Start it with `python -I -S -B`: the isolated start is what keeps it fast."""
 import json
@@ -43,6 +44,21 @@ def main():
         try:
             waiting = waiting or os.path.getsize(path) > 0
         except OSError:
+            pass
+    # The desktop app can give this conversation a new id (ai_room.py, THE FOLLOW). Its app session
+    # keeps a small note of the id its registration has: when that is another id (and not one this
+    # note says to leave alone), or the conversation has not been told yet that its registration
+    # followed it, ai_room.py looks. A conversation whose app session has no note costs one failed open.
+    host = os.environ.get("CLAUDE_CODE_HOST_SESSION_ID") or ""
+    if (not waiting and host and len(host) <= 120 and all(c.isascii() and (c.isalnum() or c in "-_") for c in host)
+            and os.environ.get("CLAUDE_CODE_SESSION_ID") == sid):
+        note = os.path.join(state, "claude-host", host)
+        try:
+            with open(note + ".json", encoding="utf-8-sig") as f:
+                known = json.load(f)
+            waiting = (os.path.exists(note + ".tell") or
+                       (known.get("session") != sid and sid not in (known.get("not") or [])))
+        except (OSError, ValueError, AttributeError, TypeError):
             pass
     if not waiting:
         return 0

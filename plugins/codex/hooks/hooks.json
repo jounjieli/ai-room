@@ -1,0 +1,44 @@
+{
+  "description": "Discord AI 討論室：已登記的 Codex 對話的收件檢查、回完話時的閒置記號、取消等待。沒設定好時什麼都不做。",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cmd.exe /d /c call \"${PLUGIN_ROOT}\\lib\\hook.cmd\" codex check",
+            "commandWindows": "cmd.exe /d /c call \"${PLUGIN_ROOT}\\lib\\hook.cmd\" codex check",
+            "timeout": 3,
+            "statusMessage": "檢查本對話的 Discord 收件匣"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cmd.exe /d /c call \"${PLUGIN_ROOT}\\lib\\hook.cmd\" codex wait 604800",
+            "commandWindows": "cmd.exe /d /c call \"${PLUGIN_ROOT}\\lib\\hook.cmd\" codex wait 604800",
+            "timeout": 605400,
+            "statusMessage": "等待本對話的 Discord 訊息（閒置 7 天時結束）"
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cmd.exe /d /c call \"${PLUGIN_ROOT}\\lib\\hook.cmd\" codex interrupt",
+            "commandWindows": "cmd.exe /d /c call \"${PLUGIN_ROOT}\\lib\\hook.cmd\" codex interrupt",
+            "timeout": 3,
+            "statusMessage": "取消此回合的 Discord 等待"
+          }
+        ]
+      }
+    ]
+  }
+}

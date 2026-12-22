@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, install_opener
 
@@ -91,9 +92,44 @@ def _forget_channel():
 connector.cache_clear = _forget_channel
 
 
+def setup_entry(common):
+    """This side's Bot as the plugins' setup keeps it: the Codex entry the core reads (sides.json,
+    or the owner's own config.json entry when it wins), when it names a token file (setup's
+    encrypted codex-bot.dpapi). None: the 1.9 way, channel.json and its encrypted credential under
+    ~/.codex/mcp/discord, as before."""
+    entry = (common.get("sides") or {}).get(SIDE)
+    if isinstance(entry, dict) and isinstance(entry.get("token_file"), str) and entry["token_file"]:
+        return entry
+    return None
+
+
+def setup_config(common, entry):
+    """config() for a Codex side set up by the plugin's setup: the shared config.json as the core
+    reads it (its allow already holds the Bots the setup of each side added, allow.json), this
+    side's Bot and token file from its entry. An empty allow stays empty (the core lets everyone
+    in then: adding this Bot to it would shut the others out)."""
+    snowflake(common.get("guild"))
+    snowflake(common.get("main"))
+    if common.get("roster_thread"):
+        snowflake(common["roster_thread"])
+    try:
+        bot_id = snowflake(str(entry.get("bot_id") or ""))
+    except ValueError as exc:
+        raise ValueError("共用設定裡 Codex 機器人的編號不對：回到設定的第 4 步再檢查一次。") from exc
+    allow = [str(item) for item in common.get("allow") or []]
+    return {
+        **common,
+        "sides": {**common.get("sides", {}), SIDE: {"bot_id": bot_id, "token_file": entry["token_file"]}},
+        "allow": sorted({bot_id, *allow}) if allow else [],
+    }
+
+
 def config():
     # The wait process can live for days. Reload shared authorization on each access.
     common = shared_config()
+    entry = setup_entry(common)
+    if entry is not None:
+        return setup_config(common, entry)
     target = connector()
     if (common.get("guild"), common.get("main")) != (target.get("guildId"), target.get("channelId")):
         raise ValueError("本機 Discord 設定與共用 AI 討論頻道不一致。")
@@ -108,13 +144,22 @@ def config():
     return {
         **common,
         "sides": {**common.get("sides", {}), SIDE: {"bot_id": bot_id}},
-        "allow": sorted({bot_id, *(str(item) for item in target["wakeAllowFrom"])}),
+        "allow": sorted({bot_id, *(str(item) for item in target["wakeAllowFrom"]), *room.added_bots()}),
     }
+
+
+TOKEN_SHAPE = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}")
 
 
 @lru_cache(maxsize=1)
 def identity():
-    bot_id = config()["sides"][SIDE]["bot_id"]
+    mine = config()["sides"][SIDE]
+    bot_id = mine["bot_id"]
+    if mine.get("token_file"):  # set up by the plugin: the token setup's window kept, encrypted (DPAPI)
+        token = room.read_token_file(mine["token_file"])
+        if not TOKEN_SHAPE.fullmatch(token):
+            raise ValueError("讀不到這台 Windows 上 Codex 機器人的加密金鑰（設定第 4 步存的）：回到設定再開一次金鑰視窗。")
+        return checked_bot(token, bot_id)
     output = subprocess.run(
         [str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" /
              "WindowsPowerShell" / "v1.0" / "powershell.exe"),
@@ -125,7 +170,11 @@ def identity():
     token = output.stdout.strip()
     if output.returncode or not re.fullmatch(rb"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}", token):
         raise ValueError("無法讀取這台 Windows 上的 Discord Bot 加密憑證。")
-    token = token.decode('ascii')
+    return checked_bot(token.decode('ascii'), bot_id)
+
+
+def checked_bot(token, bot_id):
+    """Discord says this token is this side's Bot: (token, the Bot)."""
     bot = discord_api(token, "GET", "/users/@me")
     if not bot.get("bot") or bot.get("id") != bot_id:
         raise ValueError("Discord Bot 身分與這台主機的設定不符。")
@@ -191,12 +240,20 @@ def scoped_api(token, method, path, body=None, files=None):
     return discord_api(token, method, path, body, files)
 
 
+def roles_by_helper(side, force=False):
+    """The name-tag roles are the always-on helper's (ai_room_manager.py, when config.json names this
+    side for it): it keeps them with the Bot the owner chose for it. This program keeps its own Bot to
+    the room's messages, so its own rounds leave them alone."""
+    return None
+
+
 def bind_room():
     install_opener(build_opener(NoRedirect))
     room.config = config
     room.token_for = token_for
     room.check_channel = check_channel
     room.api = scoped_api
+    room.sync_roles = roles_by_helper
 
 
 def session_id(value):
@@ -308,7 +365,7 @@ def pending_items(sid, notified):
         lines = room.inbox_path(sid).read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
-    items = {}
+    rows = []
     for line in lines:
         try:
             item = json.loads(line)
@@ -321,7 +378,9 @@ def pending_items(sid, notified):
             continue
         if "n" in item and (type(item["n"]) is not int or item["n"] < 1):
             continue
-        normalized = {**item, "channel": channel, "id": message}
+        rows.append({**item, "channel": channel, "id": message})
+    items = {}
+    for normalized in room.inbox_gate(sid, rows):  # only what was queued for its registration now
         key, position = notice_position(normalized)
         if position > notified.get(key, 0):
             items[key, position] = normalized
@@ -496,74 +555,12 @@ def app_runs(exe):
     return not (isinstance(known, dict) and known.get("exe") == str(exe) and known.get("runs") is False)
 
 
-def sha256_of(path):
-    digest = hashlib.sha256()
-    try:
-        with open(path, "rb") as stream:
-            for chunk in iter(lambda: stream.read(1 << 20), b""):
-                digest.update(chunk)
-    except OSError:
-        return None
-    return digest.hexdigest()
-
-
-def inside(path, folder):
-    try:
-        path, folder = os.path.normcase(os.path.abspath(path)), os.path.normcase(os.path.abspath(folder))
-        return os.path.commonpath([path, folder]) == folder
-    except ValueError:  # another drive
-        return False
-
-
 def app_candidates():
-    """The app's own codex.exe, best first. 1) The one its running app-server was started from: on
-    some computers Windows lets only the app itself run the programs inside its package, and the app
-    then runs a copy it put in the user's folder. 2) The one inside the package. 3) The app's copies
-    in the user's folder that are the same file as the one in the package.
-
-    Only the app's own: a running one counts when its command line says app-server and the program
-    that started it is inside the installed package; one outside the package must be the same file
-    as the package's. When the package's cannot be read, nothing outside the package counts."""
-    script = (
-        "$ErrorActionPreference='SilentlyContinue';"
-        f"$loc=(Get-AppxPackage -Name {APP_PACKAGE}).InstallLocation;'PKG|'+$loc;"
-        "if ($loc) { $in=$loc.TrimEnd('\\')+'\\';"
-        " Get-CimInstance Win32_Process -Filter \"Name='codex.exe'\" |"
-        " Where-Object { $_.CommandLine -match '(^|\\s)app-server(\\s|$)' } | ForEach-Object {"
-        " $p=Get-CimInstance Win32_Process -Filter \"ProcessId=$($_.ParentProcessId)\";"
-        " if ($_.ExecutablePath -and $p.ExecutablePath -and"
-        " $p.ExecutablePath.StartsWith($in, [StringComparison]::OrdinalIgnoreCase)) { 'RUN|'+$_.ExecutablePath } } }"
-    )
-    try:
-        out = subprocess.run(
-            [str(POWERSHELL), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            creationflags=subprocess.CREATE_NO_WINDOW, timeout=30,
-        ).stdout or ""
-    except (OSError, subprocess.SubprocessError):
-        out = ""
-    running, location = [], None
-    for line in out.splitlines():
-        kind, _, value = line.strip().partition("|")
-        if kind == "PKG" and value:
-            location = Path(value)
-        elif kind == "RUN" and value:
-            running.append(value)
-    if location is None:
-        return []
-    package = location / "app" / "resources" / "codex.exe"
-    digest = sha256_of(package)
-    copies = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "OpenAI" / "Codex" / "bin"
-
-    def the_apps(exe):
-        return inside(exe, location) or (digest is not None and sha256_of(exe) == digest)
-
-    found = [exe for exe in running if the_apps(exe)] + [str(package)]
-    if digest and copies.is_dir():
-        for copy in sorted(copies.glob("*/codex.exe"), key=lambda p: p.stat().st_mtime, reverse=True):
-            if sha256_of(copy) == digest:
-                found.append(str(copy))
-    return [exe for exe in dict.fromkeys(found) if Path(exe).is_file()]
+    """The same verified app copies as plugin setup and removal. Older shared cores know only the package."""
+    if hasattr(room, "codex_app_candidates"):
+        return room.codex_app_candidates()
+    exe = app_codex()
+    return [exe] if exe else []
 
 
 def check_app(log=None, force=False):
@@ -755,6 +752,25 @@ def accepted(note, told):
     return {**without(note, "queuing", "failed", "fails", "retry_after"), "queued": True, "told": told}
 
 
+def note_woke(sid, ids, turn):
+    """The app was asked to wake this conversation with these messages (the notice queued, the link
+    opened): written down beside the core's own record of wakes (state/woke/<id>.json, the last few
+    of a day), so the setup can tell a wake by its test message from a turn the owner started.
+    Only a record: the wake itself goes on when it cannot be written."""
+    ids = [x for x in ids if isinstance(x, str)] if isinstance(ids, list) else []
+    if not ids:
+        return
+    path = room.STATE / "woke" / f"{sid}.json"
+    try:
+        data = room.read_json(path, {})
+        now = time.time()
+        old = data.get("wakes") if isinstance(data, dict) and isinstance(data.get("wakes"), list) else []
+        wakes = [w for w in old if isinstance(w, dict) and now - float(w.get("t") or 0) < 86400]
+        room.write_json(path, {"wakes": (wakes + [{"t": now, "via": "app", "turn": turn, "ids": ids}])[-20:]})
+    except (OSError, ValueError, TypeError):
+        pass
+
+
 def wake_idle(log=None):
     """For each conversation that ended its turn and has mail it has not been told about: queue a
     wake notice in the app and wake it. Runs after every round of the collector.
@@ -834,7 +850,9 @@ def wake_idle(log=None):
                 return
             said, text = {"notified": {}}, room_summary(items)
             note_told(said, items)
-            note = {**without(note, "queuing"),
+            # which messages the notice tells of, kept with the mark until the link has opened
+            ids = [f"{item['channel']}:{item['id']}" for item in items if "n" not in item]
+            note = {**without(note, "queuing"), "ids": ids,
                     "queuing": {"at": time.time(), "told": said["notified"], "digest": notice_digest(text)}}
             if not save_state(mark, note):
                 say(f"could not write {sid[:8]}'s idle mark; nothing queued, next round")
@@ -892,6 +910,7 @@ def wake_idle(log=None):
             return
         forget(mark)
         ACCEPTED.pop(sid, None)
+        note_woke(sid, note.get("ids"), turn)
         say(f"woke {sid[:8]} ({told} new)" if told else f"woke {sid[:8]} (notice queued before)")
 
     for mark in sorted(folder.glob("*.json")):
@@ -914,6 +933,51 @@ def wake_idle(log=None):
             wake_one(sid, mark)
 
 
+HELPER_EVERY = 300.0  # how often the collector looks whether the always-on helper should run here
+_HELPER = {"t": 0.0}
+
+
+def start_helper(log=None, now=None):
+    """config.json names this side for the always-on helper ("manage_roles": "codex", D2): start it
+    when it is not running (its lock, manager.lock, is free), at this collector's start and every few
+    minutes, so it comes back after sign-in like this collector. It collects nothing here (this
+    program collects and wakes); it answers the owner's slash commands, shows the Bot online, keeps the
+    name-tag roles and tells the collectors to look at once. Windowless, out of this program's group."""
+    now = time.time() if now is None else now
+    if now - _HELPER["t"] < HELPER_EVERY:
+        return None
+    _HELPER["t"] = now
+    try:
+        cfg = json.loads((SHARED / "config.json").read_bytes().decode("utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    program = SHARED / "ai_room_manager.py"
+    if not isinstance(cfg, dict) or cfg.get("manage_roles") != SIDE or not program.is_file() or room.side_removed(SIDE):
+        return None
+    lock = room.try_lock(room.STATE / "manager.lock")
+    if lock is None:
+        return None  # it runs
+    lock.close()
+    python = Path(sys.executable)
+    quiet = python.with_name("pythonw.exe")
+    exe = quiet if python.name.lower() == "python.exe" and quiet.is_file() else python
+    kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+          "close_fds": True, "cwd": str(SHARED)}
+    argv = [str(exe), "-B", str(program), "--side", SIDE]
+    try:
+        try:  # out of this program's job when the job allows it
+            child = subprocess.Popen(argv, creationflags=subprocess.CREATE_NO_WINDOW | 0x00000200 | 0x01000000, **kw)
+        except OSError:
+            child = subprocess.Popen(argv, creationflags=subprocess.CREATE_NO_WINDOW | 0x00000200, **kw)
+    except OSError as exc:
+        if log is not None:
+            log(f"could not start the always-on helper: {type(exc).__name__}")
+        return None
+    if log is not None:
+        log("started the always-on helper (config.json: manage_roles codex)")
+    return child
+
+
 def serve(args):
     """The collector, waking conversations that ended their turn when mail comes for them."""
     log = room.collector_log(SIDE)
@@ -927,6 +991,10 @@ def serve(args):
                 wake_idle(log)
             except Exception as exc:
                 log(f"wake round failed: {type(exc).__name__}: {str(exc)[:120]}")
+            try:
+                start_helper(log)
+            except Exception as exc:
+                log(f"helper check failed: {type(exc).__name__}")
 
     room.poll_once = poll_and_wake
     try:
@@ -935,6 +1003,16 @@ def serve(args):
     except Exception as exc:
         log(f"could not look for a codex.exe that runs: {type(exc).__name__}: {str(exc)[:120]}")
     return room.cmd_serve(args)
+
+
+def transient(exc):
+    """A Discord check that failed only for now: no network, rate limited (429) or Discord's own
+    trouble (5xx). A missing setup, credential or access is not: it stays failed until fixed."""
+    if isinstance(exc, room.RateLimited):
+        return True
+    if isinstance(exc, RuntimeError):
+        return re.match(r"Discord 5\d\d\b", str(exc)) is not None  # room.api's wording for 5xx
+    return isinstance(exc, (URLError, TimeoutError, ConnectionError))
 
 
 def wait(args):
@@ -954,9 +1032,12 @@ def wait(args):
         config()
         check_channel(token_for(SIDE), config()["main"])
     except (ValueError, OSError, RuntimeError, KeyError, TypeError, AttributeError,
-            subprocess.SubprocessError, room.RateLimited):
-        print(json.dumps({"systemMessage": "Discord 等待沒啟動：請確認本機 Discord 設定、Bot 加密憑證與頻道存取。"}))
-        return 0
+            subprocess.SubprocessError, room.RateLimited) as exc:
+        if not transient(exc):  # not set up, no credential, no access: nothing could wake it
+            print(json.dumps({"systemMessage": "Discord 等待沒啟動：請確認本機 Discord 設定、Bot 加密憑證與頻道存取。"}))
+            return 0
+        # Discord unreachable just now (no network, 429, 5xx): the collector does the Discord work
+        # later, so still leave the idle mark; without it nothing wakes this conversation.
     lock = wake_lock(sid)
     if lock is None:
         return wait_blocking(args, event)
@@ -1184,6 +1265,14 @@ def send(args, token, channel):
         sent = room.api(token, "POST", path, body)
     output["id"] = sent["id"]
     print(json.dumps(output, ensure_ascii=False))
+    try:
+        # The message is out. A named conversation of this computer that has not joined this thread is
+        # not woken by it: said on stderr, so stdout stays the one JSON object and the exit code 0.
+        # Nothing is said when it cannot be told (the registry will not read, an older shared core).
+        for line in room.unjoined_lines(content, channel) if sys.stderr is not None else ():
+            print(line, file=sys.stderr)
+    except (Exception, SystemExit):
+        pass
     return 0
 
 
@@ -1236,7 +1325,22 @@ def download(args, token, channel):
         temp.write(data)
     temp_path = Path(temp.name)
     try:
-        os.link(temp_path, dest)
+        # Never over a file that is there (os.link refuses). A file with these very bytes is this
+        # attachment downloaded before: its path is the answer, a normal success (it used to fail
+        # with WinError 183 and print no path). A different file of that name stays as it is (the
+        # conversation may have worked on its copy), and this one is kept beside it: "name (2).ext".
+        first, n = dest, 1
+        while True:
+            try:
+                os.link(temp_path, dest)
+                break
+            except FileExistsError:
+                if dest.is_file() and dest.stat().st_size == len(data) and dest.read_bytes() == data:
+                    break
+                n += 1
+                if n > 99:
+                    raise
+                dest = first.with_name(f"{first.stem} ({n}){first.suffix}")
     finally:
         temp_path.unlink()
     print(json.dumps({"path": str(dest), "size": len(data), "sha256": hashlib.sha256(data).hexdigest()},

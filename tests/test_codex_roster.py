@@ -66,11 +66,55 @@ class RosterCheck(unittest.TestCase):
             bridge.connector.cache_clear()
             self.assertEqual(bridge.config()["sides"]["codex"]["bot_id"], BOT)
             self.assertEqual(set(bridge.config()["allow"]), {BOT, JJ})
+            (directory / "allow.json").write_text(json.dumps({"bots": {"claude": PEER_BOT}}), "utf-8")
+            with patch.object(room, "ALLOW_FILE", directory / "allow.json"):
+                self.assertEqual(set(bridge.config()["allow"]), {BOT, JJ, PEER_BOT},
+                                 "the Bot the other side added when it was set up here")
             api.return_value = {"bot": True, "id": PEER_BOT}
             with self.assertRaisesRegex(ValueError, "身分.*不符"):
                 bridge.identity()
             api.return_value = {"bot": True, "id": BOT}
             self.assertEqual(bridge.identity()[1]["id"], BOT)
+
+    def test_a_side_set_up_by_the_plugin_uses_the_shared_config_and_its_token_file(self):
+        """No channel.json: the Codex entry the core reads names setup's encrypted token file. Its Bot,
+        the shared allow (with the Bots allow.json added) and that file are used; Discord must say
+        the token is that Bot. An entry without a token file is the 1.9 way (channel.json) as before."""
+        token_file = "C:/fixture/codex-bot.dpapi"
+        common = {"guild": GUILD, "main": MAIN, "roster_thread": ROSTER, "humans": [JJ], "allow": [JJ, PEER_BOT],
+                  "sides": {"codex": {"bot_id": BOT, "token_file": token_file}}}
+        bridge.identity.cache_clear()
+        self.addCleanup(bridge.identity.cache_clear)
+        with tempfile.TemporaryDirectory(prefix="discord-connector-test-") as name, contextlib.ExitStack() as ctx:
+            ctx.enter_context(patch.object(bridge, "CONNECTOR", Path(name) / "none"))  # no channel.json at all
+            shared = ctx.enter_context(patch.object(bridge, "shared_config", return_value=common))
+            read = ctx.enter_context(patch.object(room, "read_token_file", return_value="fixture.test.credential"))
+            ran = ctx.enter_context(patch.object(bridge.subprocess, "run"))
+            api = ctx.enter_context(patch.object(bridge, "discord_api", return_value={"bot": True, "id": BOT}))
+            cfg = bridge.config()
+            self.assertEqual(cfg["sides"]["codex"], {"bot_id": BOT, "token_file": token_file})
+            self.assertEqual(set(cfg["allow"]), {BOT, JJ, PEER_BOT})
+            self.assertEqual(bridge.identity(), ("fixture.test.credential", {"bot": True, "id": BOT}))
+            read.assert_called_once_with(token_file)
+            ran.assert_not_called()  # the 1.9 credential reader is not used
+            api.assert_called_once_with("fixture.test.credential", "GET", "/users/@me")
+
+            bridge.identity.cache_clear()
+            api.return_value = {"bot": True, "id": PEER_BOT}
+            with self.assertRaisesRegex(ValueError, "身分.*不符"):
+                bridge.identity()
+            bridge.identity.cache_clear()
+            read.return_value = ""  # not readable for this Windows user
+            with self.assertRaisesRegex(ValueError, "金鑰"):
+                bridge.identity()
+            shared.return_value = {**common, "allow": []}  # the core's rule: empty lets everyone in
+            self.assertEqual(bridge.config()["allow"], [])
+            shared.return_value = {**common, "sides": {"codex": {"bot_id": "<Bot ID>", "token_file": token_file}}}
+            with self.assertRaisesRegex(ValueError, "第 4 步"):
+                bridge.config()
+            shared.return_value = {**common, "sides": {"codex": {"bot_id": BOT}}}
+            with self.assertRaises(OSError):  # no token file named: channel.json, which is not there
+                bridge.config()
 
     def test_channel_settings_update_without_restarting(self):
         """Another computer joining adds its Bot to wakeAllowFrom; the running collector must take it.

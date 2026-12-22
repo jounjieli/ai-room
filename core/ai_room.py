@@ -16,7 +16,8 @@ Message header (first line of every AI message), written by `send` automatically
     [寄件名牌]→[收件名牌]：…   [寄件]→[收件A,收件B]：…   [寄件]→[全部]：…
 JJ may instead start with @名牌 (one or more). Wake rule for a conversation tagged L:
 - never for its own messages (header sender == L);
-- addressed (header or @): wake L if named; "全部" wakes the thread's subscribers;
+- addressed (header or @): an AI can wake L only in a thread L follows. JJ can call L from any room;
+  "全部" wakes the thread's subscribers;
 - not addressed: JJ or another bot wakes the thread's subscribers; our own bot does not.
 JJ-only commands in any watched channel, exactly: !名冊  !串  !說明  (answered by the poller,
 never wake anyone; whichever side sees one first answers, once per computer). JJ-only switches:
@@ -39,13 +40,16 @@ Usage (session id from CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID unless --session
   ai_room.py wait        (Stop hook, asyncRewake: waits for this conversation's messages)
 """
 import argparse
+import difflib
 import hashlib
 import json
+import math
 import os
 import re
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 
@@ -53,12 +57,23 @@ ROOT = Path(os.environ.get("AI_ROOM_HOME") or Path.home() / ".ai-room")
 REGISTRY = ROOT / "registry.json"
 CONFIG = ROOT / "config.json"
 STATE = ROOT / "state"
+FORMAT_FILE = ROOT / "format.json"  # format of the shared files; no file = 1 (the format of 1.9.x)
+ALLOW_FILE = ROOT / "allow.json"  # each side's own Bot, added by the plugins' setup: {"bots": {side: id}}
+SIDES_FILE = ROOT / "sides.json"  # each side's Bot as the plugins' setup wrote it: {"sides": {side: {...}}}
+DPAPI_ENTROPY = b"discord-ai-room bot token"  # mixed into the encryption of a .dpapi token file
 FILES = ROOT / "files"
 MAIN = "main"
 ALL = "全部"
 WAKE = 2
 API = "https://discord.com/api/v10"
 UA = "DiscordBot (local-ai-room, 1.0)"
+# Read by the plugins (plugin/plugin_life.py) before they replace this shared file. Keep each on its
+# own line, as NAME = value, near the top: the plugins read them as text, without importing.
+CORE_VERSION = "2.0.2"  # the same as VERSION
+CORE_BUILD = 82  # given by tools/build_plugins.py (tools/builds.json), never by hand; counts only between equal versions
+CORE_API = 1  # what ai_room_codex.py and the manager may use of this file; raise it when that breaks
+DATA_FORMAT = 1  # format of the shared files under ~/.ai-room; raise it when older programs would misread them
+INBOX_STAMPS = 1  # this core stamps each queued event with the registration it was queued for (THE INBOX GATE)
 CONTROL = ("!停", "!繼續")
 COMMANDS = ("!名冊", "!串", "!誰", "!說明") + CONTROL
 LIMITS = {"per_30min": 40, "day_warn": 300, "day_pause": 600}  # AI messages that wake one conversation
@@ -89,31 +104,75 @@ def parse_header(content):
     return None, None
 
 
-def _named(names, recipients, prefix, known=()):
-    """Is any of `names` among `recipients`? With prefix=True (JJ's @ form, where Chinese text
-    may follow the tag without a space) "@監督幫我看" also counts for 監督, but "@Claude-品牌"
-    never counts for "Claude": the next character must not continue a tag (letters, digits,
-    - or _), and a recipient that is exactly someone else's tag is never a prefix match."""
+def _fold(name):
+    """How names the owner types are compared, and how registration tells two names apart: after
+    Unicode NFKC (full-width letters and － become the usual ones) and case-folding, so
+    "@claude－品牌" is Claude-品牌. An Agent's header is never compared this way: it is exact."""
+    return unicodedata.normalize("NFKC", str(name or "")).casefold()
+
+
+def _typed_target(token, names):
+    """The names among `names` that a token the owner typed addresses, and how: ({token}, "exact")
+    when it is one of them as written; else every name equal to it after _fold ("folded"); else
+    the LONGEST names it starts with after _fold ("prefix": Chinese text may follow the tag without
+    a space, so "@監督幫我看" is 監督, but the next character must not continue a tag, letters,
+    digits, - or _, so "@Claude-品牌" is never "Claude"). (set(), "") when none. More than one name
+    of different conversations means the token cannot be told: nobody is woken by it."""
+    names = {n for n in names if n}
+    if token in names:
+        return {token}, "exact"
+    ft = _fold(token)
+    same = {n for n in names if _fold(n) == ft}
+    if same:
+        return same, "folded"
+    best, hits = 0, set()
+    for n in names:
+        fn = _fold(n)
+        if fn and len(fn) >= best and ft.startswith(fn) and not re.match(r"[A-Za-z0-9_\-]", ft[len(fn)]):
+            if len(fn) > best:
+                best, hits = len(fn), set()
+            hits.add(n)
+    return hits, "prefix" if hits else ""
+
+
+def _named(names, recipients, prefix, known=(), legacy=False):
+    """Is any of `names` among `recipients`? An Agent's header (prefix=False) names a conversation
+    only by its exact tag or alias. The owner's typed @ form (prefix=True) addresses the LONGEST
+    known name (`known`: this computer's names and the roster's) the token is or starts with, after
+    _fold (_typed_target): "@Codex-研究統籌幫我看" is Codex-研究統籌, never also Codex-研究, and is
+    nobody here when Codex-研究統籌 is another computer's. Names of more than one conversation that
+    match alike (registered before names were told apart this way): nobody.
+    legacy=True (the @ form of an author who is NOT the owner: an AI's --raw, another bot) reads it
+    exactly as before the owner's rules came: a tag as written, or the start of the token when the
+    next character does not continue a tag and the token is not exactly another known name."""
+    names = {n for n in names if n}
     for r in recipients:
-        for n in names:
-            if not n:
-                continue
-            if r == n:
+        if not prefix:
+            if r in names:
                 return True
-            if (prefix and r.startswith(n) and r not in known
-                    and not re.match(r"[A-Za-z0-9_\-]", r[len(n)])):
+            continue
+        if legacy:
+            if any(r == n or (r.startswith(n) and r not in known and not re.match(r"[A-Za-z0-9_\-]", r[len(n)]))
+                   for n in names):
                 return True
+            continue
+        hits, _ = _typed_target(r, {*known, *names})
+        if hits and hits <= names:
+            return True
     return False
 
 
-def wakes(content, author_id, own_bot_id, label, subscribed=True, aliases=(), known=()):
-    """Should a message wake the conversation tagged `label` (or one of its `aliases`)?"""
+def wakes(content, author_id, own_bot_id, label, subscribed=True, aliases=(), known=(), typed=None):
+    """Should a message wake the conversation tagged `label` (or one of its `aliases`)? `typed`: the
+    owner typed it himself (his @ form is read by _typed_target); False: another author's @ form,
+    read as before (_named legacy); None: any @ form counts as typed."""
     names = {label, *aliases}
     sender, recipients = parse_header(content)
     if sender is not None and sender in names:
         return False
     if recipients is not None:
-        return _named(names, recipients, sender is None, known) or (ALL in recipients and subscribed)
+        return (_named(names, recipients, sender is None, known, legacy=typed is False)
+                or (ALL in recipients and subscribed))
     if not subscribed or str(author_id) == str(own_bot_id):
         return False
     return True
@@ -128,7 +187,36 @@ def read_json(path, default):
         return default
 
 
+def shared_format():
+    """The format the shared files are in now. A newer program that changes it writes format.json
+    (whole, by replacing it), so a file that cannot be read for a moment counts as unchanged."""
+    for _ in range(3):
+        try:
+            data = json.loads(FORMAT_FILE.read_text("utf-8-sig"))
+        except FileNotFoundError:
+            return 1
+        except ValueError:
+            return 999  # not readable as a format: not one this program knows
+        except OSError:
+            time.sleep(0.05)
+            continue
+        try:
+            return int(data["format"])
+        except (KeyError, TypeError, ValueError):
+            return 999
+    return 1
+
+
+def check_format():
+    """Before writing a shared file: a program that would misread the files stops instead."""
+    found = shared_format()
+    if found > DATA_FORMAT:
+        raise SystemExit(f"共用資料夾 {ROOT} 的資料格式是第 {found} 版，這個程式只看得懂到第 {DATA_FORMAT} 版。"
+                         "為了不把資料寫壞，它先停下；請更新這一邊（外掛或安裝），或重新打開這個對話。")
+
+
 def write_json(path, data):
+    check_format()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
@@ -136,8 +224,67 @@ def write_json(path, data):
     os.replace(tmp, path)
 
 
+def added_bots():
+    """The Bots that setting up a side on this computer added (allow.json; config.json is the
+    owner's). The second side to be set up adds its own, so both sides take each other's messages."""
+    data = read_json(ALLOW_FILE, {})
+    bots = data.get("bots") if isinstance(data, dict) else None
+    if not isinstance(bots, dict):
+        return set()
+    return {str(v) for v in bots.values() if re.fullmatch(r"\d{15,22}", str(v))}
+
+
+def added_relays():
+    """The Bots whose answers to the owner's slash commands count as his, as setting up a side
+    added them: allow.json's "relay" names sides, each meaning that side's own Bot there now (so a
+    switched Bot takes its place, and a side taken away takes it along)."""
+    data = read_json(ALLOW_FILE, {})
+    bots = data.get("bots") if isinstance(data, dict) else None
+    relay = data.get("relay") if isinstance(data, dict) else None
+    if not (isinstance(bots, dict) and isinstance(relay, list)):
+        return set()
+    return {str(bots[s]) for s in relay if isinstance(s, str) and re.fullmatch(r"\d{15,22}", str(bots.get(s)))}
+
+
+def setup_sides():
+    """Each side's Bot settings that setting up a side wrote (sides.json; config.json is the
+    owner's). Only entries that are objects."""
+    data = read_json(SIDES_FILE, {})
+    sides = data.get("sides") if isinstance(data, dict) else None
+    if not isinstance(sides, dict):
+        return {}
+    return {str(k): v for k, v in sides.items() if isinstance(v, dict)}
+
+
+def replaces(added, own):
+    """True when setup's entry for a side was chosen over the owner's (config.json) by the owner,
+    in the setup panel: it names his entry as it was then (its Bot, and its token file when
+    "replaces_file" is there), and his entry still says that. Once he changes it, his is used again."""
+    if not (isinstance(added, dict) and isinstance(own, dict)):
+        return False
+    bot, file = str(added.get("replaces") or ""), str(added.get("replaces_file") or "")
+    if not (bot or file) or bot != str(own.get("bot_id") or ""):
+        return False
+    return "replaces_file" not in added or file == str(own.get("token_file") or "")
+
+
 def config():
-    return read_json(CONFIG, {})
+    cfg = read_json(CONFIG, {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    added = setup_sides()
+    if added:  # a side the owner wrote into config.json is used as he wrote it, whole (unless replaced)
+        own = cfg.get("sides") if isinstance(cfg.get("sides"), dict) else {}
+        cfg["sides"] = {**added, **{k: v for k, v in own.items() if not replaces(added.get(k), v)}}
+    if cfg.get("allow"):  # an empty allow lets everyone in: adding to it would shut others out
+        extra = added_bots()
+        if extra:
+            cfg["allow"] = sorted({str(x) for x in cfg["allow"]} | extra)
+    relays = added_relays()
+    if relays:  # his own relay_bots stay as he wrote them; setup's follow its sides
+        own = [str(x) for x in cfg["relay_bots"]] if isinstance(cfg.get("relay_bots"), list) else []
+        cfg["relay_bots"] = own + sorted(relays - set(own))
+    return cfg
 
 
 def load():
@@ -156,6 +303,138 @@ def find(side, session, data=None):
         if s.get("side") == side and s.get("session") == session:
             return s
     return None
+
+
+# THE INBOX GATE (B1F15): an event in a conversation's inbox is given only to the registration it was
+# queued for. Each registration gets an id of its own (`reg` in its registry entry: new_registration;
+# a new one every time the conversation registers again, even within the same second on the same
+# thread), and the collector stamps each event with the `reg` of the entry it queued it for (deliver).
+# inbox_gate is the one place that decides, and every reader of an inbox goes through it: take_inbox
+# and the reminders here (_unread_notices), pending_items in ai_room_codex.py; so does what !停 holds
+# back (`missed` in control-<side>.json): each held message is recorded with the `reg` the
+# conversation had when it was held (_allow_ai), and !繼續 hands it over through the gate, as if
+# queued then (_control). An AI event can only reach a conversation that still follows its thread.
+# An event stamped for
+# another registration (before a removal took the conversation off the registry, or before it left
+# and came back) is never given; one without a stamp was queued by an older build: it counts as from
+# before a registration that has an id. A registration without an id, made by an older build or while
+# something still collects for its side with a core that does not stamp (new_registration), gets
+# unstamped events that match the same thread rule. Inbox files are
+# not moved or deleted for this.
+
+def registry_now():
+    """The registry as it is now, read for certain: a write replaces it whole, so a read that fails
+    for a moment is tried again. {} when there is none; raises OSError when it cannot be read now."""
+    last = None
+    for _ in range(5):
+        try:
+            data = json.loads(REGISTRY.read_text("utf-8-sig"))
+            return data if isinstance(data, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            last = exc
+            time.sleep(0.05)
+    raise OSError(f"the registry cannot be read now: {last}")
+
+
+def registration(session, data):
+    """This conversation's entry on the registry `data` (whichever side), or None."""
+    sessions = data.get("sessions") if isinstance(data, dict) else None
+    for s in sessions if isinstance(sessions, list) else []:
+        if isinstance(s, dict) and s.get("session") == session:
+            return s
+    return None
+
+
+def inbox_gate(session, items, data=None):
+    """THE INBOX GATE: of `items` read for this conversation (its inbox, its reminders), those queued
+    for the registration it has now (see the rule above), by the registry `data` (read now when not
+    given). None given while the registry cannot be read now: nothing is decided, nothing is given."""
+    items = [it for it in items if isinstance(it, dict)]
+    if not items:
+        return items
+    if data is None:
+        try:
+            data = registry_now()
+        except OSError:
+            return []
+    entry = registration(session, data) or {}
+    reg = entry.get("reg") or None
+    threads = {str(t) for t in entry.get("threads") or ()}
+    return [it for it in items if (it.get("reg") or None) == reg
+            and (it.get("human") is True or str(it.get("channel")) in threads
+                 or (it.get("main") is True and MAIN in threads))]
+
+
+def _release_left(session, side):
+    """The conversation left the room (its registration is gone). What was queued for that
+    registration (stamped with its id) can never be given to it again, not even after it joins
+    again (a new registration, THE INBOX GATE): its waits are given up now, as a drop at hand-over
+    would. Not an item without a stamp (an older build's: a registration without an id could get
+    it), never the owner's own messages. Leaving only a thread releases nothing: joining that
+    thread again keeps the registration, and the item would be handed over after all."""
+    try:
+        data = registry_now()
+    except OSError:
+        return
+    if registration(session, data):
+        return  # still registered (another side's entry with this id): nothing to say yet
+    items = [it for it in _given_list(session) if it.get("reg")]
+    _release_dropped(session, items, [], data, side)
+
+
+def _release_dropped(session, items, kept, data, side=None):
+    """Of `items`, those THE INBOX GATE did not keep (`kept`) can never be given to this
+    conversation: its wait on them is given up, so their ⏳ comes off (unless another conversation
+    still waits) and no unread alert is sent for them. Told the way `read` tells what it showed:
+    acks-<side>.jsonl, folded in by whatever collects for that side, marked as a drop (no 👀).
+    The side is the registration's; with none left, every side that keeps marks here."""
+    # The owner's own messages (and what a relay passes as his) keep their ⏳ and their unread
+    # alert whatever the gate did: he is told his message went unread, as before.
+    gone = [it for it in items if isinstance(it, dict) and it.get("human") is not True
+            and not any(it is k for k in kept)]
+    by_ch = {}
+    for it in gone:
+        if "n" not in it and str(it.get("id") or "").isdigit() and str(it.get("channel") or "").isdigit():
+            by_ch.setdefault(str(it["channel"]), set()).add(str(it["id"]))
+    if not by_ch:
+        return
+    entry = registration(session, data) if isinstance(data, dict) else None
+    sides = [side] if side else [entry["side"]] if entry and entry.get("side") else \
+        sorted(p.name[len("marks-"):-len(".json")] for p in STATE.glob("marks-*.json"))
+    for side in sides:
+        try:
+            acks = STATE / f"acks-{side}.jsonl"
+            acks.parent.mkdir(parents=True, exist_ok=True)
+            with open(acks, "a", encoding="utf-8") as f:
+                for ch, ids in sorted(by_ch.items()):
+                    f.write(json.dumps({"sid": session, "ch": ch, "ids": sorted(ids, key=int), "drop": True}) + "\n")
+        except (OSError, ValueError):
+            pass
+
+
+def _stamped_collecting(side):
+    """Whatever collects for this side now stamps its events (THE INBOX GATE): the always-on
+    collector and the one polling (each when one holds its lock) both run a core that does. A note
+    that cannot be read counts as one that does not."""
+    for name in ("receiver", "poller"):
+        if not (STATE / f"{name}-{side}.lock").exists():
+            continue  # never taken here
+        f = try_lock(STATE / f"{name}-{side}.lock")
+        if f is not None:
+            f.close()  # nobody holds it: nothing collects that way now
+            continue
+        if read_json(STATE / f"{name}-{side}.json", {}).get("stamps") != INBOX_STAMPS:
+            return False
+    return True
+
+
+def new_registration(side):
+    """The fields a new registry entry starts with for THE INBOX GATE: its own id; none while
+    something collects for this side with a core that does not stamp (its events are never held
+    back from a registration without one)."""
+    return {"reg": uuid.uuid4().hex} if _stamped_collecting(side) else {}
 
 
 def channels_for(entry, main_id):
@@ -200,20 +479,88 @@ class Unresolved(Exception):
     """Who a message names cannot be looked up just now (the role list would not read)."""
 
 
+def _dpapi(data, encrypt):
+    """Windows DPAPI: bytes only this Windows user on this computer can turn back. Raises OSError
+    when it cannot (another user's file, a damaged one, or not Windows)."""
+    if os.name != "nt":
+        raise OSError("加密存放金鑰目前只支援 Windows，這個系統還不支援。")
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_char))]
+
+    def blob(raw):
+        buf = ctypes.create_string_buffer(raw, len(raw))
+        return Blob(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
+
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    call = crypt32.CryptProtectData if encrypt else crypt32.CryptUnprotectData
+    call.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.POINTER(Blob), ctypes.c_void_p,
+                     ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
+    call.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    (src, keep_src), (extra, keep_extra), out = blob(bytes(data)), blob(DPAPI_ENTROPY), Blob()
+    if not call(ctypes.byref(src), None, ctypes.byref(extra), None, None, 1, ctypes.byref(out)):  # 1: never ask
+        raise OSError(ctypes.get_last_error(), "Windows 解不開或加不了密（不是這個 Windows 使用者的檔案，或檔案壞了）")
+    try:
+        return ctypes.string_at(out.data, out.size)
+    finally:
+        ctypes.memset(out.data, 0, out.size)
+        kernel32.LocalFree(ctypes.cast(out.data, ctypes.c_void_p))
+
+
+def write_token(path, token):
+    """Setup's token window: keep a Bot's token encrypted for this Windows user (DPAPI) at `path`,
+    whole or not at all (a temp file next to it, then renamed). Checked to read back before it
+    replaces anything. Prints nothing; the token never goes into a message."""
+    token = str(token or "").strip()
+    if not token or re.search(r"\s", token):
+        raise ValueError("金鑰是空的或中間有空白，沒有存。")
+    sealed = _dpapi(token.encode("utf-8"), True)
+    if _dpapi(sealed, False).decode("utf-8") != token:
+        raise OSError("加密後讀回來不一樣，沒有存。")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(sealed)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return path
+
+
+def read_token_file(path):
+    """A Bot's token from its file: a .dpapi file (setup's), or a DISCORD_BOT_TOKEN= line (by hand).
+    "" when there is none or it cannot be read."""
+    path = Path(path)
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return ""
+    if path.suffix.lower() == ".dpapi":
+        try:
+            return _dpapi(data, False).decode("utf-8").strip()
+        except (OSError, ValueError):
+            return ""
+    # Notepad may save it with a byte-order mark, and Windows PowerShell's ">" writes UTF-16
+    encoding = "utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    for line in data.decode(encoding, errors="replace").splitlines():
+        if line.strip().startswith("DISCORD_BOT_TOKEN="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
 def token_for(side):
     sc = (config().get("sides") or {}).get(side) or {}
-    tf = sc.get("token_file")
-    if tf:
-        try:
-            data = Path(tf).read_bytes()
-        except OSError:
-            return ""
-        # Notepad may save it with a byte-order mark, and Windows PowerShell's ">" writes UTF-16
-        encoding = "utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
-        for line in data.decode(encoding, errors="replace").splitlines():
-            if line.strip().startswith("DISCORD_BOT_TOKEN="):
-                return line.split("=", 1)[1].strip()
-    return ""
+    tf = sc.get("token_file") if isinstance(sc, dict) else None
+    return read_token_file(tf) if tf else ""
 
 
 def api(token, method, path, body=None, files=None):
@@ -279,6 +626,77 @@ def sha256_file(p):
     return h.hexdigest()
 
 
+def codex_app_candidates(timeout=30):
+    """The app's own codex.exe, best first. 1) The one its running app-server was started from: on
+    some computers Windows lets only the app itself run the programs inside its package, and the app
+    then runs a copy it put in the user's folder. 2) The one inside the package. 3) The app's copies
+    in the user's folder that are the same file as the one in the package.
+
+    Only the app's own: a running one counts when its command line says app-server and the program
+    that started it is inside the installed package; one outside the package must be the same file
+    as the package's. When the package's cannot be read, nothing outside the package counts."""
+    import subprocess
+    if os.name != "nt":
+        return []
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+        "$loc=(Get-AppxPackage -Name OpenAI.Codex).InstallLocation;'PKG|'+$loc;"
+        "if ($loc) { $in=$loc.TrimEnd('\\')+'\\';"
+        " Get-CimInstance Win32_Process -Filter \"Name='codex.exe'\" |"
+        " Where-Object { $_.CommandLine -match '(^|\\s)app-server(\\s|$)' } | ForEach-Object {"
+        " $p=Get-CimInstance Win32_Process -Filter \"ProcessId=$($_.ParentProcessId)\";"
+        " if ($_.ExecutablePath -and $p.ExecutablePath -and"
+        " $p.ExecutablePath.StartsWith($in, [StringComparison]::OrdinalIgnoreCase)) { 'RUN|'+$_.ExecutablePath } } }"
+    )
+    try:
+        out = subprocess.run(
+            [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW, timeout=timeout,
+        ).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    running, location = [], None
+    for line in out.splitlines():
+        kind, _, value = line.strip().partition("|")
+        if kind == "PKG" and value:
+            location = Path(value)
+        elif kind == "RUN" and value:
+            running.append(value)
+    if location is None or not location.is_absolute():
+        return []
+    package = location / "app" / "resources" / "codex.exe"
+
+    def digest_of(path):
+        try:
+            return sha256_file(path)
+        except OSError:
+            return None
+
+    digest = digest_of(package)
+    copies = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "OpenAI" / "Codex" / "bin"
+
+    def the_apps(exe):
+        try:
+            path = Path(exe).resolve()
+            return path.is_relative_to(location.resolve()) or (digest is not None and digest_of(path) == digest)
+        except (ValueError, OSError, RuntimeError):
+            return False
+
+    found = [exe for exe in running if the_apps(exe)] + [str(package)]
+    if digest and copies.is_dir():
+        try:
+            recent = sorted(copies.glob("*/codex.exe"), key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            recent = []  # a copy vanished during an update
+        for copy in recent:
+            if digest_of(copy) == digest:
+                found.append(str(copy))
+    return [exe for exe in dict.fromkeys(found) if Path(exe).is_file()]
+
+
 # ---------------------------------------------------------------- commands
 
 class _RegistryLock:
@@ -302,7 +720,9 @@ def _check_label(label, side, sid, data):
     for s in data["sessions"]:
         if s.get("side") == side and s.get("session") == sid:
             continue
-        if label == s.get("label") or label in (s.get("aliases") or []):
+        # compared as the owner's typing is (_fold): two tags that differ only in case or width
+        # could not be told apart when he types one
+        if _fold(label) in {_fold(x) for x in [s.get("label"), *(s.get("aliases") or [])] if x}:
             sys.exit(f"名牌「{label}」已經有人用了（{s['side']} {s['session']}），請換一個。")
 
 
@@ -320,38 +740,144 @@ def _labels_elsewhere(side, strict=False):
         if strict:
             raise
         return {}
+    return {name: e["owner"] for name, e in _roster_read(msgs, cfg.get("machine", "本機"))[0].items()}
+
+
+def _roster_time(m):
+    """When a roster note was last written: its edit time, else its post time, else its id's."""
+    from datetime import datetime
+    for key in ("edited_timestamp", "timestamp"):
+        try:
+            return datetime.fromisoformat(str(m[key]).replace("Z", "+00:00")).timestamp()
+        except (KeyError, TypeError, ValueError):
+            continue
+    return _msg_time(m["id"])
+
+
+ROSTER_CUT = "（還有 {} 個對話列不下）"  # the last line of a roster note that did not fit
+ROSTER_LIMIT = 1990  # what publish_roster writes at most
+
+
+def _roster_read(msgs, machine):
+    """The roster thread's messages read: (names, seen, incomplete). names: every tag and alias the
+    OTHER computers published -> {"owner": the note's head, "label": the conversation's tag,
+    "threads": the ids it joined, or None when the note does not say}. seen: [machine, side, last
+    written] of every computer's note, this one's included. incomplete: some other computer's note
+    says it was cut, or (written before notes said so) is long enough to have been cut. A note is
+    this computer's only when its computer name is exactly this one's ("PC" is not "PC-2")."""
     latest = {}
     for m in sorted(msgs or [], key=lambda x: int(x["id"])):
-        text = m.get("content") or ""
-        latest[text.split("：", 1)[0]] = text
-    mine = f"[{cfg.get('machine', '本機')}-"
-    out = {}
-    for head, text in latest.items():
-        if head.startswith(mine):
-            continue
+        latest[(m.get("content") or "").split("：", 1)[0]] = m
+    names, seen, incomplete = {}, [], False
+    cut = re.compile(re.escape(ROSTER_CUT).replace(r"\{\}", r"\d+"))
+    for head, msg in latest.items():
+        who = re.match(r"\[(.+)-(claude|codex)-名冊\]", head)
+        if who:
+            seen.append([who.group(1), who.group(2), _roster_time(msg)])
+            if who.group(1) == machine:
+                continue
+        text = msg.get("content") or ""
+        incomplete |= bool(cut.search(text)) or len(text) >= ROSTER_LIMIT - 90
         owner = head.lstrip("[").split("]")[0]
-        for line in text.splitlines():
+        for line in (msg.get("content") or "").splitlines():
             m = re.match(r"-\s*(?:呼叫\s*[@＠]([^（｜\s]+)|\[([^\]]+)\])", line.strip())
             if not m:
                 continue
-            out[m.group(1) or m.group(2)] = owner
+            label = m.group(1) or m.group(2)
+            joined = [p for p in line.split("｜") if p.strip().startswith("參加")]
+            entry = {"owner": owner, "label": label,
+                     "threads": re.findall(r"<#(\d+)>", joined[0]) if joined else None}
+            names[label] = entry
             for group in re.findall(r"（(?:別名|舊名)\s*([^）]*)）", line):
                 for alias in re.split(r"[、,，\s]+", group):
                     if alias.strip("@＠"):
-                        out[alias.strip("@＠")] = owner
-    return out
+                        names[alias.strip("@＠")] = entry
+    return names, seen, incomplete
+
+
+ROSTER_EVERY = 600  # the roster view is read again when older than this (seconds)
+
+
+def _number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _view_shape(v):
+    """The view file exactly as roster_view writes it, or None: anything else counts as never read
+    (ignored, and written anew by the next read), so no content of that file can break routing."""
+    if not (isinstance(v, dict) and _number(v.get("t")) and isinstance(v.get("names"), dict)
+            and isinstance(v.get("seen"), list) and isinstance(v.get("incomplete", False), bool)):
+        return None
+    for k, e in v["names"].items():
+        if not (isinstance(e, dict) and isinstance(e.get("owner"), str) and isinstance(e.get("label"), str)
+                and (e.get("threads") is None
+                     or (isinstance(e["threads"], list) and all(isinstance(t, str) for t in e["threads"])))):
+            return None
+    for s in v["seen"]:
+        if not (isinstance(s, list) and len(s) == 3 and isinstance(s[0], str) and isinstance(s[1], str)
+                and _number(s[2])):
+            return None
+    return {"t": float(v["t"]), "names": v["names"], "seen": v["seen"], "incomplete": v.get("incomplete", False)}
+
+
+def _roster_failure():
+    """How the last failed read of the roster thread failed: "stuck" when it will not heal by itself
+    (403 or 404 for the thread), "heal" when it may (network, 429, 5xx), "" when none is known."""
+    raw = read_json(STATE / "roster-view.json", {})
+    kind = raw.get("failed") if isinstance(raw, dict) else None
+    return kind if kind in ("stuck", "heal") else ""
+
+
+def roster_view(token=None, refresh_after=ROSTER_EVERY, usable=2 * ROSTER_EVERY):
+    """THE ROSTER VIEW: what the other computers published in the roster thread, kept in
+    state/roster-view.json so routing never asks Discord per message. Read again with `token` when
+    older than `refresh_after` (a failed read is not tried again for 30 s, and how it failed is kept
+    for _roster_failure); "fresh" is True in what comes back only when it was read during this call.
+    "incomplete": some computer's note was cut, so a name missing from it may still exist. None when
+    it is older than `usable`, has never been read, or anything goes wrong: the caller then behaves
+    as before there was a view, and never guesses. Never raises. Without a roster thread in
+    config.json there are no other computers: an empty view, "none" True."""
+    try:
+        cfg = config()
+        if not cfg.get("roster_thread"):
+            return {"t": time.time(), "names": {}, "seen": [], "incomplete": False, "none": True}
+        path = STATE / "roster-view.json"
+        raw = read_json(path, {})
+        view = _view_shape(raw) or {}
+        tried = raw.get("tried") if isinstance(raw, dict) and _number(raw.get("tried")) else 0
+        now = time.time()
+        if token and now - view.get("t", 0) >= refresh_after and now - tried >= 30:
+            try:
+                msgs = api(token, "GET", f"/channels/{cfg['roster_thread']}/messages?limit=50")
+                names, seen, incomplete = _roster_read(msgs, cfg.get("machine", "本機"))
+                view = {"t": time.time(), "names": names, "seen": seen, "incomplete": incomplete}
+                write_json(path, view)
+                return {**view, "fresh": True}
+            except Exception as exc:
+                stuck = not isinstance(exc, RateLimited) and bool(re.match(r"Discord (403|404)\b", str(exc)))
+                try:
+                    write_json(path, {**view, "tried": now, "failed": "stuck" if stuck else "heal"})
+                except OSError:
+                    pass
+        if not view or now - view["t"] >= usable:
+            return None
+        return view
+    except Exception:
+        return None
 
 
 def _check_elsewhere(label, others, taken=(), auto=False):
     """A tag someone on another computer already uses would wake both: refuse it, or for an
-    automatic tag add this computer's name."""
-    if label not in others:
+    automatic tag add this computer's name. Compared as the owner's typing is (_fold)."""
+    folded = {_fold(o): o for o in others}
+    if _fold(label) not in folded:
         return label
     machine = config().get("machine", "本機")
     if not auto:
-        sys.exit(f"名牌「{label}」在別台電腦已經有人用了（{others[label]}），請換一個，例如「{label}-{machine}」。")
+        sys.exit(f"名牌「{label}」在別台電腦已經有人用了（{others[folded[_fold(label)]]}），請換一個，例如「{label}-{machine}」。")
+    used = set(folded) | {_fold(t) for t in taken if t}
     alt, n = f"{label}-{machine}", 2
-    while alt in others or alt in taken:
+    while _fold(alt) in used:
         alt, n = f"{label}-{machine}-{n}", n + 1
     return alt
 
@@ -376,8 +902,16 @@ def _check_threads(side, threads):
 def cmd_roster(args):
     if args.action == "list":
         return _roster(args)
+    _mine(args)  # THE FOLLOW, before any of these decides the conversation is not registered
     with _RegistryLock():
         rc = _roster(args)
+    if args.action == "register":
+        _mine(args)  # a new entry gets its app session id
+    if args.action == "leave":
+        try:
+            _release_left(_session(args), _side(args))  # ⏳ off what it will never be given
+        except Exception:
+            pass  # only marks: leaving itself is done
     publish_roster(_side(args))
     return rc
 
@@ -425,12 +959,43 @@ def publish_roster(side):
         return
     machine = cfg.get("machine", "本機")
     names = thread_names(token)
-    rows = [_call_line(e) + f"｜參加 {_where(e.get('threads'), names)}" + (f"｜負責：{e['note']}" if e.get("note") else "")
-            for e in load()["sessions"] if e.get("side") == side]
+    mine = [e for e in load()["sessions"] if e.get("side") == side]
+    heads = [_call_line(e) + f"｜參加 {_where(e.get('threads'), names)}" for e in mine]
+    notes = [str(e.get("note") or "") for e in mine]
+
+    def rows_with(n):
+        """The rows with every note in at most n characters: a longer one is cut and ends with …,
+        or is left out when under 6 characters would be left of it (a row without a note is a row
+        as a conversation without one has always had: nothing new for whoever reads it)."""
+        cut = [x if len(x) <= n else x[:n - 1] + "…" if n >= 6 else "" for x in notes]
+        return [h + (f"｜負責：{x}" if x else "") for h, x in zip(heads, cut)]
+
+    longest = min(max(map(len, notes), default=0), ROSTER_LIMIT)
+    rows = rows_with(longest)
     kind = "Claude" if side == "claude" else "Codex"
-    text = (f"[{machine}-{side}-名冊]→[JJ]：{machine} 的 {kind} 對話｜最後在線 {time.strftime('%m-%d %H:%M')}\n"
-            "要叫誰：到任務串或主頻道，開頭打 @名字。\n"
-            + ("\n".join(rows) or "（目前沒有）"))[:1990]
+    top = (f"[{machine}-{side}-名冊]→[JJ]：{machine} 的 {kind} 對話｜最後在線 {time.strftime('%m-%d %H:%M')}\n"
+           "要叫誰：到任務串或主頻道，開頭打 @名字。\n")
+    text = top + ("\n".join(rows) or "（目前沒有）")
+    whole = ROSTER_LIMIT - 90  # from this length on _roster_read takes a note for one that may have been cut
+    if len(text) >= whole:
+        # Every name stays as long as it can: the notes are shortened (all to one length, the
+        # longest that fits), then left out, before any row is dropped. A dropped row is a name
+        # the other computers do not know, and the owner's "@Codex-研究統籌" then also wakes their
+        # Codex-研究. Shortened to under `whole` when that can be, so the note reads as complete;
+        # else to ROSTER_LIMIT.
+        for limit in (whole - 1, ROSTER_LIMIT):
+            n = next((n for n in range(longest, -1, -1) if len(top + "\n".join(rows_with(n))) <= limit), None)
+            if n is not None:
+                break
+        rows = rows_with(n or 0)
+        text = top + "\n".join(rows)
+    if len(text) > ROSTER_LIMIT:
+        # whole rows only, and a last line that says some are missing: whoever reads this note then
+        # knows a name not in it may still be ours (_roster_read)
+        kept = list(rows)
+        while kept and len(top + "\n".join(kept) + "\n" + ROSTER_CUT.format(len(rows) - len(kept))) > ROSTER_LIMIT:
+            kept.pop()
+        text = (top + "\n".join(kept + [ROSTER_CUT.format(len(rows) - len(kept))]))[:ROSTER_LIMIT]
     state = STATE / f"roster-msg-{side}.json"
     mid = read_json(state, {}).get("id")
     body = {"content": text, "allowed_mentions": {"parse": []}}
@@ -518,7 +1083,8 @@ def _roster(args):
             entry.update(label=args.label, threads=threads, note=args.note or entry.get("note", ""))
         else:
             data["sessions"].append({"side": side, "session": sid, "label": args.label, "threads": threads,
-                                     "note": args.note, "joined": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+                                     "note": args.note, "joined": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                                     **new_registration(side)})
         save(data)
         print(f"已登記 [{args.label}]，參加：{', '.join(threads)}。這一輪結束後開始等訊息。")
         return 0
@@ -543,38 +1109,43 @@ def _roster(args):
 
 
 def cmd_join_room(args):
-    """One step for a conversation: register (or update) itself, follow threads, tell JJ."""
+    """One step for a conversation: register (or update) itself, follow threads, tell JJ.
+    Everything that can refuse the command (the registry being updated, the tag, the threads given)
+    is checked before anything is made in Discord: a thread asked for with --new-thread used to be
+    created first, so a refused command left an empty thread behind and the retry made a second."""
     side, sid = _side(args), _session(args)
     threads = _list(args.threads) or [MAIN]
     created = []
-    for name in (args.new_thread or []):
-        cfg = config()
-        t = api(token_for(side), "POST", f"/channels/{cfg['main']}/threads",
-                {"name": name[:100], "auto_archive_duration": 10080, "type": 11})
-        created.append((t["id"], t["name"]))
-        threads.append(t["id"])
-    others = {} if find(side, sid) else _labels_elsewhere(side)
+    others = {} if _mine(args) else _labels_elsewhere(side)  # THE FOLLOW: its entry may come along first
     with _RegistryLock():
         data = load()
         entry = find(side, sid, data)
         if entry:
             label = entry["label"]
-            _check_threads(side, threads)
+        else:
+            label = args.label or _auto_label(side, data)
+            taken = {x for e in data["sessions"] for x in [e.get("label"), *(e.get("aliases") or [])]}
+            label = _check_elsewhere(label, others, taken, auto=not args.label)
+            _check_label(label, side, sid, data)
+        _check_threads(side, threads)  # those given; one made below is ours, under #ai-room: not read back
+        for name in (args.new_thread or []):  # nothing refused: only now is anything created
+            cfg = config()
+            t = api(token_for(side), "POST", f"/channels/{cfg['main']}/threads",
+                    {"name": name[:100], "auto_archive_duration": 10080, "type": 11})
+            created.append((t["id"], t["name"]))
+            threads.append(t["id"])
+        if entry:
             for t in threads:
                 if t not in entry["threads"]:
                     entry["threads"].append(t)
             if args.note:
                 entry["note"] = args.note
         else:
-            label = args.label or _auto_label(side, data)
-            taken = {x for e in data["sessions"] for x in [e.get("label"), *(e.get("aliases") or [])]}
-            label = _check_elsewhere(label, others, taken, auto=not args.label)
-            _check_label(label, side, sid, data)
-            _check_threads(side, threads)
             entry = {"side": side, "session": sid, "label": label, "threads": threads,
-                     "note": args.note, "joined": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+                     "note": args.note, "joined": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **new_registration(side)}
             data["sessions"].append(entry)
         save(data)
+    _mine(args)  # THE FOLLOW: a new entry gets its app session id
     publish_roster(side)
     _sync_roles_quietly(side)
     print(f"[{label}] 已加入，參加：{', '.join(entry['threads'])}。這一輪結束後開始等訊息。")
@@ -598,6 +1169,7 @@ def _sync_roles_quietly(side):
 
 def cmd_leave_room(args):
     side, sid = _side(args), _session(args)
+    _mine(args)  # THE FOLLOW: leaving from the conversation itself takes off the entry it has
     with _RegistryLock():
         data = load()
         entry = find(side, sid, data)
@@ -606,6 +1178,10 @@ def cmd_leave_room(args):
             return 0
         data["sessions"] = [s for s in data["sessions"] if s is not entry]
         save(data)
+    try:
+        _release_left(entry["session"], side)  # ⏳ off what it will never be given
+    except Exception:
+        pass  # only marks: leaving itself is done
     publish_roster(side)
     _sync_roles_quietly(side)
     print(f"[{entry['label']}] 已離開，之後不會被叫醒。")
@@ -618,17 +1194,478 @@ def cmd_leave_room(args):
 
 def _auto_label(side, data):
     base = ("Claude" if side == "claude" else "Codex") + "-" + re.sub(r"[^0-9A-Za-z\u4e00-\u9fff_-]", "", Path.cwd().name)[:16]
-    taken = {s.get("label") for s in data["sessions"]} | {a for s in data["sessions"] for a in (s.get("aliases") or [])}
+    taken = {_fold(x) for s in data["sessions"] for x in [s.get("label"), *(s.get("aliases") or [])] if x}
     label, n = base, 2
-    while label in taken:
+    while _fold(label) in taken:
         label, n = f"{base}-{n}", n + 1
     return label
 
 
 def _my_label(side):
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
-    e = find(side, sid) if sid else None
+    e = _follow(side, sid) if sid else None
     return e["label"] if e else None
+
+
+# THE FOLLOW (E1): the Claude desktop app can give a conversation a new id with no act of its owner
+# (seen 2026-12-17: after an automatic compaction the next message went on in a new conversation
+# file, under a new CLAUDE_CODE_SESSION_ID). The registration is kept by that id, so from then on the
+# conversation was off the registry: `send` refused, its turn end did not wait, and mail went to the
+# inbox of an id nobody runs. The app session itself stays, and every hook and command of the
+# conversation gets its id as CLAUDE_CODE_HOST_SESSION_ID. _follow is the one place that mends it:
+#   - it keeps that app session id on the conversation's entry (`host`), written only when it changes
+#     and only by a Claude program the app itself started (_started_by_app; see _follow_locked);
+#   - when the conversation is not on the registry and exactly one entry, of the Claude side, has its
+#     app session, the entry moves to the new id, once, in the registry lock, with everything the
+#     conversation had: its tag, aliases, threads, note, `reg` (so THE INBOX GATE gives it what was
+#     queued before), and the files its own hooks keep under its id (_carry). The ids it had stay on
+#     the entry (`was`, the last TRAIL of them), for a person to see what happened.
+# Nothing moves: without an app session id (Claude in a terminal, Codex); for a session id that was
+# given with --session instead of coming from the environment (the caller's app session says nothing
+# about another conversation); when the app session differs (the owner forked the conversation in the
+# app: another conversation, it registers itself); when several entries have it, or the one that has it
+# is the other side's; to an id the entry already had (`was`: a late hook of the old id must not pull
+# the tag back); when the Claude program was not started by the app itself (_started_by_app). An
+# entry of an older build has no `host`: it gets one the first time a hook or command of its own id
+# runs; if its id changed before that, nothing here can tell whose it was, and `send` says how to take
+# the tag back by hand.
+# What only the collector writes (control-<side>.json, marks-<side>.json, its claims) is never touched
+# by the move: a round in progress would write its older copy over it. The collector carries those
+# itself, from `was`, at the start of every round (_carry_collected), so whatever a round that began
+# before the move still wrote under the old id is carried by the next one. An inbox item such a round
+# queues under the old id is carried the same way; a hook still running for the old id leaves it alone
+# (take_inbox). The move posts nothing to Discord and needs no network: the tag has not changed.
+
+HOST_ENV = "CLAUDE_CODE_HOST_SESSION_ID"
+TRAIL = 20  # how many earlier ids an entry remembers: a late hook of one it forgot would pull the tag back
+
+
+def _host(side, sid, explicit=False):
+    """The app session id this process may speak with for conversation `sid`, or "": only the Claude
+    side, only when `sid` is the environment's own conversation id (never one given with --session)."""
+    if side != "claude" or explicit or not sid or sid != os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        return ""
+    host = os.environ.get(HOST_ENV) or ""
+    return host if re.fullmatch(r"[A-Za-z0-9_-]{1,120}", host) else ""
+
+
+def _trail(entry):
+    """The ids this entry had before the one it has now, oldest first."""
+    return [w["session"] for w in entry.get("was") or []
+            if isinstance(w, dict) and isinstance(w.get("session"), str) and w["session"]]
+
+
+def _followed_from(sid, data):
+    """The entry on the registry `data` that went on from `sid` to a newer id (THE FOLLOW), or None:
+    also None while `sid` is registered itself (it joined again as a conversation of its own)."""
+    found = None
+    sessions = data.get("sessions") if isinstance(data, dict) else None
+    for s in sessions if isinstance(sessions, list) else []:
+        if not isinstance(s, dict):
+            continue
+        if s.get("session") == sid:
+            return None
+        if found is None and sid in _trail(s):
+            found = s
+    return found
+
+
+def _host_note(host):
+    """What the quick look after each step (ai_room_check.py) goes by, per app session: the id its
+    entry has now, and the ids that must not ask again (`not`: the ones it had, and those refused).
+    Only a hint: the registry decides. Its last refusal is kept in it for a person to read."""
+    return STATE / "claude-host" / f"{host}.json"
+
+
+def _note_host(host, session=None, refused=None, why=""):
+    """Bring the app session's note up to date; written only when it changes."""
+    path = _host_note(host)
+    old = read_json(path, {})
+    old = old if isinstance(old, dict) else {}
+    new = dict(old)
+    if session is not None:
+        new["session"] = session
+        new["not"] = list(dict.fromkeys([*(x for x in new.get("not") or [] if x != session),
+                                         *_trail(find("claude", session) or {})]))[-20:]
+    if refused is not None:
+        new["not"] = ([x for x in new.get("not") or [] if x != refused] + [refused])[-20:]
+        if (old.get("refused") or {}).get("session") != refused or (old.get("refused") or {}).get("why") != why:
+            new["refused"] = {"session": refused, "why": why, "when": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    if new != old:
+        write_json(path, new)
+
+
+def _started_by_app():
+    """THE FOLLOW's last condition: the Claude program that runs this conversation was started by the
+    desktop app itself. A `claude` started from a shell inside a conversation is another conversation
+    with an id of its own, yet it inherits that conversation's environment, the app session id
+    included: without this it would take the tag along. The program is the nearest process above this
+    one that is named claude or that CLAUDE_PID names; the app shows as its parent, also named claude.
+    True where processes cannot be told apart this way (not Windows)."""
+    if os.name != "nt":
+        return True
+    table = _processes()
+    try:
+        named = int(os.environ.get("CLAUDE_PID") or 0)
+    except ValueError:
+        named = 0
+    pid, seen = os.getpid(), set()
+    while pid in table and pid not in seen:
+        seen.add(pid)
+        parent = table[pid][0]
+        if parent in table and (parent == named or table[parent][1] in ("claude.exe", "claude")):
+            above = table[parent][0]
+            return above in table and table[above][1] in ("claude.exe", "claude")
+        pid = parent
+    return False
+
+
+def _registry_lock_soon(patience):
+    """The registry lock for THE FOLLOW, which also runs in hooks: None when it does not come within
+    `patience` seconds (the next hook or command tries again), never a stop with a message."""
+    for _ in range(max(1, int(patience / 0.2))):
+        f = try_lock(STATE / "registry.lock")
+        if f is not None:
+            return f
+        time.sleep(0.2)
+    return None
+
+
+def _follow(side, sid, explicit=False, patience=5.0):
+    """THE FOLLOW: this conversation's entry on the registry, as find() gives it, after keeping its app
+    session id on it and, when its id has changed, moving its entry to the id it has now (see the
+    rule above). `explicit`: the id was given with --session. Called by every hook (cmd_wait,
+    cmd_check) and by the commands that look the conversation up, before they decide it is not
+    registered. The usual case (registered, nothing changed) reads the registry and one small note."""
+    host = _host(side, sid, explicit)
+    if not host:
+        return find(side, sid)
+    try:
+        data = registry_now()  # for certain: a read that fails for a moment must not look like "not registered"
+        if not isinstance(data.get("sessions"), list):
+            data["sessions"] = []
+        entry = find(side, sid, data) if data["sessions"] else None
+        if entry is not None and entry.get("host") == host:
+            if any(_left_behind(old) for old in _trail(entry) if registration(old, data) is None):
+                lock = _registry_lock_soon(patience)
+                if lock is not None:
+                    with lock:  # what a round of the collector, or a hook of the old id, left there since
+                        now = registry_now()
+                        for old in _trail(registration(sid, now) or {}):
+                            if registration(old, now) is None:
+                                _carry(old, sid)
+            if read_json(_host_note(host), {}).get("session") != sid:
+                _note_host(host, session=sid)
+            return entry
+        if entry is None and not any(isinstance(e, dict) and e.get("host") == host for e in data["sessions"]):
+            try:
+                _host_note(host).unlink()  # nobody on the registry has this app session: a note left of one that left
+            except OSError:
+                pass
+            return None
+        lock = _registry_lock_soon(patience)
+        if lock is None:
+            return entry
+        with lock:
+            return _follow_locked(side, sid, host)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return find(side, sid)  # mending is extra: what cannot be done now leaves things as they were
+
+
+def _save_soon(data):
+    """save(), tried again for a moment: Windows does not replace the registry while another program
+    has it open to read, and hooks that start together read it together."""
+    for left in range(5, -1, -1):
+        try:
+            return save(data)
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.05)
+
+
+def _follow_locked(side, sid, host):
+    data = registry_now()
+    if not isinstance(data.get("sessions"), list):
+        return None
+    entry = find(side, sid, data)
+    if entry is not None:
+        if entry.get("host") != host:
+            if not _started_by_app():
+                # A `claude` started from a shell inside a conversation has an id of its own and
+                # that conversation's app session id in its environment. Written on its entry, the
+                # parent's next hook would find the one entry with its app session and move it to
+                # the parent: its tag, its registration, its inbox. Only a program the app itself
+                # started writes the app session id; the entry and the app session's note stay as
+                # they are, so this entry is never followed.
+                return entry
+            entry["host"] = host
+            _save_soon(data)
+        _note_host(host, session=sid)
+        return entry
+    same = [e for e in data["sessions"] if isinstance(e, dict) and e.get("host") == host]
+    if not same:
+        return None
+    why = ("several entries have this app session" if len(same) > 1
+           else "the entry with this app session is not a Claude conversation" if same[0].get("side") != "claude"
+           else "the entry had this id before" if sid in _trail(same[0])
+           else "" if _started_by_app()
+           else "this Claude program was not started by the desktop app")
+    if why:
+        _note_host(host, refused=sid, why=why)
+        return None
+    entry = same[0]
+    old = entry["session"]
+    was = [w for w in entry.get("was") or [] if isinstance(w, dict) and w.get("session") not in (old, sid)]
+    entry["was"] = (was + [{"session": old, "until": time.strftime("%Y-%m-%dT%H:%M:%S%z")}])[-TRAIL:]
+    entry["session"] = sid
+    _save_soon(data)
+    for earlier in _trail(entry):
+        if registration(earlier, data) is None:
+            _carry(earlier, sid)
+    try:  # told once, by the next hook of the conversation that says anything (_followed_line)
+        write_json(_host_note(host).with_suffix(".tell"), {"to": sid, "from": old, "label": entry.get("label")})
+    except OSError:
+        pass
+    _note_host(host, session=sid)
+    return entry
+
+
+def _mine(args=None):
+    """A command's own conversation, followed first (THE FOLLOW): its entry or None."""
+    sid = _session_quiet(args)
+    return _follow(_side(args), sid, explicit=bool(getattr(args, "session", None))) if sid else None
+
+
+def _followed_line(side, sid):
+    """One line for the conversation, once, after its registration followed it to a new id: so it
+    knows why mail from before the change shows up now. "" when there is nothing to say, or another
+    hook of the conversation is saying it (the one that takes the note away says it)."""
+    host = _host(side, sid)
+    if not host:
+        return ""
+    flag = _host_note(host).with_suffix(".tell")
+    if not flag.exists():
+        return ""
+    lock = try_lock(flag.with_suffix(".lock"))  # one at a time: two deletes at once both succeed on Windows
+    if lock is None:
+        return ""
+    with lock:
+        try:
+            note = json.loads(flag.read_text("utf-8"))
+        except OSError:
+            return ""
+        except ValueError:
+            note = None  # not a note of ours: taken away, so the quick look stops asking
+        if isinstance(note, dict) and note.get("to") != sid:
+            return ""  # for the id the entry has now: a late hook of an earlier id leaves it there
+        try:
+            flag.unlink()
+        except OSError:
+            return ""
+        if not isinstance(note, dict):
+            return ""
+    return (f"[Discord 登記] 這個對話的編號被 App 換過，名牌 [{note.get('label')}] 已自動跟到新的編號，不用重新登記；"
+            "換編號前還沒讀的訊息現在會出現。\n")
+
+
+# What a conversation's own hooks and commands keep under its id, all carried by the move (_carry):
+#   inbox/<id>.jsonl      queued events (and a take cut short: .taking / .marking of a process gone)
+#   read/<id>.json        what `read` has shown it, per thread
+#   notified/<id>.json    what it was told about and has not read (the reminders)
+#   woke/<id>.json        its last wakes (setup tells a wake by its test message with it)
+#   waiters/<id>.json     its waiter's note: the old id's waiter finds its note gone and ends by itself;
+#                         under the new id it keeps the quick look marking the conversation as working
+#   busy/<id>             when it last finished a step
+# Each one is carried whole or left for the next look (a file held by another program right now), so
+# carrying again is harmless: _follow does whenever something lies under an earlier id.
+
+def _left_behind(old):
+    return (inbox_path(old).exists() or (STATE / "busy" / old).exists()
+            or any((STATE / folder / f"{old}.json").exists() for folder in ("read", "notified", "woke", "waiters")))
+
+
+def _merge_read(a, b):
+    out = dict(b)
+    for ch, ids in a.items():
+        mine = b.get(ch) if isinstance(b.get(ch), list) else []
+        if isinstance(ids, list):
+            out[ch] = (ids + [x for x in mine if x not in set(ids)])[-500:]
+    return out
+
+
+def _merge_notified(a, b):
+    out = dict(a)
+    for key, v in b.items():
+        old = a.get(key)
+        if isinstance(old, dict) and isinstance(v, dict):
+            v = {**old, **v, "t": min(float(old.get("t", 0)), float(v.get("t", 0))),
+                 "again": bool(old.get("again") or v.get("again"))}
+            if "n" in old and "n" in v:  # a pause's pointer under both ids: every message of both
+                ids = sorted({str(x) for x in (old.get("ids") or [old.get("id")]) + (v.get("ids") or [v.get("id")])
+                              if str(x).isdigit()}, key=int)[-200:]
+                if ids:
+                    v.update(ids=ids, n=len(ids), id=ids[-1])
+        out[key] = v
+    return out
+
+
+def _merge_woke(a, b):
+    wakes = [w for d in (a, b) for w in (d.get("wakes") if isinstance(d.get("wakes"), list) else [])
+             if isinstance(w, dict)]
+    return {"wakes": sorted(wakes, key=lambda w: float(w.get("t") or 0))[-20:]}
+
+
+def _carry_inbox(old, new):
+    """Move what is queued under `old` to `new`, by renaming only: each file goes whole or stays. The
+    new id has no inbox yet in the usual case and gets the old one as it is. When it has one, the old
+    lines become a take cut short of the new id, which take_inbox reads first: order kept, nothing
+    written twice. A take cut short of the old id comes along once its process is gone."""
+    src, dst = inbox_path(old), inbox_path(new)
+    if not src.parent.exists():
+        return
+
+    def aside(path, n):
+        try:
+            os.replace(path, dst.with_name(f"{dst.name}.{os.getpid()}-{time.time_ns()}-{n}.taking"))
+        except OSError:
+            pass  # held right now: the next look
+
+    for n, left in enumerate(sorted([*src.parent.glob(f"{src.name}.*.taking"), *src.parent.glob(f"{src.name}.*.marking")])):
+        owner = re.match(r"\d+", left.name[len(src.name) + 1:])
+        if not owner or _pid_started(int(owner.group())) is None:
+            aside(left, n)
+    if src.exists():
+        try:
+            os.rename(src, dst)  # never over an inbox that is there
+        except FileExistsError:
+            aside(src, "inbox")
+        except OSError:
+            pass  # being appended right now: the next look
+
+
+def _carry(old, new):
+    """Carry what the conversation's hooks and commands keep under `old` to `new` (the list above).
+    In the registry lock, so two of these never work on the same files."""
+    check_format()
+    for folder, merge in (("read", _merge_read), ("notified", _merge_notified), ("woke", _merge_woke)):
+        src, dst = STATE / folder / f"{old}.json", STATE / folder / f"{new}.json"
+        try:
+            if not src.exists():
+                continue
+            if not dst.exists():
+                try:
+                    os.rename(src, dst)
+                    continue
+                except FileExistsError:
+                    pass
+            a = json.loads(src.read_text("utf-8-sig"))
+            b = read_json(dst, {})
+            write_json(dst, merge(a if isinstance(a, dict) else {}, b if isinstance(b, dict) else {}))
+            src.unlink()
+        except ValueError:
+            try:
+                src.unlink()  # not readable as what it is: nothing to carry
+            except OSError:
+                pass
+        except OSError:
+            pass
+    for src, dst in ((STATE / "waiters" / f"{old}.json", STATE / "waiters" / f"{new}.json"),
+                     (STATE / "busy" / old, STATE / "busy" / new)):
+        try:
+            if src.exists():
+                if dst.exists():
+                    src.unlink()  # the new id has its own already
+                else:
+                    os.rename(src, dst)
+        except OSError:
+            pass
+    _carry_inbox(old, new)
+
+
+# What only the collector keeps under a conversation's id, carried by the collector itself at the start
+# of each round (see THE FOLLOW: it alone writes these files, from a copy it read when its round began):
+#   control-<side>.json   paused[id], wakes[id], warned[id], missed[id] (the owner's limits and what a
+#                         pause held must not start over because an id changed), and the ids in
+#                         `paused` of a kept message
+#   marks-<side>.json     waiting / alert of each message (⏳, 👀 and the unread alert)
+#   claims/unread-<id>-<thread>   that the owner was told about unread mail there (not said twice)
+# and an inbox item a round queued under the old id after the move (_carry_inbox).
+_CARRIED = set()  # (old id, new id) whose claims this process has looked for
+
+
+def _carry_collected(sessions, ctl, marks):
+    """THE FOLLOW, the collector's part. `sessions`: this side's entries as the round read them.
+    Returns {old id: new id} of what it looked at."""
+    here = {s.get("session") for s in sessions}
+    moved = {old: s["session"] for s in sessions for old in _trail(s) if old not in here}
+    for old, new in moved.items():
+        paused = ctl.get("paused")
+        if isinstance(paused, dict) and old in paused:
+            paused.setdefault(new, paused.pop(old))
+        warned = ctl.get("warned")
+        if isinstance(warned, dict) and old in warned:
+            warned[new] = max(float(warned.pop(old) or 0), float(warned.get(new) or 0))
+        wakes = ctl.get("wakes")
+        if isinstance(wakes, dict) and old in wakes:
+            wakes[new] = sorted([*(wakes.pop(old) or []), *(wakes.get(new) or [])])
+        missed = ctl.get("missed")
+        if isinstance(missed, dict) and old in missed:
+            held = missed.pop(old)
+            mine = missed.setdefault(new, {})
+            for ch, slot in (held if isinstance(held, dict) else {}).items():
+                have = mine.get(ch)
+                if not isinstance(slot, dict):
+                    continue
+                if not isinstance(have, dict):
+                    mine[ch] = slot
+                elif (have.get("reg") or None) == (slot.get("reg") or None):  # one registration: one batch
+                    ids = [i for i in dict.fromkeys([*(slot.get("ids") or [slot.get("id")]),
+                                                     *(have.get("ids") or [have.get("id")])]) if i][-200:]
+                    have.update(ids=ids, id=ids[-1] if ids else have.get("id"),
+                                n=int(slot.get("n", 1)) + int(have.get("n", 1)))
+        for key in ("unresolved", KEPT):
+            for e in ctl.get(key) or []:
+                if isinstance(e, dict) and isinstance(e.get("paused"), list) and old in e["paused"]:
+                    e["paused"] = sorted({new if x == old else x for x in e["paused"]})
+        for e in marks.values():
+            for key in ("waiting", "alert"):
+                if isinstance(e, dict) and isinstance(e.get(key), list) and old in e[key]:
+                    e[key] = list(dict.fromkeys(new if x == old else x for x in e[key]))
+        if (old, new) not in _CARRIED:
+            _CARRIED.add((old, new))
+            claims = STATE / "claims"
+            for f in (claims.glob(f"unread-{old}-*") if claims.exists() else ()):
+                try:
+                    os.rename(f, f.with_name(f.name.replace(old, new, 1)))
+                except FileExistsError:
+                    _unclaim(f.name)  # said under the new id already
+                except OSError:
+                    pass
+        box = inbox_path(old)
+        try:
+            if box.exists() or (box.parent.exists() and any(box.parent.glob(f"{box.name}.*"))):
+                # by the registry as it is now: `old` may have joined again, as a conversation of its
+                # own, since this round read it
+                went = _followed_from(old, registry_now())
+                if went is not None and went.get("session") == new:
+                    _carry_inbox(old, new)
+        except OSError:
+            pass  # the next round
+    return moved
+
+
+def _same_conversation():
+    """{id: every id of that conversation} for the conversations whose id changed (THE FOLLOW), read
+    now: a record written under one of its ids speaks for the conversation whichever it has now."""
+    sessions = [s for s in load()["sessions"] if isinstance(s, dict)]
+    here = {s.get("session") for s in sessions}
+    out = {}
+    for s in sessions:
+        ids = [s.get("session"), *(old for old in _trail(s) if old not in here)]
+        if len(ids) > 1:
+            out.update({i: ids for i in ids})
+    return out
 
 
 def _embeds(m):
@@ -760,48 +1797,188 @@ def _print_embeds(embeds, indent):
         print(f"{indent}嵌入：{_oneline(e['text'])}{extra}")
 
 
+BACKLOG_PER_READ = 30  # messages given to a conversation fetched one by one by a single `read`
+HEADING_BACKLOG = "之前給你、還沒讀的"
+BACKLOG_SECONDS = 60  # a `read` stops fetching them one by one after this long (see _read_backlog)
+
+
+def _unknown_message(exc):
+    """Discord says this very message does not exist (404, Unknown Message, code 10008). A missing
+    channel, a missing permission, a 5xx or a timeout is not that: the message may be read later."""
+    found = re.search(r'"code"\s*:\s*(\d+)', str(exc))
+    return str(exc).startswith("Discord 404") and bool(found) and found.group(1) == "10008"
+
+
+def _given_list(sid):
+    """Every item this conversation was given and may not have read yet: its inbox lines, then its
+    notified records (what a hook took out of the inbox and told it about)."""
+    items = []
+    try:
+        lines = inbox_path(sid).read_text("utf-8").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            items.append(json.loads(line))
+        except ValueError:
+            pass
+    notified = read_json(_notified_path(sid), {})
+    items += list(notified.values()) if isinstance(notified, dict) else []
+    return [it for it in items if isinstance(it, dict)]
+
+
+def _given_items(sid):
+    """{(channel, message id): item} of _given_list, single messages only (not a pause's pointer)."""
+    return {(str(it.get("channel")), str(it.get("id"))): it for it in _given_list(sid) if "n" not in it}
+
+
+def _told_ids(sid, channel):
+    """The messages of `channel` this conversation was given and has not read yet, oldest first:
+    those queued in its inbox, and those a hook already took out of it and told it about (the
+    notified record; on Claude the hook takes the inbox before the conversation reads). A pointer
+    to messages missed during a pause counts with every id it carries. Only what THE INBOX GATE
+    still gives to the registration it has now; nothing when the registry cannot be read."""
+    try:
+        registry = registry_now()
+    except OSError:
+        return []
+    ids = set()
+    for it in inbox_gate(sid, [it for it in _given_list(sid) if it.get("channel") == channel], registry):
+        for mid in (it.get("ids") or [it.get("id")]) if "n" in it else [it.get("id")]:
+            if str(mid).isdigit():
+                ids.add(str(mid))
+    return sorted(ids, key=int)
+
+
+def _read_backlog(token, sid, channel, shown):
+    """Fetch by id what this conversation was given in `channel` and `shown` (the newest messages
+    listed now) does not include, oldest first: at most BACKLOG_PER_READ read per call. One that
+    cannot be read now does not count and the next is tried, up to twice that many tries, so a
+    run of failures at the front never holds the rest back for good (nothing is written down: a
+    file of its own would be one more thing for removal to know).
+    Only a failure about that one message (403, a 404 that is not Unknown Message) goes on to the
+    next. Any other (no network, a timeout, a 5xx, a rate limit) ends the fetching at once: the
+    rest would fail the same way, each after its own wait. So does BACKLOG_SECONDS gone by.
+    Worst case for one `read`: its newest page(s), 30 s each at most (api's timeout), plus this:
+    at most BACKLOG_SECONDS + one 30 s request, about 90 s.
+    Returns a dict: found (messages), gone (ids Discord says are deleted), failed (ids whose own
+    fetch failed), untried (ids not tried), cut (ids left when the fetching was ended: a count of
+    what could not be reached), full (BACKLOG_PER_READ were read: running it again goes on)."""
+    wanted = [i for i in _told_ids(sid, channel) if i not in shown]
+    out = {"found": [], "gone": [], "failed": [], "untried": [], "cut": 0, "full": False}
+    n, until = 0, time.time() + BACKLOG_SECONDS
+    while n < len(wanted) and n < 2 * BACKLOG_PER_READ:
+        if len(out["found"]) + len(out["gone"]) >= BACKLOG_PER_READ:
+            out["full"] = True
+            break
+        if time.time() > until:
+            out["cut"] = len(wanted) - n
+            return out
+        mid = wanted[n]
+        try:
+            m = api(token, "GET", f"/channels/{channel}/messages/{mid}")
+        except Exception as exc:
+            if _unknown_message(exc):
+                out["gone"].append(mid)
+            elif re.match(r"Discord (403|404)\b", str(exc)):
+                out["failed"].append(mid)  # about this message only: the next may be readable
+            else:
+                out["cut"] = len(wanted) - n
+                return out
+            n += 1
+            continue
+        n += 1
+        if isinstance(m, dict) and str(m.get("id")) == mid:
+            out["found"].append(m)
+        else:
+            out["failed"].append(mid)
+    out["untried"] = wanted[n:]
+    return out
+
+
 def cmd_read(args):
     side = _side(args)
+    _mine(args)  # THE FOLLOW: what it reads is marked under the id its entry has
     token = token_for(side)
     channel = resolve_channel(args.thread)
     check_channel(token, channel)
-    msgs = api(token, "GET", f"/channels/{channel}/messages?limit={max(1, min(100, args.limit))}")
-    if msgs:
-        _mark_read(_session_quiet(args), channel, [m["id"] for m in msgs], side)
+    want = max(1, args.limit)
+    msgs = api(token, "GET", f"/channels/{channel}/messages?limit={min(100, want)}") or []
+    short = None
+    full = len(msgs) == min(100, want)
+    while full and len(msgs) < want:  # one request returns at most 100: the rest page by page
+        ask = min(100, want - len(msgs))
+        try:
+            more = api(token, "GET", f"/channels/{channel}/messages?limit={ask}&before={msgs[-1]['id']}") or []
+        except Exception:  # a later page that fails: what came is still shown, the rest said in one line
+            short = len(msgs)
+            break
+        msgs += more
+        full = len(more) == ask
+    sid = _session_quiet(args)
+    shown = {str(m["id"]) for m in msgs}
+    back = _read_backlog(token, sid, channel, shown) if sid else \
+        {"found": [], "gone": [], "failed": [], "untried": [], "cut": 0, "full": False}
+    older, gone, failed, untried = back["found"], back["gone"], back["failed"], back["untried"]
+    if msgs or older or gone:
+        _mark_read(sid, channel, [m["id"] for m in older + msgs] + gone, side)
     cfg = config()
-    page = {m["id"]: m for m in msgs}
+    page = {m["id"]: m for m in older + msgs}
     find = lookup(token, channel, page)
+    if older:
+        print(f"── {HEADING_BACKLOG}（{len(older)} 則，舊的在前）──")
+        for m in older:
+            _print_message(m, channel, cfg, page, find)
+    if gone:
+        print(f"有 {len(gone)} 則給你的訊息已被刪除。")
+    if failed:
+        print(f"有 {len(failed)} 則給你的訊息現在讀不到，先留著，稍後再讀這個串。")
+    if back["cut"]:
+        print(f"現在連不上 Discord，之前給你的 {back['cut']} 則還沒列出，等一下再跑一次 read。")
+    if untried and back["full"]:
+        print(f"還有 {len(untried)} 則{HEADING_BACKLOG}，再跑一次 read 會接著列。")
+    elif untried:  # stopped by the failures in front of them: going on is not promised
+        print(f"還有 {len(untried)} 則{HEADING_BACKLOG}排在讀不到的後面，這次沒列出，等一下再讀。")
+    if older or gone or failed or untried or back["cut"]:
+        print("── 最新的訊息 ──")
     for m in reversed(msgs):
-        author = m.get("author", {})
-        name = author.get("global_name") or author.get("username", "?")
-        said = _as_owner(m, cfg) if m.get("type") == 20 else None
-        if said:  # a slash command of the owner, carried by a trusted bot: these are his words
-            name, author = f"{said['author'].get('username')}（本人，由 {name} 的斜線指令代發）", said["author"]
-        atts = m.get("attachments") or []
-        att = f" +{len(atts)}附件" if atts else ""
-        print(f"[{m['timestamp'][:19].replace('T', ' ')}] {name}（{author.get('id')}）(id: {m['id']}{att}): {_oneline(m.get('content'))}")
-        # its own embeds: those with a picture, or all of them when it has no words (a bot's card);
-        # a link's preview card adds nothing to the link already in its words
-        _print_embeds([e for e in _embeds(m) if e["image"] or not (m.get("content") or "").strip()], "    ")
-        parts = carried(m, channel, find)
-        for p in parts:
-            n = len(p["attachments"])
-            att = f" +{n}附件" if n else ""
-            if p["kind"] == "回覆" and p["text"] is None:
-                why = "原訊息已刪除" if p.get("gone") else "原訊息現在讀不到，稍後再讀這一則"
-                print(f"    ↳ 回覆 {p['id']}：{why}")
-                continue
-            if p["kind"] == "回覆" and p["id"] in page:  # its whole text is already on this page
-                print(f"    ↳ 回覆上面 {p['id']}（{p['author']}{att}）")
-                continue
-            if p["kind"] == "回覆":
-                print(f"    ↳ 回覆 {p['author']} 的 {p['id']}{att}：{_oneline(p['text'])}")
-            else:
-                print(f"    ↳ {p['kind']}自 <#{p['source']}> 的 {p['id']}{att}：{_oneline(p['text'])}")
-            _print_embeds(p["embeds"], "      ")
-        if any(p["attachments"] for p in parts):
-            print(f"    （轉發、回覆的附件也用 download --message {m['id']} 下載）")
+        _print_message(m, channel, cfg, page, find)
+    if short is not None:
+        print(f"（只列出最新的 {short} 則，更早的現在從 Discord 抓不到，等一下再讀。）")
     return 0
+
+
+def _print_message(m, channel, cfg, page, find):
+    """One message as `read` lists it: who, when, its words, embeds, and what it forwards or replies to."""
+    author = m.get("author", {})
+    name = author.get("global_name") or author.get("username", "?")
+    said = _as_owner(m, cfg) if m.get("type") == 20 else None
+    if said:  # a slash command of the owner, carried by a trusted bot: these are his words
+        name, author = f"{said['author'].get('username')}（本人，由 {name} 的斜線指令代發）", said["author"]
+    atts = m.get("attachments") or []
+    att = f" +{len(atts)}附件" if atts else ""
+    print(f"[{m['timestamp'][:19].replace('T', ' ')}] {name}（{author.get('id')}）(id: {m['id']}{att}): {_oneline(m.get('content'))}")
+    # its own embeds: those with a picture, or all of them when it has no words (a bot's card);
+    # a link's preview card adds nothing to the link already in its words
+    _print_embeds([e for e in _embeds(m) if e["image"] or not (m.get("content") or "").strip()], "    ")
+    parts = carried(m, channel, find)
+    for p in parts:
+        n = len(p["attachments"])
+        att = f" +{n}附件" if n else ""
+        if p["kind"] == "回覆" and p["text"] is None:
+            why = "原訊息已刪除" if p.get("gone") else "原訊息現在讀不到，稍後再讀這一則"
+            print(f"    ↳ 回覆 {p['id']}：{why}")
+            continue
+        if p["kind"] == "回覆" and p["id"] in page:  # its whole text is already on this page
+            print(f"    ↳ 回覆上面 {p['id']}（{p['author']}{att}）")
+            continue
+        if p["kind"] == "回覆":
+            print(f"    ↳ 回覆 {p['author']} 的 {p['id']}{att}：{_oneline(p['text'])}")
+        else:
+            print(f"    ↳ {p['kind']}自 <#{p['source']}> 的 {p['id']}{att}：{_oneline(p['text'])}")
+        _print_embeds(p["embeds"], "      ")
+    if any(p["attachments"] for p in parts):
+        print(f"    （轉發、回覆的附件也用 download --message {m['id']} 下載）")
 
 
 def _session_quiet(args=None):
@@ -816,6 +1993,7 @@ def _mark_read(sid, channel, ids, side=None):
     ids = {str(i) for i in ids or []}
     if not sid or not ids:
         return
+    check_format()
     _forget_notified(sid, channel, ids)
     if side:  # whoever collects mail for this side turns the hourglass into eyes on its next round
         try:
@@ -871,11 +2049,62 @@ def _mark_read(sid, channel, ids, side=None):
             pass
 
 
+def unjoined_lines(content, channel, token=None):
+    """For the sender, after `content` was posted in `channel`: one line for each conversation the
+    message names (its tag or an alias, read the way _handle_message reads it) that has not joined
+    that channel or thread. An Agent's message wakes a named conversation only where it has joined,
+    and the sender used to find out by waiting for an answer that never came. Nothing for 「全部」 (it
+    means those who joined) or for the owner. A name not on this computer is looked up in THE
+    ROSTER VIEW (with `token` or else the sender's side's token): on it and not joined, the same
+    line; not on it, 「名冊上沒有」. Both only from a view read during this call, so the view is
+    read again when the cached one would say a line: an older one still says "not joined" of a
+    conversation that joined since (as the line itself advises) and does get the message, and
+    misses a name registered elsewhere a minute ago. Nothing when it cannot be read. The caller
+    prints the lines after its receipt and never fails because of them."""
+    sender, recipients = parse_header(content)
+    if not recipients:
+        return []
+    main = str(config().get("main") or "")
+    sessions = [s for s in load()["sessions"] if isinstance(s, dict) and s.get("label")]
+    known = {x for s in sessions for x in [s.get("label"), *(s.get("aliases") or [])] if x}
+    where = "這個頻道" if str(channel) == main else "這個串"
+    tail = f" 沒有加入{where}，不會被叫醒；要它看到，請它先加入，或請擁有者點名它。"
+    lines = []
+    for s in sessions:
+        names = {s["label"], *(s.get("aliases") or ())}
+        if sender in names or not _named(names, recipients, sender is None, known):
+            continue
+        if str(channel) not in channels_for(s, main):
+            lines.append(s["label"] + tail)
+    rest = [r for r in dict.fromkeys(recipients) if r not in known and r != ALL and r != sender and _fold(r) != "jj"]
+    if rest and sender is not None:
+        if token is None:
+            side = next((s.get("side") for s in sessions if sender in {s["label"], *(s.get("aliases") or ())}), None)
+            token = token_for(side) if side else ""
+        view = roster_view(token) if token else None
+
+        def out(v, r):  # v's entry for r says it has not joined this channel or thread
+            e = v["names"].get(r)
+            return bool(e) and e.get("threads") is not None and str(channel) not in e["threads"]
+        if view and not view.get("fresh") and any(r not in view["names"] or out(view, r) for r in rest):
+            view = roster_view(token, refresh_after=0)  # a miss or a "not joined" in an older view proves nothing
+        for r in rest if view and view.get("fresh") else ():
+            e = view["names"].get(r)
+            if e:
+                if out(view, r):
+                    lines.append(e["label"] + tail)
+            elif view.get("fresh") and not view.get("none") and not view.get("incomplete"):
+                lines.append(f"名冊上沒有 {r} 這個名牌，沒有人會被叫醒。")
+    return list(dict.fromkeys(lines))
+
+
 def cmd_send(args):
     side = _side(args)
     label = args.as_label or _my_label(side)
     if not args.raw and not label:
-        sys.exit("這個對話還沒登記名牌：先 register，或用 --as <名牌>。")
+        sys.exit("這個對話還沒登記名牌：先用 join-room 登記，或用 --as <名牌>。\n"
+                 "如果它原本有名牌（對話編號被換掉就會這樣，`list` 看得到舊編號）：先 "
+                 f"leave-room --session <舊編號> --side {side}，再 join-room --label <原名牌>。")
     token = token_for(side)
     channel = resolve_channel(args.thread)
     check_channel(token, channel)
@@ -917,6 +2146,11 @@ def cmd_send(args):
     print(f"已送出（channel {channel}，id {', '.join(ids)}）")
     for f in files:
         print(f"  附件 {Path(f).name}  SHA-256 {sha256_file(f)}")
+    try:  # the message is out: whatever goes wrong from here changes neither that nor the exit code
+        for line in unjoined_lines(head + text, channel, token):
+            print(line)
+    except (Exception, SystemExit):
+        pass
     return 0
 
 
@@ -942,6 +2176,7 @@ def cmd_new_thread(args):
     t = api(token, "POST", path, body)
     print(f"已開討論串 {t['id']}  {t['name']}")
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
+    _mine(args)  # THE FOLLOW
     data = load()
     e = find(side, sid, data) if sid else None
     if e and t["id"] not in e["threads"]:
@@ -978,6 +2213,7 @@ def cmd_download(args):
 def cmd_react(args):
     import urllib.parse
     side = _side(args)
+    _mine(args)  # THE FOLLOW
     token = token_for(side)
     channel = resolve_channel(args.thread)
     check_channel(token, channel)
@@ -1001,10 +2237,9 @@ def read_event():
     return ev if isinstance(ev, dict) else {}
 
 
-def host_pid():
-    """PID of the claude process above this script (skips shells and launchers)."""
-    if os.name != "nt":
-        return os.getppid()
+def _processes():
+    """{process id: (its parent's id, its program's name in small letters)} of what runs now
+    (Windows); {} when the list cannot be read."""
     import ctypes
     from ctypes import wintypes
 
@@ -1019,7 +2254,7 @@ def host_pid():
     k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     snap = k32.CreateToolhelp32Snapshot(0x2, 0)
     if not snap or snap == ctypes.c_void_p(-1).value:
-        return 0
+        return {}
     table = {}
     e = Entry()
     e.dwSize = ctypes.sizeof(Entry)
@@ -1030,6 +2265,14 @@ def host_pid():
             ok = k32.Process32NextW(snap, ctypes.byref(e))
     finally:
         k32.CloseHandle(snap)
+    return table
+
+
+def host_pid():
+    """PID of the claude process above this script (skips shells and launchers)."""
+    if os.name != "nt":
+        return os.getppid()
+    table = _processes()
     pid, seen = os.getpid(), set()
     while pid in table and pid not in seen:
         seen.add(pid)
@@ -1074,9 +2317,21 @@ def inbox_path(sid):
 
 
 def take_inbox(sid):
+    check_format()  # before the inbox is moved: a program that stops must leave it whole
     p = inbox_path(sid)
     takings = (list(p.parent.glob(f"{p.name}.*.taking")) + list(p.parent.glob(f"{p.name}.*.marking"))
                if p.parent.exists() else [])  # left by a crash
+    if not takings and not (p.exists() and p.stat().st_size > 0):
+        return []
+    try:
+        data = registry_now()  # THE INBOX GATE decides by it: read before anything is taken
+    except OSError:
+        return []  # the inbox stays whole: the next loop
+    if _followed_from(sid, data) is not None:
+        # THE FOLLOW: this id's registration went on to a newer id. What lies here is carried there
+        # (a round of the collector that began before the move may still queue under this id); a hook
+        # or a waiter still running for this id takes none of it.
+        return []
     if p.exists() and p.stat().st_size > 0:
         taking = p.with_name(f"{p.name}.{os.getpid()}.taking")
         try:
@@ -1099,14 +2354,108 @@ def take_inbox(sid):
             t.unlink()
         except OSError:
             pass
-    return items
+    if items:
+        try:
+            moved = _followed_from(sid, registry_now()) is not None
+        except OSError:
+            moved = False
+        if moved:  # THE FOLLOW: it went on to a newer id while this was being taken: put back, for that one
+            _add_lines(p, "".join(json.dumps(it, ensure_ascii=False) + "\n" for it in items))
+            return []
+    kept = inbox_gate(sid, items, data)  # THE INBOX GATE
+    _release_dropped(sid, items, kept, data)
+    return kept
 
 
-def deliver(sid, item):
-    p = inbox_path(sid)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "a", encoding="utf-8") as f:
-        f.write(json.dumps(item, ensure_ascii=False) + "\n")
+def deliver(sid, item, reg=None):
+    """Queue `item` in this conversation's inbox, stamped with `reg`, the registration it is queued
+    for (THE INBOX GATE; an entry without one: no stamp)."""
+    check_format()
+    item = dict(item, reg=reg) if reg else item
+    _add_lines(inbox_path(sid), json.dumps(item, ensure_ascii=False) + "\n")
+
+
+def _add_lines(p, text):
+    """Add whole lines to an inbox file. Tried again for a moment when Windows refuses the file
+    because another program has it open just now, as _save_soon does for the registry: the refusal
+    comes before anything is written, so no line is written twice."""
+    for left in range(5, -1, -1):
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(text)
+            return
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.05)
+
+
+# THE REFUSED WRITE. On Windows a file that another program has open for a moment (a scanner, a
+# reader of the inbox) cannot be written: PermissionError. A round used to note the error and go on
+# past the message, which then never reached that inbox, and nobody knew. Now:
+#   - deliver() itself tries again for a quarter of a second (_add_lines);
+#   - when handling a message still ends in an OSError, poll_once does not move that channel's
+#     position past it and handles nothing that was said after it in this round, in any channel
+#     (were the other channels to go on, a thread's message would wake its conversation after a !停
+#     that waits here): the same message is handled again, in its place, and the rest after it in
+#     the order it was said;
+#   - nothing is written or counted twice for it. Each conversation a try was done with (its line
+#     written, or the message held for it by a stop or a pause) is noted with the message (`given`),
+#     and a later try leaves those out before it counts or queues anything; the wake counted for
+#     the one whose line was refused is taken back (_handle_message). The owner's switch goes back
+#     to what it was and its pointers are handed out once each (poll_once, _control);
+#   - an inbox that has refused for more than REFUSED_FOR seconds holds nothing up any longer: a
+#     message that fails on it is given up as before (the error noted, the position moved), at once,
+#     until a line is written to that inbox again. A file broken for good costs its channels two
+#     minutes once, not two minutes a message;
+#   - a kept message (_retry_unresolved) that meets a refused inbox stays kept the same way, by the
+#     same clock, its `given` on its own entry.
+# The notes are kept with the positions, in poll-cursor-<side>.json under "__refused": {"since":
+# {conversation: when its inbox first refused}, "at": {channel: {"id": the message it waits at,
+# "given": [...]}}}, so whichever program collects next goes on from them. An older core keeps the
+# key as it finds it and handles the message its own way.
+REFUSED_FOR = 120
+
+
+def _give(book, sid, item, reg=None):
+    """deliver() for a message poll_once may have to handle again (THE REFUSED WRITE). `book`: the
+    round's notes for that message ({"given", "since", "inbox"}); None: a plain deliver."""
+    if book is None:
+        return deliver(sid, item, reg)
+    line = [sid, str(item.get("channel")), str(item.get("id")), "n" in item]
+    if line in book["given"]:
+        return  # written by an earlier try of this message
+    book["inbox"] = sid  # whose inbox it is, should it refuse
+    deliver(sid, item, reg)
+    book["inbox"] = None
+    book["given"].append(line)
+    book["since"].pop(sid, None)  # this inbox takes lines again
+
+
+def _refused_notes(cursors, sessions, channels, moved):
+    """THE REFUSED WRITE: the notes kept with the positions, as a round may use them. Left out: a
+    clock of a conversation or channel this side no longer has, and a channel's note once its
+    position is at that message or past it (an older core went on its own way). `moved`: {old id:
+    new id} of THE FOLLOW, so what is noted under the id a conversation had counts for the one it
+    has now."""
+    raw = cursors.get("__refused")
+    raw = raw if isinstance(raw, dict) else {}
+    known = {s["session"] for s in sessions} | set(channels)
+    clocks, at = {}, {}
+    for who, t in (raw.get("since") if isinstance(raw.get("since"), dict) else {}).items():
+        who = moved.get(who, who)
+        if who in known and isinstance(t, (int, float)):
+            clocks[who] = min(float(t), clocks.get(who, float(t)))
+    for ch, note in (raw.get("at") if isinstance(raw.get("at"), dict) else {}).items():
+        try:
+            if ch in channels and int(note["id"]) > int(cursors.get(ch) or 0):
+                at[ch] = {"id": str(note["id"]),
+                          "given": [[moved.get(k[0], k[0]), *k[1:]] for k in note.get("given") or []
+                                    if isinstance(k, list) and len(k) == 4]}
+        except (KeyError, TypeError, ValueError):
+            continue
+    return {"since": clocks, "at": at}
 
 
 # -- ⏳ / 👀 on the message itself, so its writer can see it arrived and when it was read ----------
@@ -1124,6 +2473,31 @@ def _mark_queued(marks, ch, mid, sid, alert=False):
         e["alert"].append(sid)
 
 
+def _had_it(marks, ch, mid, sid):
+    """This message was given to this conversation already, by whichever program (checked before a
+    kept one is delivered, per conversation: one given to A may still be for B). Every collector
+    since 1.9.x, when it delivers, notes the conversation as waiting in marks-<side>.json, and that
+    stays until the conversation's `read` has shown it, which first writes read/<sid>.json (looked
+    at by the caller): together they hold from the delivery on, also once the conversation took the
+    line out of its inbox and has not read Discord yet. The inbox is looked at too, for a program
+    that died between delivering and writing its marks."""
+    e = (marks or {}).get(str(mid))
+    if isinstance(e, dict) and e.get("ch") == ch and sid in (e.get("waiting") or []):
+        return True
+    try:
+        lines = inbox_path(sid).read_text("utf-8").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and str(item.get("id")) == str(mid) and item.get("channel") == ch:
+            return True
+    return False
+
+
 def _mark_seen(marks, ch, mid):
     """Read before it was ever queued (the conversation was looking at the thread): 👀 straight away."""
     if marks is not None:
@@ -1132,6 +2506,7 @@ def _mark_seen(marks, ch, mid):
 
 def _fold_acks(side, marks):
     """What `read` has shown since the last round: those conversations no longer wait for it."""
+    check_format()
     p = STATE / f"acks-{side}.jsonl"
     takings = list(p.parent.glob(f"{p.name}.*.taking")) if p.parent.exists() else []  # left by a crash
     if p.exists() and p.stat().st_size > 0:
@@ -1141,6 +2516,7 @@ def _fold_acks(side, marks):
             takings.append(taking)
         except OSError:
             pass  # being appended right now: next round
+    same = None
     for t in takings:
         try:
             lines = t.read_text("utf-8").splitlines()
@@ -1153,11 +2529,23 @@ def _fold_acks(side, marks):
                 continue
             if not isinstance(ack, dict):
                 continue
+            if same is None:
+                same = _same_conversation()
+            # THE FOLLOW: a conversation whose id changed read it under one id and is waited for under
+            # another when the change fell between this round's start and its read
+            who = (same.get(ack.get("sid")) if isinstance(ack.get("sid"), str) else None) or [ack.get("sid")]
             for mid in ack.get("ids") or []:
                 e = marks.get(str(mid))
-                if e and e.get("ch") == ack.get("ch") and ack.get("sid") in e.get("waiting", []):
-                    e["waiting"].remove(ack["sid"])
-            _alert_read(ack.get("sid"), ack.get("ch"), ack.get("ids") or [])
+                for sid in who:
+                    if e and e.get("ch") == ack.get("ch") and sid in e.get("waiting", []):
+                        e["waiting"].remove(sid)
+                        if ack.get("drop") is True:  # THE INBOX GATE dropped it: given up, not read
+                            if sid not in e.setdefault("dropped", []):
+                                e["dropped"].append(sid)
+                        else:
+                            e["read"] = True
+            for sid in who:
+                _alert_read(sid, ack.get("ch"), ack.get("ids") or [])
         try:
             t.unlink()
         except OSError:
@@ -1187,6 +2575,12 @@ def _flush_marks(token, marks, budget=8, show=True):
             continue
         if waiting and e.get("queued"):
             continue  # ⏳ is on, nobody has read it yet
+        # 👀 says it was read: not for a message every conversation waiting on it gave up unread
+        # (THE INBOX GATE dropped it); only its ⏳ comes off
+        unread = bool(e.get("dropped")) and not e.get("read")
+        if not waiting and unread and not e.get("queued"):
+            del marks[mid]
+            continue
         if done >= budget:
             break
         if done:
@@ -1200,7 +2594,8 @@ def _flush_marks(token, marks, budget=8, show=True):
             if e.get("queued"):
                 react("DELETE", e["ch"], mid, QUEUED)
                 e["queued"] = False
-            react("PUT", e["ch"], mid, SEEN)
+            if not unread:
+                react("PUT", e["ch"], mid, SEEN)
             del marks[mid]
         except RateLimited:
             break  # the rest next round
@@ -1219,31 +2614,76 @@ def _notified_path(sid):
 
 
 def _note_notified(sid, items):
-    """Remember which messages this conversation has been told about, until `read` shows them."""
+    """Remember which messages this conversation has been told about, until `read` shows them. A
+    pointer to messages missed during a pause is kept too, with every id it carries (one record per
+    thread and registration): the hook took it out of the inbox, and `read` must still find them."""
     plain = [it for it in items if "n" not in it and it.get("id")]
-    if not plain:
+    pointers = [it for it in items if "n" in it and it.get("channel") and (it.get("ids") or it.get("id"))]
+    if not plain and not pointers:
         return
     p = _notified_path(sid)
     data = read_json(p, {})
     now = time.time()
+    for it in pointers:
+        key = f"{it['channel']}:pause:{it.get('reg') or ''}"
+        old = data.get(key) or {}
+        if now - float(old.get("t", now)) > 86400:
+            old = {}  # expired: pruned below anyway, and must not take the ids just recorded with it
+        before = [str(x) for x in old.get("ids") or []]
+        ids = sorted({*before, *(str(x) for x in it.get("ids") or [it.get("id")])}, key=int)[-200:]
+        fresh = bool(set(ids) - set(before))  # a new pause, not this record coming round as a reminder
+        data[key] = {"channel": it["channel"], "id": ids[-1], "ids": ids, "n": len(ids),
+                     "main": bool(it.get("main")), "from": it.get("from", "暫停期間的訊息"), "tag": "",
+                     "t": now if fresh and not old else old.get("t", now),
+                     "again": bool(it.get("again") or (old.get("again") and not fresh)),
+                     **({"reg": it["reg"]} if it.get("reg") else {})}
     for it in plain:
         key = f"{it['channel']}:{it['id']}"
         old = data.get(key) or {}
         data[key] = {"channel": it["channel"], "id": str(it["id"]), "main": bool(it.get("main")),
                      "from": it.get("from", "?"), "tag": it.get("tag", ""), "human": bool(it.get("human")),
                      "t": old.get("t", now), "again": bool(old.get("again") or it.get("again"))}
+        if it.get("reg"):
+            data[key]["reg"] = it["reg"]  # the registration it was told to: a reminder goes to that one only
     for key in [k for k, v in data.items() if now - float(v.get("t", 0)) > 86400]:
         del data[key]
     write_json(p, data)
 
 
+def _note_woke(sid, items, started):
+    """The waiter that began at `started` ends to wake this conversation with these messages:
+    written down (state/woke/<id>.json, the last few of a day), so the setup can tell a wake by its
+    test message from a turn the owner started."""
+    ids = [f"{it['channel']}:{it['id']}" for it in items if "n" not in it and it.get("id")]
+    if not ids:
+        return
+    p = STATE / "woke" / f"{sid}.json"
+    data = read_json(p, {})
+    now = time.time()
+    wakes = [w for w in (data.get("wakes") if isinstance(data.get("wakes"), list) else [])
+             if isinstance(w, dict) and now - float(w.get("t") or 0) < 86400]
+    write_json(p, {"wakes": (wakes + [{"t": now, "waiter": started, "ids": ids}])[-20:]})
+
+
 def _forget_notified(sid, channel, ids):
+    check_format()
     p = _notified_path(sid)
     if not p.exists():
         return
     data = read_json(p, {})
-    left = {k: v for k, v in data.items() if not (v.get("channel") == channel and str(v.get("id")) in ids)}
-    if len(left) == len(data):
+    left, changed = {}, False
+    for k, v in data.items():
+        if v.get("channel") == channel and "n" in v:  # a pause's pointer: gone once all its ids were shown
+            pointed = [str(x) for x in v.get("ids") or [v.get("id")]]
+            rest = [x for x in pointed if x not in ids]
+            changed |= len(rest) != len(pointed)
+            if rest:
+                left[k] = v if len(rest) == len(pointed) else {**v, "ids": rest, "n": len(rest), "id": rest[-1]}
+        elif v.get("channel") == channel and str(v.get("id")) in ids:
+            changed = True
+        else:
+            left[k] = v
+    if not changed:
         return
     try:
         if left:
@@ -1260,6 +2700,10 @@ def _unread_notices(sid, older_than):
     p = _notified_path(sid)
     if not p.exists():
         return []
+    try:
+        registry = registry_now()  # THE INBOX GATE decides by it: read before any is marked
+    except OSError:
+        return []
     data = read_json(p, {})
     now = time.time()
     due = [v for v in data.values() if not v.get("again") and now - float(v.get("t", 0)) >= older_than]
@@ -1267,7 +2711,10 @@ def _unread_notices(sid, older_than):
         for v in due:
             v["again"] = True
         write_json(p, data)
-    return [dict(v) for v in due]
+    due = [dict(v) for v in due]
+    kept = inbox_gate(sid, due, registry)  # THE INBOX GATE
+    _release_dropped(sid, due, kept, registry)
+    return kept
 
 
 def _worked_since(sid, t):
@@ -1333,12 +2780,29 @@ def _command(content):
     return text if text in COMMANDS else ""
 
 
+def _humans(cfg):
+    """The owner's Discord user ids as config.json names them, always as text: a config written by
+    hand may hold them as numbers, and an author's id is compared as text everywhere. The one place
+    that reads them for "is this the owner": his switches (!停, !繼續), his queries, what a first run
+    looks back for, and whether a message is his own (never held by a pause, a limit or a thread
+    the conversation has not joined)."""
+    return {str(h) for h in (cfg.get("humans") or [])}
+
+
+def _allowed(cfg):
+    """The ids config.json lets in ("allow"), always as text, for the reason _humans gives: written
+    by hand they may be numbers, and an author's id is compared as text. Compared as written, a list
+    of numbers refused every message, the owner's own included (config() only turns them into text
+    when allow.json adds a Bot). Empty: everyone is let in, as before."""
+    return {str(x) for x in (cfg.get("allow") or [])}
+
+
 def handle_command(token, channel, msg, side="claude", ctl=None):
     """JJ-only exact queries. Whichever side's poller sees one first answers it, once per computer.
     Returns True if it is a command (commands never wake anyone)."""
     cfg = config()
     text = _command(msg.get("content"))
-    if str(msg.get("author", {}).get("id")) not in set(cfg.get("humans") or []) or not text:
+    if str(msg.get("author", {}).get("id")) not in _humans(cfg) or not text:
         return False
     if text in CONTROL:
         return True  # applied by the poll loop, which holds the pause state
@@ -1372,7 +2836,7 @@ def handle_command(token, channel, msg, side="claude", ctl=None):
             who = [_call_line(s, True) + (f"｜負責：{s['note']}" if s.get("note") else "")
                    for s in sessions if here in (s.get("threads") or [])]
             reply = (head + f"這裡 {machine} 有參加的對話：\n" + ("\n".join(who) or "（沒有）")
-                     + "\n沒參加的對話用 @名字 也叫得到。")
+                     + "\nAgent 只會叫醒已加入本串的對話。你仍可用 @名牌 直接呼叫其他對話。")
         else:
             reply = head + ("用法：開頭寫 @名字 就只叫醒那個對話，例如「@Claude 幫我看一下」；不寫 @ 就叫醒這個串裡有參加的對話。"
                             "查詢：!名冊（每台登記了哪些對話、各參加哪些串）、!串（開著的串和誰在裡面）、!誰（這個串裡有誰）、!說明。"
@@ -1463,6 +2927,7 @@ def sync_roles(side, force=False):
 
 
 def _sync_roles_locked(side, cfg, stamp):
+    check_format()  # before anything is made or deleted on Discord, not only before the record
     made = dict(read_json(stamp, {}).get("made") or {})
     try:
         token = token_for(side)
@@ -1493,10 +2958,11 @@ def _sync_roles_locked(side, cfg, stamp):
 
 def poll_once(side):
     """Fetch new messages for every registered conversation of this side and fill their inboxes."""
+    check_format()  # a round moves and marks shared files: not with a format this program cannot read
     cfg = config()
     token = token_for(side)
     own_bot = ((cfg.get("sides") or {}).get(side) or {}).get("bot_id", "")
-    allow = set(cfg.get("allow") or [])
+    allow = _allowed(cfg)
     sessions = [s for s in load()["sessions"] if s.get("side") == side]
     if not token or not sessions:
         return False
@@ -1532,6 +2998,10 @@ def poll_once(side):
             write_json(STATE / f"roster-pub-{side}.json", {"t": time.time()})
     except Exception:
         pass
+    try:  # THE ROSTER VIEW, read here every 10 minutes so routing a message never has to
+        roster_view(token)
+    except Exception:
+        pass
     try:
         _prune_claims()
         # at once when a conversation on this computer joined or left (either side writes the roster)
@@ -1545,15 +3015,27 @@ def poll_once(side):
     last_poll = float(cursors.get("__last_poll") or 0)
     ctl_file = STATE / f"control-{side}.json"
     ctl = read_json(ctl_file, {})
+    if _take_over_kept(ctl, _humans(cfg)):
+        # on disk before this round reports its relay read: an older program taking over later
+        # finds no entry of unconfirmed source it would deliver as the owner's
+        write_json(ctl_file, ctl)
     ctl_before = json.dumps(ctl, sort_keys=True)
     marks_file = STATE / f"marks-{side}.json"
     marks = read_json(marks_file, {})
     marks_before = json.dumps(marks, sort_keys=True)
     activity = False
     errors = {}
+    refused = None  # THE REFUSED WRITE: its notes, once this round has read them
     try:
+        moved = {}
+        try:
+            moved = _carry_collected(sessions, ctl, marks) or {}  # THE FOLLOW: what this file keeps under an earlier id
+        except Exception:
+            pass  # the round itself goes on
+        refused = _refused_notes(cursors, sessions, channels, moved)
         _flush_notices(token, ctl)
         if "cmd" not in ctl:
+            _read_relays(side, cfg)
             _bootstrap_control(token, cfg, channels, ctl)
         batches, horizon, held = {}, None, False
         for ch in sorted(channels):
@@ -1575,27 +3057,56 @@ def poll_once(side):
                 return False
         else:
             cursors.pop("__held_since", None)
+        # Judged with the relay Bots as they are now, not as at the round's start: one taken out
+        # while this round fetched no longer counts (and setup learns this round read it).
+        _read_relays(side, cfg)
         # All channels in the order things were really said, so a !停 holds back whatever came after
         # it in any thread, and catching up after a break replays stop / continue faithfully.
         events = sorted(((int(m["id"]), ch, _as_owner(m, cfg)) for ch, msgs in batches.items() for m in msgs),
                         key=lambda e: e[0])
-        humans = set(cfg.get("humans") or [])
+        humans = _humans(cfg)
         newest = max((mid for mid, ch, m in events if m is not None and (horizon is None or mid <= horizon)
                       and str(m.get("author", {}).get("id")) in humans and _command(m.get("content")) in CONTROL),
                      default=0)
         # Kept before this round began: handled through the queue only. (If we died between
         # writing the pause state and the positions, the same message comes round again here.)
-        was_kept = {str(e["m"]["id"]) for e in ctl.get("unresolved") or []}
-        activity |= _retry_unresolved(token, side, cfg, ctl, own_bot, allow, sessions, subs, marks)
+        was_kept = _kept_ids(ctl)
+        # A conversation is never handed what was said before it registered (R1). While a side has no
+        # conversation its rounds are skipped and the positions stay, so the first one to register
+        # afterwards used to get the whole gap: each message with its ⏳, counted in its budget, and
+        # unread alerts after. Each message is judged with the conversations registered by then (the
+        # entry's `joined` against the message's own time, from its id), as if the others were not
+        # there yet. An entry that does not say when it registered (an older build's) is judged as
+        # before. `joined` is this computer's clock and the id is Discord's: a minute is allowed for
+        # ours running ahead, so a message written right after the registration is never lost to it.
+        # The kept messages are handed out by the same rule (_retry_unresolved): one may be kept for
+        # two days, and whoever registered meanwhile is no more its addressee than of any other.
+        from datetime import datetime
+        since = {}
+        for s in sessions:
+            for form in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S"):  # as written; without a zone: local time
+                try:
+                    since[s["session"]] = datetime.strptime(s.get("joined"), form).timestamp() - 60.0
+                    break
+                except (TypeError, ValueError, OverflowError, OSError):
+                    continue
+        activity |= _retry_unresolved(token, side, cfg, ctl, own_bot, allow, sessions, subs, marks,
+                                      clocks=refused["since"], since=since)
         for mid, ch, m in events:
             if horizon is not None and mid > horizon:
                 break
             if m is not None and str(m["id"]) in was_kept:
                 m = None
             if m is not None:  # None: a system notice, or a slash command answer we have no reason to trust
+                note = refused["at"].get(ch) or {}
+                book = {"given": note["given"] if note.get("id") == str(mid) else [], "since": refused["since"],
+                        "inbox": None}
+                switch = {k: ctl[k] for k in ("cmd", "stop") if k in ctl}
                 try:
-                    activity |= _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl,
-                                                newest, marks)
+                    there = [s for s in sessions if _msg_time(mid) >= since.get(s["session"], 0)]
+                    activity |= _handle_message(token, side, cfg, ch, m, own_bot, allow, there, subs, ctl,
+                                                newest, marks, book=book)
+                    refused["since"].pop(ch, None)
                 except RateLimited:
                     raise  # its position has not moved: this message again next round
                 except Unresolved:
@@ -1603,8 +3114,32 @@ def poll_once(side):
                     # round; everything said after it, the owner's stop included, goes on as usual.
                     _keep_unresolved(ctl, ch, m, str(m.get("author", {}).get("id")) in humans)
                     errors["roles"] = "role list unreadable"
+                except OSError as exc:
+                    # THE REFUSED WRITE: a file would not be written. The clock is the inbox's (the
+                    # channel's when the error names no inbox), from its first refusal on.
+                    now, who = time.time(), book["inbox"] or ch
+                    first = refused["since"][who] = min(float(refused["since"].get(who, now)), now)
+                    said = str(getattr(exc, "code", None) or str(exc)[:60])
+                    if now - first <= REFUSED_FOR:
+                        # This message again next round: the owner's switch as it was before it, the
+                        # position where it is, what was written for it so far noted. And it is as
+                        # far as this round goes, in every channel: were the other channels to go
+                        # on, what was said after it there would be handled ahead of it (a thread's
+                        # message waking its conversation after a !停 that waits here; a newer !停
+                        # applied before the !繼續 it followed). Every position stays before what
+                        # was said after it, and the next round has all of it in the order it was
+                        # said.
+                        for k in ("cmd", "stop"):
+                            ctl.pop(k, None)
+                        ctl.update(switch)
+                        refused["at"][ch] = {"id": str(mid), "given": book["given"]}
+                        errors[ch] = f"waits: {said}"[:80]
+                        horizon = mid - 1
+                        break
+                    errors[ch] = said  # refused for too long: given up, as every such message was before
                 except Exception as exc:
                     errors[ch] = str(getattr(exc, "code", None) or str(exc)[:60])
+            refused["at"].pop(ch, None)
             cursors[ch] = str(mid)  # only once it has been handled (or kept)
         cursors["__last_poll"] = time.time()
         # a conversation on another computer said it joined or left: give it its @ menu entry now
@@ -1634,6 +3169,11 @@ def poll_once(side):
             write_json(ctl_file, ctl)
         if json.dumps(marks, sort_keys=True) != marks_before:
             write_json(marks_file, marks)
+        if refused is not None:  # THE REFUSED WRITE: its notes go with the positions
+            if refused["since"] or refused["at"]:
+                cursors["__refused"] = refused
+            else:
+                cursors.pop("__refused", None)
         write_json(cursor_file, cursors)
         if errors:
             write_json(STATE / f"poll-error-{side}.json", {"t": time.time(), "channels": errors})
@@ -1704,10 +3244,18 @@ def _lost(exc):
     return any(code in str(exc) for code in ("404", "10003", "10008", "50001"))
 
 
+def _not_there(exc):
+    """Discord answered that the message, or its channel, does not exist (JSON error codes 10008
+    Unknown Message, 10003 Unknown Channel). Anything else is "cannot read it just now": 50001
+    Missing Access, 50013 Missing Permissions, another 403, a 5xx, a network error, a rate limit."""
+    found = re.search(r'"code"\s*:\s*(\d+)', str(exc))
+    return bool(found) and found.group(1) in ("10003", "10008")
+
+
 def _bootstrap_control(token, cfg, channels, ctl):
     """First run of this side on this computer: a !停 JJ gave earlier must hold here as well, so
     look back once (the last 100 messages of each channel) for his newest switch."""
-    humans = set(cfg.get("humans") or [])
+    humans = _humans(cfg)
     newest, text = 0, ""
     for ch in sorted(channels):
         try:
@@ -1737,10 +3285,21 @@ def _as_owner(m, cfg):
     meta = m.get("interaction_metadata") or m.get("interaction") or {}
     user = meta.get("user") or {}
     who = str(user.get("id") or "")
-    if (who in {str(h) for h in (cfg.get("humans") or [])}
+    if (who in _humans(cfg)
             and str(m.get("author", {}).get("id")) in {str(b) for b in (cfg.get("relay_bots") or [])}):
-        return {**m, "type": 0, "author": {"id": who, "username": user.get("username") or "JJ"}}
+        return {**m, "type": 0, "author": {"id": who, "username": user.get("username") or "JJ"}, "_raw": m}
     return None
+
+
+def _read_relays(side, cfg):
+    """The relay Bots (config "relay_bots") read afresh into `cfg`, right before messages are judged
+    with them, and written down for setup as the one collecting: when they were read (taken before
+    the files are read) and which they were. Setup says 「已撤回」 only once each collector reports a
+    read made after the take-out was written; rounds of one collector run one after another."""
+    t = time.time()
+    cfg["relay_bots"] = [str(x) for x in (config().get("relay_bots") or [])]
+    _note_relays(side, t, cfg["relay_bots"])
+    return cfg
 
 
 def _fetch_channel(token, cfg, ch, cursors, last_poll):
@@ -1764,27 +3323,213 @@ def _fetch_channel(token, cfg, ch, cursors, last_poll):
     return out, True
 
 
+ROSTER_HOLD = 120  # how long the owner's message may wait for a roster that may come back (seconds)
+
+
+def _not_a_name(token):
+    """A leading @ token that is never a conversation's name: 「全部」, everyone / here (also typed
+    full-width), or one that starts with the owner's own name (「@JJ幫我記」)."""
+    f = _fold(token)
+    return token == ALL or f in ("everyone", "here", _fold(ALL)) or f.startswith("jj")
+
+
+def _view_for_typed(token, m, recipients, local, late=None):
+    """THE ROSTER VIEW to read the owner's typed @ form `m` with (`local`: this computer's names).
+    The cached one, unless a token is this computer's name only by its start or by _fold (a longer
+    or exact name may live on another computer) or is no name here or in the view: then a view
+    read after the message was said is needed, read now if the cached one is older. When it cannot
+    be read, THE LAST VIEW that was read, however old (a round uses none older than 20 minutes):
+    the message is decided with its names and the local ones, the longest, so a local name is not
+    woken for a longer name that view lists on another computer; with the local names alone (None)
+    only when no view was ever read. An old view proves no absence: _say_no_such_name answers
+    nothing from it. Before that, when a local name would be woken on a guess and the read may
+    still succeed (network, 429, 5xx): Unresolved, the message kept and tried again, for at most
+    ROSTER_HOLD seconds from when it was first kept (`late`), never as long as the 5-minute notice.
+    A name in the same message that is exact waits with it. A token that is a local name exactly,
+    alone, needs no roster."""
+    last = None
+    try:
+        view = roster_view()
+        toks = [r for r in recipients if not _not_a_name(r)]
+        guess = any(_typed_target(r, local)[1] in ("prefix", "folded") for r in toks)
+        names = local | set((view or {}).get("names") or {})
+        missing = any(not _typed_target(r, names)[0] for r in toks)
+        said = _msg_time(m["id"])
+        if not (guess or missing) or (view is not None and view["t"] >= said):
+            return view
+        view = roster_view(token, refresh_after=0) if token else None
+        if view is not None and (view.get("fresh") or view["t"] >= said):
+            return view
+        last = roster_view(usable=math.inf)  # no token: the file as it is, nothing asked
+        held = time.time() - float(late.get("t") or 0) if late else 0.0
+        hold = guess and _roster_failure() != "stuck" and held < ROSTER_HOLD
+    except Exception:
+        return last  # whatever goes wrong here: decided with the names there are, never lost
+    if hold:
+        raise Unresolved()
+    return last
+
+
+def _answers_here(cfg, side, view):
+    """Of all computers, the one that answers the owner about his @ names: among the roster notes
+    written in the last 40 minutes, the first by computer name, then side. Every computer reads the
+    same roster, so exactly one answers; none when no note is that recent."""
+    now = time.time()
+    seen = sorted((str(mach), str(sd)) for mach, sd, t in (view or {}).get("seen") or [] if now - float(t) <= 2400)
+    return bool(seen) and seen[0] == (str(cfg.get("machine", "本機")), side)
+
+
+def _say_no_such_name(token, side, cfg, ch, m, recipients, local, view, ctl):
+    """The owner's typed @ form names nobody: tell him once, in that thread. A token that matches no
+    name here or in THE ROSTER VIEW (read after the message was said): 「名冊上沒有」 with the closest
+    one or two names; one that matches names of more than one conversation alike (registered before
+    names were told apart by _fold): which ones, and that nobody was woken. Nothing for what
+    _not_a_name rejects; nothing when the view is not that recent; never 「名冊上沒有」 from an
+    incomplete view (a cut note may hold the name). Answered by one computer (_answers_here) and on
+    it by one side (_claim), and only for a message under 10 minutes old: a computer that answers
+    first by name but was away catches up later, after another one has answered."""
+    if view is None or _msg_time(m["id"]) < time.time() - 600:
+        return
+    if not (view.get("fresh") or float(view["t"]) >= _msg_time(m["id"])):
+        return
+    names = local | set(view["names"])
+    whose = {n: ("roster", e.get("owner"), e.get("label")) for n, e in view["names"].items()}
+    for e in load()["sessions"]:
+        for x in [e.get("label"), *(e.get("aliases") or [])]:
+            if x:
+                whose[x] = ("here", e.get("side"), e.get("session"))
+    folded = {}
+    for n in sorted(names):
+        folded.setdefault(_fold(n), n)
+    lines = []
+    for r in dict.fromkeys(recipients):
+        if _not_a_name(r):
+            continue
+        hits, _ = _typed_target(r, names)
+        if not hits and view.get("incomplete"):
+            continue
+        if not hits:
+            near = [folded[f] for f in difflib.get_close_matches(_fold(r), list(folded), n=2, cutoff=0.6)]
+            lines.append(f"名冊上沒有「{r}」這個名牌。" + (f"最接近的是 {'、'.join('@' + n for n in near)}。" if near else ""))
+        elif len({whose.get(h, h) for h in hits}) > 1:
+            lines.append(f"「{r}」對得上不只一個名牌：{'、'.join('@' + h for h in sorted(hits))}，"
+                         "所以這次沒有叫醒任何人；請照名冊打出完整、大小寫一致的名牌。")
+    if not lines or not _answers_here(cfg, side, view):
+        return
+    key = f"noname-{m['id']}"
+    if not _claim(key):
+        return
+    body = {"content": (f"[{cfg.get('machine', '本機')}-系統]→[JJ]：" + "\n".join(lines))[:1990],
+            "allowed_mentions": {"parse": []}}
+    try:
+        api(token, "POST", f"/channels/{ch}/messages", body)
+    except Exception:
+        if ctl is None:
+            _unclaim(key)
+            return
+        _keep_notice(ctl, ch, body)  # ours to answer: sent on the next poll
+
+
+def _say_nobody_joined(token, cfg, ch, m, ctl):
+    """The owner picked this side's bot in a channel or thread no conversation of this side joined:
+    nobody was woken, so tell him once, there. Once per message across restarts and both waiters
+    (_claim, as for his query commands), and not for a message older than an hour (a computer that
+    was off does not answer a backlog). With the usual system header, so no collector reads the
+    answer as an AI's message for whoever joined."""
+    if _msg_time(m["id"]) < time.time() - 3600:
+        return
+    key = f"botnone-{m['id']}"
+    if not _claim(key):
+        return
+    body = {"content": f"[{cfg.get('machine', '本機')}-系統]→[JJ]：這個串沒有對話加入，所以沒有叫醒任何對話。"
+                       "要叫誰請打 @名牌，或請那個對話加入這個串。", "allowed_mentions": {"parse": []}}
+    try:
+        api(token, "POST", f"/channels/{ch}/messages", body)
+    except Exception:
+        if ctl is None:
+            _unclaim(key)
+            return
+        _keep_notice(ctl, ch, body)  # ours to answer: sent on the next poll
+
+
+def _only_a_start(recipients, known):
+    """THE START OF A NAME, for the owner's typed @ form under an INCOMPLETE roster view (some
+    computer's note says conversations do not fit, or was cut): the tokens that are a conversation
+    of this computer only by their start (the token is longer than the name), with no exact,
+    equal after _fold or longer name among `known` -> {token: [that name, its registry entry]}.
+    Such a token may be a longer name in the part of a note this computer cannot see ("@Codex-研究統籌"
+    when only Codex-研究 is known), so the caller reads it as a name that is not ours: nobody here
+    is woken by it, and the owner is told (_say_only_a_start). With a complete view a name followed
+    directly by text is read as before."""
+    out, entries = {}, None
+    for r in dict.fromkeys(recipients):
+        hits, how = (set(), "") if _not_a_name(r) else _typed_target(r, known)
+        if how != "prefix":
+            continue
+        entries = load()["sessions"] if entries is None else entries
+        e = next((e for e in entries if isinstance(e, dict) and e.get("label")
+                  and hits <= {e["label"], *(e.get("aliases") or ())}), None)
+        if e:
+            out[r] = [sorted(hits)[0], e]
+    return out
+
+
+def _say_only_a_start(token, cfg, ch, m, starts, known, ctl):
+    """Tell the owner, once and where he wrote it, of each token THE START OF A NAME kept from
+    waking a conversation of this computer, and how to call that conversation. It is true of this
+    computer alone, so each computer answers for itself: once per message here (_claim: both sides
+    read the message), and not for a message over 10 minutes old. Nothing about a conversation that
+    another name in the same message does wake. An answer Discord will not take is kept for the
+    next poll; who is woken never depends on it."""
+    if not starts or _msg_time(m["id"]) < time.time() - 600:
+        return
+    main = str(cfg.get("main") or "")
+    lines = [f"「{r}」只對到 @{name} 的開頭，分不出是不是叫它，所以這台沒有叫醒它。"
+             f"要叫它請打「@{name} 」（名牌後面加一個空格）再接內容，或從 @ 選單選它的身分組。"
+             for r, (name, e) in starts.items()
+             if not wakes(m.get("content") or "", None, None, e["label"], str(ch) in channels_for(e, main),
+                          e.get("aliases") or (), known, True)]
+    key = f"start-{m['id']}"
+    if not lines or not _claim(key):
+        return
+    body = {"content": (f"[{cfg.get('machine', '本機')}-系統]→[JJ]：這台讀到的名冊不完整（有對話列不下），"
+                        + "\n".join(lines))[:1990], "allowed_mentions": {"parse": []}}
+    try:
+        api(token, "POST", f"/channels/{ch}/messages", body)
+    except Exception:
+        if ctl is None:
+            _unclaim(key)
+            return
+        _keep_notice(ctl, ch, body)  # ours to answer: sent on the next poll
+
+
 def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl, newest=0, marks=None,
-                    late=None):
+                    late=None, book=None):
     """Decide who one message wakes. Returns True if it counted as activity.
     Raises Unresolved when who it is for depends on a role and the role list will not read: the
     caller keeps the message and tries again (`late` is then what it kept about it). A message
-    is never given to a conversation it may not be for."""
+    is never given to a conversation it may not be for. Raises OSError when an inbox would not be
+    written: poll_once handles the message again, and `book` (its notes, see _give) keeps that from
+    giving or counting anything twice (THE REFUSED WRITE)."""
     if m.get("type", 0) not in (0, 19):  # system notices (thread created, pins, joins)
         return False
     author = str(m.get("author", {}).get("id"))
     if allow and author not in allow:
         return False
-    humans = set(cfg.get("humans") or [])
+    humans = _humans(cfg)
     content = m.get("content") or ""
     if author in humans and _command(content) in CONTROL:
-        _control(token, cfg, ch, m, sessions, ctl, newest)
+        _control(token, cfg, ch, m, sessions, ctl, newest, book)
         return True
     try:
         if handle_command(token, ch, m, side, ctl):
             return True
     except Exception:
         return True
+    is_owner = author in humans
+    if not is_owner:
+        # Enforce subscription before resolving any kind of Agent address or recording a missed message.
+        sessions = [s for s in sessions if ch in subs[s["session"]]]
     sender, recipients = parse_header(content)
     mentioned = set()
     tagged = set()  # roles named like a conversation's tag, picked from Discord's @ menu
@@ -1806,19 +3551,39 @@ def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl
         by_tag = [s for s in sessions if tagged & {s.get("label"), *(s.get("aliases") or ())}]
         if not by_tag and own_bot not in mentioned:
             return True  # a role or a bot that is not ours
-        # A tag role: that conversation, wherever it is. Our bot: its conversations in this channel,
-        # or all of them if none follows it, so a mention always reaches someone.
-        via_bot = ([s for s in sessions if ch in subs[s["session"]]] or sessions) if own_bot in mentioned else []
+        # A name-tag role addresses its conversation. A bot mention wakes only this side's
+        # conversations that joined this channel or thread (the owner's decision of 12-17: every
+        # conversation woken for a thread none of them joined ran a turn for nothing).
+        via_bot = [s for s in sessions if ch in subs[s["session"]]] if own_bot in mentioned else []
+        if not by_tag and not via_bot:
+            if is_owner and not tagged and mentioned == {own_bot}:
+                _say_nobody_joined(token, cfg, ch, m, ctl)  # the bot was all he named
+            return True
         targets = by_tag + [s for s in via_bot if s not in by_tag]
         named = by_tag
     else:
-        known = {x for e in load()["sessions"] for x in [e.get("label"), *(e.get("aliases") or [])] if x}
+        local = {x for e in load()["sessions"] for x in [e.get("label"), *(e.get("aliases") or [])] if x}
+        typed = is_owner and sender is None and bool(recipients)  # his own @ form: longest name, folded
+        view = _view_for_typed(token, m, recipients, local, late) if typed else None
+        known = local | set((view or {}).get("names") or {})
+        # THE START OF A NAME: such a token counts as a name that is not ours
+        starts = _only_a_start(recipients, known) if typed and view and view.get("incomplete") else {}
+        known |= set(starts)
         targets = [s for s in sessions
                    if wakes(content, author, own_bot, s["label"], ch in subs[s["session"]],
-                            s.get("aliases") or (), known)]
-        # written to this conversation by its tag, as opposed to said in a thread it follows
+                            s.get("aliases") or (), known, typed)]
         named = [s for s in targets if recipients is not None
-                 and _named({s["label"], *(s.get("aliases") or ())}, recipients, sender is None, known)]
+                 and _named({s["label"], *(s.get("aliases") or ())}, recipients, sender is None, known,
+                            legacy=not is_owner)]
+        if typed:
+            try:  # a courtesy: whatever goes wrong in it never costs the message its delivery
+                _say_no_such_name(token, side, cfg, ch, m, recipients, local, view, ctl)
+            except Exception:
+                pass
+            try:  # the same: the decision above stands whether or not he can be told
+                _say_only_a_start(token, cfg, ch, m, starts, known, ctl)
+            except Exception:
+                pass
     for s in targets:
         if sender and sender in {s.get("label"), *(s.get("aliases") or ())}:
             continue
@@ -1826,77 +3591,253 @@ def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl
         if isinstance(shown, list) and m["id"] in shown:
             _mark_seen(marks, ch, m["id"])
             continue  # `read` has already shown it this very message: no second wake, not counted
-        if author not in humans:
+        if late is not None and _had_it(marks, ch, m["id"], s["session"]):
+            continue  # kept, and given to this conversation since (an older program fetched it again)
+        done = [s["session"], ch, str(m["id"]), False]
+        if book is not None and done in book["given"]:
+            continue  # THE REFUSED WRITE: an earlier try of this message was done with it; not counted again
+        if not is_owner:
             held_then = late and (late.get("stopped") or s["session"] in (late.get("paused") or ()))
             if held_then and not ctl.get("stop") and s["session"] not in (ctl.get("paused") or {}):
                 # Said while this conversation was stopped or paused, only now known to be for it,
                 # and that is over: what it would have got then, a pointer to read it.
-                deliver(s["session"], {"channel": ch, "main": ch == cfg["main"], "id": m["id"],
-                                       "from": "暫停期間的訊息", "tag": "", "n": 1, "ids": [m["id"]]})
+                _give(book, s["session"], {"channel": ch, "main": ch == cfg["main"], "id": m["id"],
+                                           "from": "暫停期間的訊息", "tag": "", "n": 1, "ids": [m["id"]]}, s.get("reg"))
                 continue
             if not _allow_ai(token, cfg, ctl, s, ch, m):
+                if book is not None:
+                    book["given"].append(done)  # held for it (a stop, a pause): done with it too
                 continue
-        deliver(s["session"], {"channel": ch, "main": ch == cfg["main"], "id": m["id"],
-                               "from": m.get("author", {}).get("username", "?"),
-                               "tag": sender or "", "human": author in humans})
-        _mark_queued(marks, ch, m["id"], s["session"], alert=author in humans or s in named)
+        try:
+            _give(book, s["session"], {"channel": ch, "main": ch == cfg["main"], "id": m["id"],
+                                       "from": m.get("author", {}).get("username", "?"),
+                                       "tag": sender or "", "human": is_owner}, s.get("reg"))
+        except OSError:
+            # Not woken after all: the wake _allow_ai has just counted for it is taken back, so a
+            # message handled again does not use up its budget once a try.
+            counted = (ctl.get("wakes") or {}).get(s["session"])
+            if not is_owner and isinstance(counted, list) and _msg_time(m["id"]) in counted:
+                counted.remove(_msg_time(m["id"]))
+            raise
+        _mark_queued(marks, ch, m["id"], s["session"], alert=is_owner or s in named)
     return True
+
+
+def _kept_form(m):
+    """What is kept of a message to be judged again later: the original as Discord gave it (a slash
+    command's answer with its Bot author and the user who invoked it), never a judgement made of it."""
+    raw = m.get("_raw") or m
+    author = raw.get("author") or {}
+    out = {"id": raw["id"], "type": raw.get("type", 0), "content": raw.get("content") or "",
+           "author": {"id": str(author.get("id")), "username": author.get("username", "?")},
+           "mention_roles": [str(r) for r in (raw.get("mention_roles") or [])]}
+    meta = raw.get("interaction_metadata") or raw.get("interaction")
+    if isinstance(meta, dict):
+        user = meta.get("user") or {}
+        out["interaction_metadata"] = {"user": {"id": str(user.get("id") or ""),
+                                                "username": user.get("username") or ""}}
+    return out
+
+
+# The kept queue is in control-<side>.json, which older cores (1.9.10, 2.0.x) read and write back
+# whole (a key they do not know stays as it was). Never change what a field there means:
+# "unresolved" stays exactly as 1.9.10 keeps and reads it, the author already judged, delivered as it
+# stands by whichever program collects; so only what no relay Bot judged goes there (an AI's own, the
+# owner's typed). A slash command's answer kept as Discord gave it, and an older entry whose source
+# is not known, go under KEPT, which no older core reads: they wait for a collector of this build.
+# Data with a new meaning goes under a new key, never into an old one (tests/test_relay_round.py
+# runs a 1.9.10 round over it).
+KEPT = "kept_raw"
+
+
+def _kept_ids(ctl):
+    return {str(e["m"]["id"]) for key in ("unresolved", KEPT) for e in ctl.get(key) or []}
 
 
 def _keep_unresolved(ctl, ch, m, owner):
     """Remember a message whose recipients depend on a role we cannot look up just now. Kept with
     what was stopped or paused when it was said, so that handling it late changes nothing about
-    that. The owner's own are kept for the full two days however many there are; of an AI's only
-    the newest 50."""
-    kept = ctl.setdefault("unresolved", [])
-    if any(e["m"]["id"] == m["id"] for e in kept):
+    that. A relay Bot's answer is kept as the original (KEPT): whose it is gets judged again when it
+    is handled. The owner's own are kept for the full two days however many there are; of an AI's
+    only the newest 50."""
+    if str(m["id"]) in _kept_ids(ctl):
         return
-    author = m.get("author", {})
-    kept.append({"ch": ch, "t": time.time(), "owner": bool(owner), "stopped": bool(ctl.get("stop")),
-                 "paused": sorted(ctl.get("paused") or {}),
-                 "m": {"id": m["id"], "type": 0, "content": m.get("content") or "",
-                       "author": {"id": str(author.get("id")), "username": author.get("username", "?")},
-                       "mention_roles": [str(r) for r in (m.get("mention_roles") or [])]}})
+    entry = {"ch": ch, "t": time.time(), "owner": bool(owner), "stopped": bool(ctl.get("stop")),
+             "paused": sorted(ctl.get("paused") or {})}
+    if m.get("_raw") is not None:
+        kept = ctl.setdefault(KEPT, [])
+        entry["m"] = _kept_form(m)
+    else:  # as 1.9.10 keeps it; "as_given": its author is the one Discord gave, nothing turned
+        kept = ctl.setdefault("unresolved", [])
+        author = m.get("author", {})
+        entry.update(as_given=True, m={"id": m["id"], "type": 0, "content": m.get("content") or "",
+                                       "author": {"id": str(author.get("id")),
+                                                  "username": author.get("username", "?")},
+                                       "mention_roles": [str(r) for r in (m.get("mention_roles") or [])]})
+    kept.append(entry)
     for e in [e for e in kept if not e.get("owner")][:-50]:
         kept.remove(e)
 
 
-def _retry_unresolved(token, side, cfg, ctl, own_bot, allow, sessions, subs, marks):
-    """Try the kept messages again. One that still cannot be told is never guessed to anyone: the
-    owner hears about his own once (after UNRESOLVED_TELL seconds, in the thread it is in), and
-    it stays for two days."""
-    kept = ctl.get("unresolved") or []
-    if not kept:
+def _take_over_kept(ctl, humans):
+    """At the start of a round of this build: every "unresolved" entry with a human author this
+    build did not keep itself (an older program kept it after turning a relay answer into the owner,
+    or it is the owner's own: the entry cannot tell) moves to KEPT, to be read back from Discord
+    before it counts; one kept as the original by 2.0.2 build 2 moves as it is; one already in KEPT
+    (kept twice over a handover) is dropped from "unresolved", handled once. True when anything moved."""
+    old, new = ctl.get("unresolved") or [], ctl.get(KEPT) or []
+    have = {str(e["m"]["id"]): e for e in new}
+    stay = []
+    for e in old:
+        mid = str(e["m"]["id"])
+        if mid in have:
+            have[mid]["told"] = bool(have[mid].get("told") or e.get("told"))
+        elif _unsure(e, humans):
+            moved = {k: v for k, v in e.items() if k != "raw"}
+            moved["reread"] = not e.get("raw")
+            new.append(moved)
+            have[mid] = moved
+        else:
+            stay.append(e)
+    if len(stay) == len(old):
         return False
-    humans = {str(h) for h in (cfg.get("humans") or [])}
-    left, activity, now = [], False, time.time()
-    for e in kept:
-        m, ch, age = e["m"], e["ch"], now - float(e.get("t", 0))
+    if stay:
+        ctl["unresolved"] = stay
+    else:
+        ctl.pop("unresolved", None)
+    ctl[KEPT] = new
+    return True
+
+
+def _unsure(e, humans):
+    """An "unresolved" entry an older program would deliver as the owner's, of a source not known:
+    kept as the original by 2.0.2 build 2, or a human author this build did not keep itself."""
+    return bool(e.get("raw") or (str(e["m"].get("author", {}).get("id")) in humans and not e.get("as_given")))
+
+
+def _unconfirmed(ctl, humans):
+    return [e for e in ctl.get("unresolved") or [] if _unsure(e, humans)]
+
+
+def settle_kept(side, move=True):
+    """Setup, after relay Bots were taken out, for a side nobody collects for just now: what a round of
+    this build does first (_take_over_kept), done in poller-<side>.lock itself (the lock every round
+    writes control-<side>.json in), so an older program taking the lock later finds no entry of
+    unconfirmed source to deliver as the owner's. "busy": someone holds the lock (its round report
+    tells); "done": moved and written, or nothing to move. A control file that is not there is never
+    made. With move False (only older collectors will read this queue): "unsure" when it holds such
+    entries, nothing written. Raises when the file cannot be read or written."""
+    check_format()
+    path = STATE / f"control-{side}.json"
+    if not path.exists():
+        return "done"  # no queue (a removal deleted it, or this side never collected): nothing to make
+    lock = try_lock(STATE / f"poller-{side}.lock")
+    if lock is None:
+        return "busy"
+    try:
+        try:
+            ctl = json.loads(path.read_bytes().decode("utf-8-sig"))
+        except FileNotFoundError:
+            return "done"
+        if not isinstance(ctl, dict):
+            raise ValueError(f"control-{side}.json is not an object")
+        humans = _humans(config())
+        if not move:
+            return "unsure" if _unconfirmed(ctl, humans) else "done"
+        if _take_over_kept(ctl, humans):
+            write_json(path, ctl)
+        return "done"
+    finally:
+        lock.close()
+
+
+def _retry_unresolved(token, side, cfg, ctl, own_bot, allow, sessions, subs, marks, clocks=None, since=None):
+    """Try the kept messages again, in the order they were said. One that still cannot be told is
+    never guessed to anyone: the owner hears about his own once (after UNRESOLVED_TELL seconds, in
+    the thread it is in), and it stays for two days. `clocks`: the round's {conversation: when its
+    inbox first refused} (THE REFUSED WRITE). `since`: the round's {conversation: when it registered}
+    (poll_once): a kept message is judged with the conversations registered when it was written,
+    as every other message is, so one that registered while it was kept gets no line, no mark, no
+    count and no alert for it."""
+    entries = sorted(((key, e) for key in ("unresolved", KEPT) for e in ctl.get(key) or []),
+                     key=lambda ke: int(ke[1]["m"]["id"]))
+    if not entries:
+        return False
+    humans = _humans(cfg)
+    left, activity, now = {"unresolved": [], KEPT: []}, False, time.time()
+    for key, e in entries:
+        ch, age = e["ch"], now - float(e.get("t", 0))
         if age > 2 * 86400:
             continue
         try:
-            activity |= bool(_handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl, 0,
-                                             marks, late=e))
+            m = _judge_kept(token, cfg, e) if key == KEPT else e["m"]
+        except Exception:  # where it came from cannot be read just now: kept, tried again next round
+            left[key].append(e)
+            continue
+        if m is None:
+            continue  # not the owner's (a relay taken back since), or not there any more: let go
+        book = {"given": [k for k in e.get("given") or [] if isinstance(k, list) and len(k) == 4],
+                "since": clocks if clocks is not None else {}, "inbox": None}
+        try:
+            there = [s for s in sessions if _msg_time(m["id"]) >= (since or {}).get(s["session"], 0)]
+            activity |= bool(_handle_message(token, side, cfg, ch, m, own_bot, allow, there, subs, ctl, 0,
+                                             marks, late=e, book=book))
         except Unresolved:
             if age >= UNRESOLVED_TELL and not e.get("told") and m["author"]["id"] in humans:
                 e["told"] = True
                 when = time.strftime("%H:%M", time.localtime(_msg_time(m["id"])))
+                # kept for a role (picked from the @ menu), or for a typed name only the roster tells
                 _notice(token, cfg, ctl, ch, f"unresolved-{m['id']}",
                         f"{cfg.get('machine', '這台')} 讀不到伺服器的身分組名單，你 {when} 用 @ 選單點名的那一則，"
                         "還判斷不出是不是給這台的對話，所以還沒送出去。名單讀得到就會補送；"
-                        "要馬上送到，請改用打字的 @名牌 重發。")
-            left.append(e)
+                        "要馬上送到，請改用打字的 @名牌 重發。" if m.get("mention_roles") else
+                        f"{cfg.get('machine', '這台')} 讀不到名冊串，你 {when} 打的 @名字 可能是別台更長的名牌，"
+                        "還判斷不出是給誰，所以還沒送出去。名冊讀得到就會補送；"
+                        "要馬上送到，請打完整的名牌，後面空一格再寫內容。")
+            left[key].append(e)
+        except OSError:
+            # THE REFUSED WRITE: an inbox would not be written. Kept on with what was written for it
+            # so far and tried again next round, while that inbox has not refused for REFUSED_FOR
+            # seconds; after that let go, as before.
+            who = book["inbox"] or ch
+            first = book["since"][who] = min(float(book["since"].get(who, now)), now)
+            if now - first <= REFUSED_FOR:
+                e["given"] = book["given"]
+                left[key].append(e)
         except Exception:
             pass  # cannot be handled at all: let go rather than kept for ever
-    if left:
-        ctl["unresolved"] = left
-    else:
-        ctl.pop("unresolved", None)
+    for key, kept in left.items():
+        if kept:
+            ctl[key] = kept
+        else:
+            ctl.pop(key, None)
     return activity
 
 
-def _control(token, cfg, ch, m, sessions, ctl, newest=0):
-    """JJ's !停 / !繼續. The newest one wins, whichever order the two sides get to them in."""
+def _judge_kept(token, cfg, e):
+    """A KEPT message as it counts now: its original judged again with this round's relay Bots (a
+    relay answer kept before its Bot was taken back is no longer the owner's). One moved there from
+    an older program's entry ("reread") is read back from Discord by its channel and id first.
+    Raises when that read fails just now (kept for later); None when Discord says it does not exist
+    (_not_there) or it no longer counts."""
+    if e.get("reread"):
+        try:
+            got = api(token, "GET", f"/channels/{e['ch']}/messages/{e['m']['id']}")
+        except Exception as exc:
+            if not isinstance(exc, RateLimited) and _not_there(exc):
+                return None
+            raise
+        e["m"] = _kept_form(got)  # read once: kept as the original from now on
+        e.pop("reread", None)
+    return _as_owner(e["m"], cfg)
+
+
+def _control(token, cfg, ch, m, sessions, ctl, newest=0, book=None):
+    """JJ's !停 / !繼續. The newest one wins, whichever order the two sides get to them in, and
+    only the one in force once this has handled it is announced.
+    When an inbox will not be written the OSError goes up, and poll_once, which then handles this
+    message again, puts the switch back first (THE REFUSED WRITE): each pointer is handed out once
+    (its slot goes as it is written), and so is the owner's line (`book`, see _give)."""
     text = _command(m.get("content"))
     if int(m["id"]) > int(ctl.get("cmd") or 0):
         ctl["cmd"], ctl["stop"] = m["id"], text == "!停"
@@ -1904,17 +3845,27 @@ def _control(token, cfg, ch, m, sessions, ctl, newest=0):
             paused, missed = ctl.get("paused") or {}, ctl.get("missed") or {}
             for s in sessions:
                 sid = s["session"]
-                if sid not in paused and sid not in missed:
+                # Only hand back a pointer to the same registration while it still follows the thread.
+                pointers = inbox_gate(sid, [
+                    {"channel": mch, "main": mch == cfg["main"], "from": "暫停期間的訊息", "tag": "",
+                     "id": info["id"], "n": info.get("n", 1), "ids": info.get("ids") or [info["id"]],
+                     "resume_id": m["id"], **({"reg": info["reg"]} if info.get("reg") else {})}
+                    for mch, info in (missed.get(sid) or {}).items()], {"sessions": sessions})
+                # an earlier try of this message wrote its pointers and not yet the owner's line
+                owed = book is not None and any(k[0] == sid and k[3] for k in book["given"])
+                if sid not in paused and not pointers and not owed:
                     continue
-                for mch, info in (missed.get(sid) or {}).items():  # one pointer per thread it missed
-                    deliver(sid, {"channel": mch, "main": mch == cfg["main"], "id": info["id"],
-                                  "from": "暫停期間的訊息", "tag": "", "n": info.get("n", 1),
-                                  "ids": info.get("ids") or [info["id"]], "resume_id": m["id"]})
-                deliver(sid, {"channel": ch, "main": ch == cfg["main"], "id": m["id"], "from": "JJ", "tag": "",
-                              "human": True})
+                for p in pointers:
+                    _give(book, sid, p, s.get("reg"))
+                    if isinstance(missed.get(sid), dict):
+                        missed[sid].pop(p["channel"], None)  # handed over: not once more by another try
+                _give(book, sid, {"channel": ch, "main": ch == cfg["main"], "id": m["id"], "from": "JJ", "tag": "",
+                                  "human": True}, s.get("reg"))
             ctl["paused"], ctl["missed"], ctl["wakes"], ctl["warned"] = {}, {}, {}, {}  # a fresh budget
     if int(m["id"]) < newest:
         return  # JJ has switched again since: only his newest switch is announced
+    if int(ctl.get("cmd") or 0) != int(m["id"]):
+        return  # a newer switch of his is in force (this one came round late): it changed nothing, it says nothing
     if _msg_time(m["id"]) < time.time() - 3600 or not _claim(f"ctl-{m['id']}"):
         return  # replayed after a break, or the other side already said it
     body = ("已暫停：這台不再用 AI 的訊息叫醒任何對話，你自己的訊息照常會叫醒。正在跑的那一輪會跑完。打 !繼續 恢復。"
@@ -1934,7 +3885,14 @@ def _allow_ai(token, cfg, ctl, s, ch, m):
     sid, mid = s["session"], m["id"]
 
     def missed():
-        slot = ctl.setdefault("missed", {}).setdefault(sid, {}).setdefault(ch, {"id": mid, "n": 0})
+        # Held for the registration it has now (THE INBOX GATE: !繼續 hands it to that one only). A
+        # slot holding for an earlier registration of this conversation (it left and came back on
+        # this thread) starts over: what it held is never handed to this one.
+        reg = s.get("reg") or None
+        held = ctl.setdefault("missed", {}).setdefault(sid, {})
+        slot = held.get(ch)
+        if not isinstance(slot, dict) or (slot.get("reg") or None) != reg:
+            slot = held[ch] = {"id": mid, "n": 0, **({"reg": reg} if reg else {})}
         slot["id"], slot["n"] = mid, slot["n"] + 1
         slot["ids"] = (slot.get("ids") or []) + [mid]  # which ones exactly, so reading them clears the pointer
         slot["ids"] = slot["ids"][-200:]
@@ -2134,12 +4092,31 @@ def _unread_alerts(token, cfg, marks, sessions):
     if after <= 0:
         return
     now = time.time()
-    labels = {s["session"]: s["label"] for s in sessions}
+    # THE FOLLOW: a conversation that went on to a newer id while this round ran is not judged under
+    # the old one, where nothing of it waits or works any more (the next round has it under the new)
+    same = _same_conversation()
+    labels = {s["session"]: s["label"] for s in sessions
+              if (same.get(s["session"]) or [s["session"]])[0] == s["session"]}
+    try:
+        registry = registry_now()
+    except OSError:
+        registry = None  # cannot tell what is undeliverable now: judged as before
+    given = {}  # conversation -> {(channel, id): what was queued for it or told to it}
     oldest = {}  # (conversation, channel) -> [its oldest unread message, when that was queued, how many]
     for mid, e in marks.items():
-        for sid in e.get("alert") or []:
+        for sid in list(e.get("alert") or []):
             if sid not in labels or sid not in (e.get("waiting") or []):
                 continue
+            if registry is not None:
+                if sid not in given:
+                    given[sid] = _given_items(sid)
+                it = given[sid].get((str(e.get("ch")), str(mid)))
+                if it is not None and it.get("human") is not True and not inbox_gate(sid, [it], registry):
+                    # THE INBOX GATE would not give it to this conversation now: no alert for now.
+                    # Nothing is changed here (it may join that thread again and be given it); its
+                    # ⏳ comes off only when the gate really drops it at hand-over. The owner's own
+                    # messages are alerted as before.
+                    continue
             slot = oldest.setdefault((sid, e["ch"]), [mid, float(e.get("t", now)), 0])
             slot[2] += 1
             if int(mid) < int(slot[0]):
@@ -2206,10 +4183,25 @@ def _notice_parts(items):
     return "；".join(parts)
 
 
+def _tool_command():
+    """How to run this program as typed, (command, quoted): the Python that runs this hook (a PC may
+    have no `python` but the one the plugin downloaded; pythonw prints nothing, so its python.exe)
+    and this file, with forward slashes, which Git Bash and PowerShell both take. A path with a
+    space is quoted: Git Bash runs that as it stands, PowerShell needs `& ` before it."""
+    exe = Path(sys.executable or "python")
+    if exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").is_file():
+        exe = exe.with_name("python.exe")
+    paths = [exe.as_posix() if sys.executable else "python", Path(__file__).as_posix()]
+    if any(" " in p for p in paths):
+        return " ".join(f'"{p}"' for p in paths), True
+    return " ".join(paths), False
+
+
 def summary(items, busy=False):
-    tool = f"python {Path(__file__).as_posix()}"
+    tool, quoted = _tool_command()
     how = (f"讀：`{tool} read --thread <上面的編號>`；回覆：`{tool} send \"內容\" --to <名牌> --thread <編號>`。"
-           "Discord 上的人看不到這個對話，要讓對方知道的都要送出去。")
+           + ("（在 PowerShell 裡要在最前面加 `& `。）" if quoted else "")
+           + "Discord 上的人看不到這個對話，要讓對方知道的都要送出去。")
     if busy:  # given between two steps of a turn that is still running
         return ("[Discord 收件] 你工作到一半，收到給你的訊息：" + _notice_parts(items) + "。"
                 "擁有者本人的：現在就讀，照他的話調整手上的工作。AI 的：先記著，手上這一段做完再讀，不用為它中斷；"
@@ -2220,23 +4212,36 @@ def summary(items, busy=False):
 
 def cmd_wait(args):
     event = read_event()
+    if event.get("agent_id"):
+        # A helper working inside the conversation: its event never moves a registration (THE FOLLOW)
+        # and the mail is not for it, as in cmd_check. No hook sends one here today: a guard.
+        return 0
     side = args.side or "claude"
     sid = str(event.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID") or "")
-    if not sid or not find(side, sid):
+    if not sid or not _follow(side, sid):  # THE FOLLOW: its entry comes along when its id has changed
         return 0  # not in the roster: never waits
     token = uuid.uuid4().hex
     owner = STATE / "waiters" / f"{sid}.json"
     started = time.time()
-    write_json(owner, {"token": token, "pid": os.getpid(), "started": started})
+    # Which program it runs: a waiter started before the shared programs were replaced runs the old
+    # ones to its end, and setup asks for a new one when it needs what the new ones write.
+    write_json(owner, {"token": token, "pid": os.getpid(), "started": started, "files": _running_files(),
+                       "core": loaded_core()})
     host = Host()
-    lock, next_try, next_poll, next_remind = None, 0.0, 0.0, 0.0
+    lock, next_try, next_poll, next_remind, next_look = None, 0.0, 0.0, 0.0, time.time() + 10
     deadline = time.time() + args.lifetime
     remind = getattr(args, "remind", side == "claude")  # Codex keeps its own record of what it was told
     try:
         while time.time() < deadline:
           try:
+            # THE FOLLOW: once the conversation went on to a newer id its note is carried there, so
+            # the waiter of the old id ends here (looked at on the registry too, should the note be held)
             if read_json(owner, {}).get("token") != token or not host.alive():
                 return 0
+            if time.time() >= next_look:
+                next_look = time.time() + 10
+                if _followed_from(sid, load()) is not None:
+                    return 0
             if remind and time.time() >= next_remind:
                 # The turn is over and something it was told about is still unread: say it once
                 # more. Not from a waiter that outlived its turn: if the conversation has worked
@@ -2249,17 +4254,23 @@ def cmd_wait(args):
             if items:
                 if remind:
                     _note_notified(sid, items)
-                sys.stderr.write(summary(items))
+                try:
+                    _note_woke(sid, items, started)
+                except (OSError, ValueError, TypeError):
+                    pass  # only a record: the wake itself goes on
+                sys.stderr.write(summary(items) + _followed_line(side, sid))
                 return WAKE
             now = time.time()
             if now >= next_try:
                 next_try = now + 5
                 if receiver_alive(side):  # the always-on collector fills the inboxes: only watch ours
                     if lock is not None:
-                        lock.close()
+                        _let_go(side, lock)
                         lock = None
                 elif lock is None:
                     lock = try_lock(STATE / f"poller-{side}.lock")
+                    if lock is not None:
+                        _note_poller(side)
             if lock is not None and now >= next_poll:
                 try:
                     poll_once(side)
@@ -2275,7 +4286,7 @@ def cmd_wait(args):
         return 0
     finally:
         if lock is not None:
-            lock.close()
+            _let_go(side, lock)
 
 
 # ---------------------------------------------------------------- always-on collector
@@ -2312,6 +4323,44 @@ def poke(side):
         pass
 
 
+PLUGIN_CHECK_EVERY = 600.0
+_STARTED = time.time()  # when this program started
+
+
+def side_removed(side):
+    """Plugins only: this side was taken off this computer (plugin_life.py uninstall writes the note
+    last) after this program started. Looked at on every round, so an always-on program ends within
+    seconds, not at its next plugin check; one started later is not touched by an old note."""
+    note = read_json(STATE / f"removed-{side}.json", {})
+    try:
+        return isinstance(note, dict) and float(note.get("when") or 0) > _STARTED
+    except (TypeError, ValueError):
+        return False
+
+
+def plugin_check(side, say=None):
+    """Plugins only. The always-on programs ask plugin_life.py, which the plugins put next to this
+    file, whether this side's plugin is still in its app: "run" goes on; "stop" (turned off) and
+    "removed" (seen gone twice, ten minutes apart) end the program, and for "removed" a cleaner is
+    started first, which waits for it to end. Whatever cannot be told goes on."""
+    life = ROOT / "plugin_life.py"
+    if not life.is_file():
+        return "run"
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ai_room_plugin_life", life)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        verdict = mod.resident_check(side)
+        if verdict == "removed":
+            mod.start_cleanup(side, os.getpid())
+        return verdict if verdict in ("stop", "removed") else "run"
+    except Exception as exc:
+        if say is not None:
+            say(f"plugin check for {side}: {type(exc).__name__}: {str(exc)[:120]}")
+        return "run"
+
+
 def serve(side, standby=False, stop=None, log=None, on_start=None):
     """Collect mail for every conversation of this side, whether or not any of them is idle.
     Without this, mail is only collected by an idle conversation's waiter, so when all of them are
@@ -2326,9 +4375,20 @@ def serve(side, standby=False, stop=None, log=None, on_start=None):
             pass  # a log that cannot be written must not stop the collecting
 
     alive, lock, next_poll, tries, seen, last = None, None, 0.0, 0, [time.time()], 0.0
+    next_check = 0.0
     try:
         while not (stop is not None and stop.is_set()):
             try:
+                if side_removed(side):
+                    say(f"{side} was taken off this computer: this program ends")
+                    os._exit(0)
+                if time.time() >= next_check:  # also while standing by: the whole program ends
+                    next_check = time.time() + PLUGIN_CHECK_EVERY
+                    verdict = plugin_check(side, say)
+                    if verdict != "run":
+                        say(f"{side} plugin {'turned off' if verdict == 'stop' else 'removed from its app'}: "
+                            "this program ends")
+                        os._exit(0)
                 if alive is None:
                     alive = try_lock(STATE / f"receiver-{side}.lock")
                     if alive is None:
@@ -2351,6 +4411,7 @@ def serve(side, standby=False, stop=None, log=None, on_start=None):
                     if lock is None:  # a waiter still collects (it lets go within seconds of seeing us)
                         time.sleep(2.0)
                         continue
+                    _note_poller(side, say)
                 now = time.time()
                 if now >= next_poll or (now - last >= 2.0 and _poked(side, seen)):
                     _poked(side, seen)  # this round answers every request made before it
@@ -2368,9 +4429,69 @@ def serve(side, standby=False, stop=None, log=None, on_start=None):
                 time.sleep(5.0)  # never die silently: this is what keeps mail arriving
         return 0
     finally:
-        for f in (lock, alive):
-            if f is not None:
-                f.close()
+        if lock is not None:
+            _let_go(side, lock)
+        if alive is not None:
+            alive.close()
+
+
+def _running_files():
+    """{name: sha256} of the program files this process was started with (this one and the one it
+    was started as), read now: soon after the start, so what it runs. Empty when they cannot be read."""
+    files = {}
+    for path in {Path(__file__).resolve(), Path(sys.argv[0]).resolve()}:
+        try:
+            if path.suffix == ".py" and path.is_file():
+                with open(path, "rb") as f:
+                    files[path.name] = hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            continue
+    return files
+
+
+def loaded_core():
+    """The core this process loaded: its version and build as they were when it started (the file
+    may have been replaced since; what runs stays what was read)."""
+    return {"version": CORE_VERSION, "build": CORE_BUILD, "file": str(Path(__file__).resolve())}
+
+
+def _note_poller(side, say=None):
+    """Write down, as the one now holding poller-<side>.lock, which core this process runs: setup
+    looks at it after a relay is taken back, to tell whether what collects still runs an older build."""
+    try:
+        write_json(STATE / f"poller-{side}.json", {"pid": os.getpid(), "when": time.time(), "core": loaded_core(),
+                                                  "files": _running_files(), "stamps": INBOX_STAMPS})
+    except Exception as exc:
+        if say is not None:
+            say(f"collector for {side}: could not write which core it runs: {type(exc).__name__}")
+
+
+def _note_relays(side, t, ids):
+    """Add this round's relay read to poller-<side>.json, only while that report is this process's
+    own (written when it took the lock, not let go since). One taken away (a removal deletes it) is
+    not written again: setup then waits for this collector to end."""
+    path = STATE / f"poller-{side}.json"
+    try:
+        note = read_json(path, {})
+        if isinstance(note, dict) and note.get("pid") == os.getpid() and not note.get("released"):
+            note["relay"] = {"t": t, "ids": sorted(set(ids))}
+            write_json(path, note)
+    except Exception:
+        pass  # only a report for setup: the round goes on
+
+
+def _let_go(side, lock):
+    """Let go of poller-<side>.lock, first marking this process's report as no longer the one
+    collecting: a report left behind at a handover is never taken for the new holder's."""
+    try:
+        path = STATE / f"poller-{side}.json"
+        note = read_json(path, {})
+        if isinstance(note, dict) and note.get("pid") == os.getpid():
+            note["released"] = time.time()
+            write_json(path, note)
+    except Exception:
+        pass
+    lock.close()
 
 
 def _note_running(side, say=None):
@@ -2378,26 +4499,39 @@ def _note_running(side, say=None):
     program already running, so the installer compares these with the installed ones and says when
     it has to be started again."""
     try:  # only a note for the installer: nothing here may keep the collector from starting
-        files = {}
-        for path in {Path(__file__).resolve(), Path(sys.argv[0]).resolve()}:
-            if path.suffix == ".py" and path.is_file():
-                with open(path, "rb") as f:
-                    files[path.name] = hashlib.sha256(f.read()).hexdigest()
-        write_json(STATE / f"receiver-{side}.json", {"pid": os.getpid(), "started": time.time(), "files": files})
+        write_json(STATE / f"receiver-{side}.json", {"pid": os.getpid(), "started": time.time(),
+                                                     "files": _running_files(), "core": loaded_core(),
+                                                     "stamps": INBOX_STAMPS})
     except Exception as exc:
         if say is not None:
             say(f"collector for {side}: could not write which files it runs: {type(exc).__name__}")
 
 
 def collector_log(side):
-    """Where a collector started on its own says what happened to it (it has no window)."""
+    """Where a collector started on its own says what happened to it (it has no window). Once its
+    side was taken off this computer (side_removed: the removal's last write) it only adds to a log
+    that is still there: it never makes state/ or its log again, after the removal and the last tidy
+    (plugin_life.py) took them. Seen once, for good: the last tidy takes the removal's note too."""
+    removed = []
+
     def log(text):
         p = STATE / f"collector-{side}.log"
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if p.exists() and p.stat().st_size > 200_000:
-            p.replace(p.with_suffix(".log.1"))
-        with open(p, "a", encoding="utf-8") as f:
-            f.write(time.strftime("%m-%d %H:%M:%S ") + text + "\n")
+        line = time.strftime("%m-%d %H:%M:%S ") + text + "\n"
+        if removed or side_removed(side):
+            removed[:] = [True]
+            try:  # no O_CREAT: a log or a folder that is gone stays gone
+                fd = os.open(p, os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0))
+            except OSError:
+                fd = None
+            if fd is not None:
+                with open(fd, "a", encoding="utf-8") as f:
+                    f.write(line)
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if p.exists() and p.stat().st_size > 200_000:
+                p.replace(p.with_suffix(".log.1"))
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(line)
         if sys.stderr is not None:
             sys.stderr.write(text + "\n")
     return log
@@ -2527,16 +4661,18 @@ class Gateway:
             pass
 
 
-def _presence_session(token, stop, activity, say, connect=Gateway):
+def _presence_session(token, stop, activity, say, connect=Gateway, yield_to_helper=None):
     """One gateway connection that asks for no events (intents 0): the bot is shown online while
     it lasts, and nothing said in the server reaches this program."""
     gw = connect()
     try:
-        gw.sock.settimeout(60)
+        gw.sock.settimeout(5 if yield_to_helper else 60)
         hello = gw.recv()
         if not isinstance(hello, dict) or hello.get("op") != 10:
             raise ConnectionError("gateway did not say hello")
         beat = hello["d"]["heartbeat_interval"] / 1000.0
+        if yield_to_helper and yield_to_helper():
+            return
         gw.send({"op": 2, "d": {
             "token": token, "intents": 0,
             "properties": {"os": "windows", "browser": "ai-room", "device": "ai-room"},
@@ -2545,6 +4681,8 @@ def _presence_session(token, stop, activity, say, connect=Gateway):
         gw.sock.settimeout(5)
         seq, acked, next_beat = None, True, time.time() + beat * 0.5
         while not (stop is not None and stop.is_set()):
+            if yield_to_helper and yield_to_helper():
+                return
             if time.time() >= next_beat:
                 if not acked:
                     raise ConnectionError("heartbeat not acknowledged")
@@ -2568,6 +4706,24 @@ def _presence_session(token, stop, activity, say, connect=Gateway):
         gw.close()
 
 
+def _codex_gateway_reserved():
+    """Read the current choice on every hand-off. Do not identify on an unreadable config."""
+    cfg = read_json(CONFIG, None)
+    return not isinstance(cfg, dict) or cfg.get("manage_roles") == "codex" or cfg.get("presence") is False
+
+
+def _codex_presence(stop, activity, say):
+    # The manager takes the same lock before opening its socket. Hold it through close(), including
+    # the race between reading the setting and receiving HELLO. No interaction with the poller lock.
+    if _codex_gateway_reserved() or not STATE.is_dir() or side_gone("codex"):
+        return
+    lock = try_lock(STATE / "gateway-codex.lock")
+    if lock is not None:
+        with lock:
+            if not _codex_gateway_reserved():
+                _presence_session(token_for("codex"), stop, activity, say, yield_to_helper=_codex_gateway_reserved)
+
+
 def presence(side, stop=None, log=None, activity="#ai-room 收件中"):
     """Keep this side's bot shown as online for as long as this collector lives, so that online
     means: this computer's collector for this side is running and mail to it is being picked up.
@@ -2585,6 +4741,15 @@ def presence(side, stop=None, log=None, activity="#ai-room 收件中"):
     while not (stop is not None and stop.is_set()):
         started = time.time()
         try:
+            if side == "codex" and os.name == "nt":
+                _codex_presence(stop, activity, say)
+                # A normal return is a hand-off, not a failed connection. Watch for a move back.
+                wait = 5.0
+                if stop is not None:
+                    stop.wait(wait)
+                else:
+                    time.sleep(wait)
+                continue
             _presence_session(token_for(side), stop, activity, say)
         except Exception as exc:
             say(f"connection ended: {type(exc).__name__}: {str(exc)[:120]}")
@@ -2595,8 +4760,41 @@ def presence(side, stop=None, log=None, activity="#ai-room 收件中"):
             time.sleep(wait)
 
 
+def side_gone(side):
+    """Plugins only: a removal of ours took this side off this computer (its note, not setup's
+    restart) and the side is not here again: plugin_life.py's side_state, neither its plugin's
+    install record nor a 1.9.x install. A collector started for it then (B1: once a move named the
+    removed side) ends before it takes a lock or writes a log. Whatever cannot be told: not gone.
+    Gone only when every record it is judged by was read whole and says so: the install record
+    (strict: held or half written raises), the removal record, the 1.9.x installer's record, the
+    registry and the app's settings file; any of them there but not readable now: not gone."""
+    note = read_json(STATE / f"removed-{side}.json", {})
+    life = ROOT / "plugin_life.py"
+    if not (isinstance(note, dict) and note and note.get("restart") is not True and life.is_file()):
+        return False
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ai_room_plugin_life", life)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        rec = mod.record(strict=True)  # cannot be read whole now: raises, not gone
+        if mod.mine_of(rec, side):
+            return False
+        mod.removal_record(side, live=False)  # cannot be read now: raises
+        for path in (mod.LEGACY_RECORD, mod.ROOM / "registry.json"):
+            mod.read_record(path)  # there but not whole JSON (an object): raises
+        settings = mod.APP_HOME[side] / ("settings.json" if side == "claude" else "hooks.json")
+        if os.path.lexists(settings):
+            settings.read_bytes()  # held now: raises
+        return mod.side_state(rec, side) not in ("installed", "legacy")
+    except Exception:
+        return False
+
+
 def cmd_serve(args):
     side = args.side or "claude"
+    if side_gone(side):
+        return 0  # nothing of a removed side runs again: no lock, no log, no state/ made
     log = collector_log(side)
     stop = threading.Event()
 
@@ -2618,12 +4816,17 @@ def cmd_check(args, event=None):
     sid = str(event.get("session_id") or "")
     if not sid or event.get("agent_id"):
         return 0  # a helper working inside the conversation: the mail is not for it
+    side = getattr(args, "side", None) or "claude"
+    _follow(side, sid, patience=2.0)  # THE FOLLOW; this hook has little time
     items = take_inbox(sid) + _unread_notices(sid, REMIND_BUSY)
-    if not items:
+    moved = _followed_line(side, sid).strip()
+    if not items and not moved:
         return 0
-    _note_notified(sid, items)
+    if items:
+        _note_notified(sid, items)
+    said = "\n".join(x for x in (summary(items, busy=True) if items else "", moved) if x)
     print(json.dumps({"hookSpecificOutput": {"hookEventName": event.get("hook_event_name") or "PostToolUse",
-                                             "additionalContext": summary(items, busy=True)}}, ensure_ascii=False))
+                                             "additionalContext": said}}, ensure_ascii=False))
     return 0
 
 

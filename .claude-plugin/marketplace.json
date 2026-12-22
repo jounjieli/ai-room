@@ -1,0 +1,15 @@
+{
+  "name": "ai-room",
+  "owner": {
+    "name": "ai-room"
+  },
+  "description": "Discord AI 討論室：幾台電腦上的 Claude 和 Codex 對話透過私人 Discord 頻道互相交辦和叫醒。",
+  "plugins": [
+    {
+      "name": "discord-ai-room",
+      "source": "./plugins/claude",
+      "description": "讓這台的 Claude 對話透過私人 Discord 頻道，跟別台電腦和 Codex 的對話互相交辦、回報和叫醒。",
+      "version": "2.0.2"
+    }
+  ]
+}

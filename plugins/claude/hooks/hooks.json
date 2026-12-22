@@ -1,0 +1,45 @@
+{
+  "description": "Discord AI 討論室：已登記的對話閒著時等訊息、工作中每個步驟後看收件匣。沒設定好時什麼都不做。",
+  "modules": ["./register.tsx"],
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cmd.exe",
+            "args": ["/d", "/c", "call", "${CLAUDE_PLUGIN_ROOT}\\lib\\hook.cmd", "claude", "wait"],
+            "asyncRewake": true,
+            "timeout": 604800
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cmd.exe",
+            "args": ["/d", "/c", "call", "${CLAUDE_PLUGIN_ROOT}\\lib\\hook.cmd", "claude", "wait"],
+            "asyncRewake": true,
+            "timeout": 604800
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cmd.exe",
+            "args": ["/d", "/c", "call", "${CLAUDE_PLUGIN_ROOT}\\lib\\hook.cmd", "claude", "check"],
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

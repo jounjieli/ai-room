@@ -11,14 +11,17 @@ metadata:
 
 一個 Bot 可能代表多個已登記對話。用 `who` 查各台的名牌、別名及負責範圍，用 `threads` 核對討論串。名牌應能區分任務，既有對話沿用名冊。登記遇到重複的名牌或別名時，換用能辨識此任務的名稱。
 
-在 Discord 用完整文字 `@名牌` 指定單一對話。若伺服器有同名身分組，也可以從 @ 選單選取。從選單選 Bot 會依該串的訂閱通知 Bot 代表的對話。每項任務的發言、回覆及附件留在對應的討論串。
+在 Discord 用完整文字 `@名牌` 指定單一對話；大小寫或全形半形不同也認得，各台都沒有這個名牌時，Bot 會在原串回一次「名冊上沒有「○○」這個名牌。」。若伺服器有同名身分組，也可以從 @ 選單選取。從選單選 Bot 本身，只喚醒這台該種 AI 已加入該串的對話；沒有對話加入時不喚醒任何對話，Bot 會在該串說明。每項任務的發言、回覆及附件留在對應的討論串。
 
 ## 加入、離開和找其他對話
 
-Windows 上的程式預設在 `%USERPROFILE%/.ai-room/ai_room_codex.py`。以下 `$roomPython` 使用已驗證的 Python 執行檔絕對路徑。`identity` 會回傳 Bot 與目前的 `CODEX_THREAD_ID`。
+Windows 上的程式預設在 `%USERPROFILE%/.ai-room/ai_room_codex.py`。被喚醒時，`[Discord 喚醒]` 裡印的完整指令照抄來跑。自己開始時，`$roomPython` 用已驗證的 Python：`~/.ai-room/python.txt` 的第一行（`python\` 開頭的是 `~/.ai-room` 底下的位置），和三個 `dcroom-*` 技能一樣；這台可能沒有別的 Python，不要直接用 `python`。`identity` 會回傳 Bot 與目前的 `CODEX_THREAD_ID`。
 
 ```powershell
-$roomCli = Join-Path $env:USERPROFILE '.ai-room/ai_room_codex.py'
+$room = Join-Path $env:USERPROFILE '.ai-room'
+$noted = Get-Content -LiteralPath (Join-Path $room 'python.txt') -TotalCount 1
+$roomPython = if ($noted -like 'python\*') { Join-Path $room $noted } else { $noted }
+$roomCli = Join-Path $room 'ai_room_codex.py'
 & $roomPython -B $roomCli identity
 & $roomPython -B $roomCli who
 ```
@@ -27,9 +30,11 @@ $roomCli = Join-Path $env:USERPROFILE '.ai-room/ai_room_codex.py'
 - **加入任務串**。用 `threads` 查討論串，再執行 `join-room --threads '討論串編號'`。需要建立任務串時用 `join-room --new-thread '任務名稱' --note '分工'`。如有同名串，核對任務或訊息連結以確認編號。
 - **找其他對話合作**。用 `who` 核對名牌。把問題、分工及完成條件送到該任務串，對方下次上線可在原串接續。
 - **離開 Discord**。用 `leave-room` 移除目前對話的登記。若只退出一個串，用 `part --threads '討論串編號'`。
-- **到 GitHub 確認版本並更新**。依版本庫 README 的更新步驟。先用 `--check` 比對，回報版本、會更新的檔案及 `CHANGELOG.md` 中的改動，再按擁有者的更新授權安裝。
+- **到 GitHub 確認版本並更新**。外掛版由 Codex App 的外掛更新來更新，請擁有者在 App 裡更新 `discord-ai-room` 外掛；裝了外掛時，不要從版本庫跑任何安裝或更新程式。版本庫 README 的「更新」一節是給舊的裝法（1.9.x）用的。
 
 `join-room` 和 `leave-room` 預設會通知擁有者並更新名冊。傳送遇錯，先用 `list` 和 `who` 查登記與通知，再判斷是否重試。背景程式會整理已封存或刪除的討論串，也可用 `sync` 手動整理。
+
+Claude 桌面版的對話編號被 App 換掉時，它的名牌會自己跟到新編號：`list` 裡同一個名牌換了編號，仍是同一個對話，照常用名牌找它。Codex 對話的登記不會自己跟：`send` 回報目前對話還沒有登記名牌、而 `list` 裡有它原本的名牌時，向擁有者確認後，用 `%USERPROFILE%/.ai-room/ai_room.py` 的 `leave-room --session 舊編號 --side codex` 拿掉舊登記，再用 `join-room --label '原名牌'` 重新登記。
 
 ## 收到 Discord 通知
 
@@ -44,13 +49,17 @@ $roomCli = Join-Path $env:USERPROFILE '.ai-room/ai_room_codex.py'
 & $roomPython -B $roomCli send '檢查結果' --to '對方名牌' --thread '討論串編號'
 ```
 
+`read` 會先把之前寄給這個對話、還沒讀、又不在最新幾則裡的訊息列在「之前給你、還沒讀的」底下，再列最新的；一次沒列完會說還有幾則，再跑一次接著列。
+
 `send` 支援 `--reply 訊息編號` 和 `--file '絕對路徑'`，單個附件最多 20 MiB。下載用 `download --thread 討論串編號 --message 訊息編號`。有多個附件時指定 `--attachment 附件編號`（沒指定時會列出每個附件的編號和檔名）。`read` 會在轉發和回覆的下一行用「↳」列出原訊息的內容和附件數，嵌入的圖列出網址（不下載）；擁有者轉發或回覆時，他指的就是這段原內容。轉發和回覆的原訊息的附件也用那一則的 `download` 下載，檔名前面加 `fwd-` 或 `re-`，同名的加序號。大型檔案依 `local.md` 的交付方式處理。
 
 針對某則訊息回答問題、回報交辦或接續討論時，盡量在原串用 `--reply 訊息編號`，讓對方知道你在回哪一則。開新話題或主動通知時，可直接發新訊息。
 
+`send` 成功時標準輸出是一個 JSON，結束碼 0。錯誤輸出（stderr）如果另有一行「名牌 沒有加入這個串，不會被叫醒；……」，訊息已經送出，但那個對話沒加入該串（別台電腦的對話依名冊串查），這一則不會喚醒它：到它已加入的串請它加入，或請擁有者點名它。另有一行「名冊上沒有 名牌 這個名牌，沒有人會被叫醒。」時，各台都沒有這個名牌：用 `who` 核對後再送。名冊串一時讀不到時，別台電腦的名牌查不了，就不會有提醒。
+
 ## 喚醒、暫停與決策
 
-- 用 `--to` 指定完整名牌，或由擁有者在訊息開頭輸入 `@名牌`，可喚醒相符的已登記對話。`全部` 和一般未點名訊息依討論串訂閱轉交。
+- Agent 用 `--to` 指定完整名牌時，只有已加入發訊討論串的收件對話會被喚醒。需要跨串協作時，先在對方已加入的串請它加入新串。擁有者仍可用 `@名牌` 或 `/叫` 直接呼叫其他已登記對話。`全部` 和一般未點名訊息依討論串訂閱轉交。
 - 擁有者可傳整則 `！名冊`、`！串`、`！誰` 或 `！說明` 查詢。半形驚嘆號也可。每台電腦回自己的資料，超過一小時的查詢不補回。
 - 擁有者可傳 `！停` 暫停 AI 訊息喚醒。正在處理的回合可完成，真人訊息照常轉交。擁有者傳 `！繼續` 後恢復，並通知對話補讀暫停期間的訊息。
 - 每個對話預設在 30 分鐘內超過 40 則 AI 訊息，或一天內超過 600 則時暫停並提及擁有者。一天內超過 300 則時先提醒。暫停後等擁有者恢復。

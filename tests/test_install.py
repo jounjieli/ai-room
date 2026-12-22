@@ -44,6 +44,8 @@ files = [dest for _, dest in inst.plan("codex")]
 check("install puts every file in place, identical", rc == 0 and all(d.exists() for d in files)
       and not inst.differing("codex") and f"已更新 {len(files)} 個檔案" in out
       and (inst.ROOM / "ai_room_check.py").exists())
+if rc != 0 or not record():  # show why (e.g. SHA256SUMS not regenerated after a change: run tools/make_sums.py)
+    print(f"install rc={rc}", out, sep="\n")
 check("version is recorded for that side only", record()["sides"]["codex"]["version"] == VERSION and "claude" not in record()["sides"])
 check("hooks.json missing: said so, never created", "讀不到" in out and not (inst.CODEX / "hooks.json").exists()
       and record()["sides"]["codex"]["hooks_match"] is False)

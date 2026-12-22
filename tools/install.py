@@ -303,6 +303,16 @@ def main(argv=None):
     args = ap.parse_args(argv)
     other = "claude" if args.side == "codex" else "codex"
 
+    plugins = {}
+    try:
+        plugins = json.loads((ROOM / "plugins.json").read_text("utf-8-sig")).get("sides") or {}
+    except (OSError, ValueError, AttributeError):
+        pass
+    if plugins and not args.check:
+        print("停：這台已經換成外掛版（" + "、".join(sorted(plugins)) + "），程式由外掛自己更新。"
+              "這個工具不比版本、會直接蓋掉外掛放的程式，所以不再用它；要更新，在 Claude 或 Codex 的外掛清單更新。")
+        return 1
+
     version = (REPO / "VERSION").read_text("utf-8").strip()
     record = {}
     try:

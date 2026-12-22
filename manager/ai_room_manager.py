@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""Always-on helper for the Discord AI room. Runs on ONE computer (JJ's), as that computer's
-Claude-side bot.
+"""Always-on helper for the Discord AI room. Runs on ONE computer, with the Bot of the side config.json
+names ("manage_roles": "claude" or "codex"); one per computer (state/manager.lock).
 
 What it adds:
   * the bot shows as online;
@@ -9,40 +9,60 @@ What it adds:
     /叫 /停 /繼續 say something for him: the answer is an ordinary message in the channel, which
     Discord marks with who invoked the command. Every computer's poller accepts such a message
     as his own when this bot is listed in its config "relay_bots";
-  * mail for this computer's Claude conversations is collected here, all the time (ai_room.serve:
-    the very code an idle conversation's waiter runs, so the rules and limits are the same). A
-    conversation in the middle of a turn then finds its mail at its next step instead of at the
-    end of the turn, and the writer sees ⏳ on his message even when every conversation is busy.
-    The gateway tells this program the moment something is said in the server (not what), so
-    collecting starts within a second or two instead of at the next interval.
+  * the name-tag roles (the core's sync_roles, its record roles-sync.json), by the side it runs on;
+  * on the Claude side, mail for this computer's Claude conversations is collected here, all the
+    time (ai_room.serve: the very code an idle conversation's waiter runs, so the rules and limits
+    are the same). On the Codex side it collects nothing: `ai_room_codex.py serve` collects and wakes
+    the Codex conversations (it also starts this program there). Either way the gateway tells this
+    program the moment something is said in the server (not what), and it tells both sides'
+    collectors to look now, so collecting starts within a second or two instead of at the next interval.
 
 What it never does: register a conversation, or decide anything. The roster and the limits stay
 with each computer (ai_room.py). If this program is not running, slash commands say "the
-application did not respond", idle conversations collect mail themselves as before, and text
-commands like ！名冊 and @ tags keep working.
+application did not respond", the collectors collect as before, and text commands like ！名冊 and
+@ tags keep working. It ends by itself when config.json no longer names its side (turned off, or
+moved to the other side): on the Claude side it first starts the plain collector, so stopping the
+helper never stops either side's collecting.
 
 It holds one outbound gateway connection (no listening port). The token is read the same way the
 poller reads it and is never printed or logged. Only command names are logged, never messages:
-of a message event only the server it belongs to is looked at.
+of a message event only the server it belongs to is looked at. state/manager.json says what it is
+doing (side, process, Bot, last connected, last heartbeat, whether its commands are registered and
+when it last tried; a failed registering is tried again on its own): the status reads it.
 
-    pythonw ai_room_manager.py          run (does nothing if one is already running)
-    python  ai_room_manager.py --check  print what /名冊 would say and exit (no connection)
+    pythonw ai_room_manager.py [--side claude|codex]   run (does nothing if one is already running)
+    python  ai_room_manager.py --check                 print what /名冊 would say and exit (no connection)
 """
+import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 import ai_room as room  # noqa: E402
 
-SIDE = "claude"
+SIDES = ("claude", "codex")
+SIDE = "claude"  # the side it runs on: set by main() from --side and config.json (manage_roles)
 POKE = ("claude", "codex")  # this computer's collectors, told to look now when something is said
 GUILD_MESSAGES = 1 << 9  # that a message was sent in the server; its text needs another intent we do not ask for
-GATEWAY = "wss://gateway.discord.gg/?v=10&encoding=json"
 EPHEMERAL = 64
+LOOK_EVERY = 5.0  # seconds between two looks at whether this side still runs the helper
+PLUGIN_CHECK_EVERY = 600.0  # whether this side's plugin is still in its app (the core's plugin_check)
+ROLES_EVERY = 15.0  # the Codex side: how often the name-tag roles are looked at (the core waits 120 s unforced)
+NOTE_EVERY = 60.0  # the heartbeat note at most this often (state/manager.json)
+LOCK_PATIENCE = 30.0  # a helper of the other side still ending (a move): wait this long for its lock
+REGISTER_PATIENCE = 40.0  # seconds registering may wait in all for Discord's rate limits (a move waits 60 for it)
+REGISTER_RETRY = 15.0  # registering failed: seconds before the first try again, doubled after each failure ...
+REGISTER_RETRY_MAX = 900.0  # ... up to this (a rate limit longer than this is waited out in full)
+# NO WINDOW (plugin_life.py): a program this one starts has a console with no window, in a group of its own
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+APART = (NO_WINDOW | 0x00000200) if os.name == "nt" else 0
 COMMANDS = [
     {"name": "名冊", "description": "所有電腦登記的對話：怎麼叫、在哪些串、那台多久前在線"},
     {"name": "串", "description": "現在開著的討論串，各有誰在裡面"},
@@ -69,6 +89,8 @@ HELP = ("**怎麼叫**\n"
 def log(text):
     try:
         p = room.STATE / "manager.log"
+        if not p.exists() and gone():
+            return  # its side was removed: it never makes state/ or its log again
         p.parent.mkdir(parents=True, exist_ok=True)
         if p.exists() and p.stat().st_size > 500_000:
             p.replace(p.with_suffix(".log.1"))
@@ -191,7 +213,7 @@ def say_who(token, cfg, channel):
     here = [f"- {_tag(w['label'], tags)}（{r['machine']}）" + (f"｜{w['note']}" if w["note"] else "")
             for r in rows for w in r["who"] if str(channel) in w["threads"]]
     return (f"<#{channel}> 裡的對話：\n" + ("\n".join(here) or "（沒有對話參加這裡）")
-            + "\n沒參加的對話，用 @名牌 一樣叫得到。")
+            + "\nAgent 只會叫醒已加入本串的對話。你仍可用 @名牌 或 /叫 直接呼叫其他對話。")
 
 
 def say_waiting(token, cfg):
@@ -236,9 +258,226 @@ def answer(token, cfg, name, channel):
 
 # ---------------------------------------------------------------- slash commands
 
+COMMAND_SERVER_FIELDS = {"id", "application_id", "guild_id", "version", "name_localized", "description_localized"}
+COMMAND_DEFAULTS = {"type": (1,), "default_permission": (True,), "dm_permission": (True,), "nsfw": (False,),
+                    "contexts": (None, [0]), "integration_types": (None, [0])}  # as a guild command has them unset
+
+
+def command_shape(c):
+    """The whole definition of a slash command, as one text: every field Discord keeps for it, at
+    any depth (options, their limits, choices, localizations, ...), except the ones Discord assigns
+    (ids, version) and the ones left at what they are when unset (None, false, empty, and the
+    defaults above). Nothing is picked field by field, so a field not thought of still counts.
+    The plugin's removal step has the same function (plugin_life.command_shape): both judge with
+    it which commands this program made."""
+    def unset(v):
+        return v is None or v is False or v == "" or v == [] or v == {}
+
+    def plain(v):
+        if isinstance(v, dict):
+            v = {k: plain(x) for k, x in v.items() if k not in COMMAND_SERVER_FIELDS}
+            return {k: x for k, x in v.items() if not unset(x)}
+        return [plain(x) for x in v] if isinstance(v, list) else v
+    c = dict(c)
+    for key, defaults in COMMAND_DEFAULTS.items():
+        if key in c:
+            value = c.pop(key)
+            if value not in defaults:
+                c[key] = repr(value)  # kept even when false (default_permission: false is not unset)
+    return json.dumps(plain(c), sort_keys=True, ensure_ascii=False)
+
+
+def _same_command(have, want):
+    """Whether a command Discord already has is this one as defined here."""
+    return command_shape(have) == command_shape(want)
+
+
+def patient(token, method, path, body=None, spent=None):
+    """One Discord call of register(): told to wait (429), it waits Retry-After and tries again,
+    while the waits of this registering (`spent`, seconds) stay within REGISTER_PATIENCE; past it,
+    or once config.json no longer names this side (a move went back), RateLimited is raised as
+    before. Every other error is raised at once."""
+    spent = {"s": 0.0} if spent is None else spent
+    while True:
+        try:
+            return room.api(token, method, path, body)
+        except room.RateLimited as rl:
+            try:
+                wait = max(0.0, float(getattr(rl, "wait", 0) or 0))
+            except (TypeError, ValueError):
+                wait = 5.0
+            named = named_side()
+            if spent["s"] + wait > REGISTER_PATIENCE or (named is not None and named != SIDE):
+                raise
+            log(f"{method} slash commands: Discord says wait {wait:.1f} s")
+            time.sleep(wait)
+            spent["s"] += wait
+
+
+class BadListing(ValueError):
+    """Discord's list of the Bot's commands came back in a shape not understood: nothing is written."""
+
+
+class NotSaved(OSError):
+    """The commands are on Discord but their record (commands-<side>.json) could not be written."""
+
+
+class NotTaken(RuntimeError):
+    """Discord did not take one of this program's commands (no id came back)."""
+
+
+# What register() found or made as this program's own in this run ({name: id}), and the names it left
+# alone (the Bot has a command of that name not made here). An interaction is answered only for a
+# command under one of these ids (whose): going by the name alone would take over a command left alone.
+_OURS = {"ids": {}, "left": set()}
+
+
+def whose(app, guild, name, cid):
+    """Whether the command an interaction names is this program's own. True; False (another's, or
+    not one of this program's names: left unanswered, for whoever made it); None (not known yet:
+    registering has not got to it in this run and no earlier run wrote it down). Told by the id
+    register() took it under in this run, kept in memory, so a record that could not be written
+    takes nothing away; before that, by the record an earlier run wrote for this Bot and server."""
+    name, cid = str(name or ""), str(cid or "")
+    if name not in {c["name"] for c in COMMANDS}:
+        return False
+    mine = _OURS["ids"].get(name)
+    if mine is not None:
+        return bool(cid) and mine == cid
+    if name in _OURS["left"]:
+        return False
+    noted = room.read_json(room.STATE / f"commands-{SIDE}.json", {})
+    if (isinstance(noted, dict) and noted.get("app") == str(app) and noted.get("guild") == str(guild or "")
+            and isinstance(noted.get("ids"), dict) and noted["ids"].get(name) is not None):
+        return bool(cid) and str(noted["ids"][name]) == cid
+    return None
+
+
 def register(token, app, cfg):
-    body = [{"type": 1, "contexts": [0], **c} for c in COMMANDS]
-    room.api(token, "PUT", f"/applications/{app}/guilds/{cfg['guild']}/commands", body)
+    """Put this program's slash commands in one by one, never the Bot's whole list (a bulk overwrite
+    would take away the Bot's other commands in the server). Only a missing or changed one is sent
+    (Discord counts new commands per day). Their ids are written down, so removing the plugin takes
+    away exactly these; one this program made before and no longer has is taken away too.
+    A command of the same name the Bot already has is this program's only when its id was written
+    down here, or it is exactly as defined here (1.9.x wrote none down); any other is left as it is
+    and not written down (sending ours would replace it: Discord keeps one per name).
+    The record is written again after every command made or recognised here, so a stop part way
+    (a rate limit past REGISTER_PATIENCE, a failure, the program ending) leaves every id it made
+    written down, with the earlier record's ids Discord still lists, until the end takes the
+    obsolete ones away and writes the final record. Each call waits out rate limits (patient).
+    A listing that is not a list of commands raises BadListing before anything is written.
+    Returns {"ids": {name: id} in place on Discord, "left": {name: why} left alone
+    ("taken": the Bot has a command of that name not made here), "saved": whether the final record
+    was written}. Run again, it reads Discord first and sends only what is missing or changed, so a
+    record not saved is saved without sending the commands again."""
+    base = f"/applications/{app}/guilds/{cfg['guild']}/commands"
+    spent = {"s": 0.0}
+    have = patient(token, "GET", base + "?with_localizations=true", None, spent)  # whole definitions, localizations too
+    if not isinstance(have, list) or not all(isinstance(c, dict) and c.get("id") and c.get("name") for c in have):
+        raise BadListing(f"the Bot's commands were listed as {type(have).__name__}, not a list of commands")
+    noted = room.STATE / f"commands-{SIDE}.json"  # each side's Bot its own record (a move takes the old one's)
+    before = room.read_json(noted, {})
+    if not (isinstance(before, dict) and before.get("app") == str(app) and before.get("guild") == str(cfg["guild"])
+            and isinstance(before.get("ids") or {}, dict)):
+        before = {}
+    listed = {str(h.get("id")) for h in have}
+    still = {str(n): str(i) for n, i in (before.get("ids") or {}).items() if str(i) in listed}
+    known = {str(v) for v in (before.get("ids") or {}).values()}
+    ids, left = {}, {}
+    last = {"ids": {str(n): str(i) for n, i in (before.get("ids") or {}).items()} if before else None}
+
+    def write(final):
+        now = dict(ids) if final else {**still, **ids}
+        if not final and now == last["ids"]:
+            return True  # as written already
+        try:
+            room.write_json(noted, {"app": str(app), "guild": str(cfg["guild"]), "ids": now})
+            last["ids"] = now
+            return True
+        except Exception as exc:
+            log(f"could not write down the commands: {type(exc).__name__}")
+            return False
+
+    for c in COMMANDS:
+        want = {"type": 1, "contexts": [0], **c}
+        same = next((h for h in have if h.get("name") == want["name"] and int(h.get("type") or 1) == 1), None)
+        if same is not None and str(same.get("id")) not in known and not _same_command(same, want):
+            log(f"/{c['name']}: the Bot already has a command of this name not made here; left as it is")
+            left[c["name"]] = "taken"
+            _OURS["left"].add(c["name"])  # and no longer answered for (whose)
+            _OURS["ids"].pop(c["name"], None)
+            continue
+        if same is None or not _same_command(same, want):
+            made = patient(token, "POST", base, want, spent)  # creates it, or replaces this program's own
+            same = made if isinstance(made, dict) and made.get("id") else same
+        if same and same.get("id"):
+            ids[c["name"]] = str(same["id"])
+            _OURS["ids"][c["name"]] = str(same["id"])  # answered for from now on, written down or not
+            _OURS["left"].discard(c["name"])
+            write(False)  # written down at once: a stop before the end leaves none unwritten
+    for name, cid in list(still.items()):
+        if name not in ids and str(cid) not in ids.values():
+            patient(token, "DELETE", f"{base}/{cid}", None, spent)  # this program's own, from an older version
+            still.pop(name)
+            write(False)
+    return {"ids": ids, "left": left, "saved": write(True)}
+
+
+def retry_after(fails, told=None):
+    """Seconds to wait before registering again after `fails` failed tries in a row: REGISTER_RETRY
+    doubled each time, at most REGISTER_RETRY_MAX; never less than what Discord said to wait (`told`,
+    a rate limit), even past that most."""
+    wait = min(REGISTER_RETRY * 2 ** min(max(0, fails - 1), 20), REGISTER_RETRY_MAX)
+    try:
+        told = max(0.0, float(told or 0))
+    except (TypeError, ValueError):
+        told = 0.0
+    return max(wait, told)
+
+
+def keep_registering(token, app, cfg, stop):
+    """Register the slash commands (register), and while that fails try again on its own, waiting
+    longer each time (retry_after), apart from the gateway connection: a failure at the start no
+    longer leaves the owner without his commands until the helper is started again. manager.json
+    says how it stands: commands_ok (True: all of them in place and written down; "partial": all
+    of this program's in place and written down, some left alone; False not yet; None not tried
+    yet), commands_in (the names in place on Discord), commands_left ({name: why} left alone, see
+    register), commands_saved (whether commands-<side>.json was written; None not known),
+    commands_tried (when the last try began), commands_tries, commands_error (the last failure's
+    kind: an exception's name, NotTaken or NotSaved) and commands_next (when the next try is due).
+    A command left alone is a standing state: not tried again. One Discord did not take, or a record
+    not written, is: the next try reads Discord first and sends only what is missing.
+    True once done; False when `stop` is set."""
+    fails = 0
+    while not stop.is_set():
+        tried = time.time()
+        try:
+            got = register(token, app, cfg)
+            ids, left, saved = got["ids"], got["left"], got["saved"]
+            facts = dict(commands=len(ids), commands_in=sorted(ids), commands_left=left, commands_saved=saved)
+            missing = [c["name"] for c in COMMANDS if c["name"] not in ids and c["name"] not in left]
+            if missing:
+                raise NotTaken("Discord did not take: " + ", ".join(missing))
+            if not saved:
+                raise NotSaved("the commands are on Discord but their record could not be written")
+        except Exception as exc:
+            fails += 1
+            wait = retry_after(fails, getattr(exc, "wait", None) if isinstance(exc, room.RateLimited) else None)
+            log(f"could not register commands (try {fails}): {type(exc).__name__}: {str(exc)[:160]}; "
+                f"trying again in {wait:.0f} s")
+            if not isinstance(exc, (NotTaken, NotSaved)):
+                facts = dict(commands_in=None, commands_left=None, commands_saved=None)  # not known this try
+            note(force=True, commands_ok=False, commands_tried=tried, commands_tries=fails,
+                 commands_error=type(exc).__name__, commands_next=time.time() + wait, **facts)
+            if stop.wait(wait):
+                return False
+            continue
+        note(force=True, registered=time.time(), commands_ok="partial" if left else True, commands_tried=tried,
+             commands_tries=fails + 1, commands_error=None, commands_next=None, **facts)
+        if fails:
+            log(f"commands registered at try {fails + 1}")
+        return True
+    return False
 
 
 _ROSTER = {"t": 0.0, "rows": []}
@@ -303,6 +542,14 @@ def handle(token, cfg, app, it):
     A command that acts: one ordinary message in the channel."""
     try:
         base = f"/interactions/{it['id']}/{it['token']}/callback"
+        data = it.get("data") or {}
+        name = data.get("name", "")
+        ours = whose(app, it.get("guild_id"), name, data.get("id"))
+        if ours is False:
+            # a command of the same Bot that is not this program's (one left alone, or another name):
+            # not answered at all, so whoever made it still can
+            log(f"left /{str(name)[:32]} alone: not a command of this program")
+            return
         cfg = room.config()  # who is trusted is read afresh for every command, and used for all of it
         if not cfg.get("guild") or not cfg.get("main") or not cfg.get("humans"):
             # cannot tell who is trusted right now: answer nobody rather than go by what was true at start
@@ -313,8 +560,16 @@ def handle(token, cfg, app, it):
                     "content": "這台的設定現在讀不到，沒辦法確認誰可以用，先不回答。", "flags": EPHEMERAL}})
             log("refused: config unreadable")
             return
-        data = it.get("data") or {}
-        name = data.get("name", "")
+        if ours is None:
+            # registering has not got to this command yet in this run, and no record of it: nothing is
+            # done on a guess; he is told, so the command does not just time out
+            if it.get("type") == 4:
+                room.api(token, "POST", base, {"type": 8, "data": {"choices": []}})
+            elif it.get("type") == 2:
+                room.api(token, "POST", base, {"type": 4, "data": {
+                    "content": "這個指令是不是這裡登記的還在確認，過幾秒再試一次。", "flags": EPHEMERAL}})
+            log(f"held /{name}: not known yet whether it is this program's")
+            return
         options = {o.get("name"): o.get("value") for o in (data.get("options") or [])}
         user = str(((it.get("member") or {}).get("user") or it.get("user") or {}).get("id", ""))
         allowed = user in {str(h) for h in (cfg.get("humans") or [])}
@@ -363,87 +618,285 @@ def dispatch(token, cfg, app, kind, data):
                 room.poke(side)
 
 
-def session(token, cfg, app):
-    """One gateway connection, until it drops. Interactions, and the bare fact that a message was
-    sent (so mail is collected at once)."""
-    import websocket
-    ws = websocket.create_connection(GATEWAY, timeout=30)
+_NOTE = {"t": 0.0, "data": {}}
+_NOTE_LOCK = threading.Lock()  # note() is called from the connection loop and from keep_registering
+
+
+def own_files():
+    """{name: sha256} of this program's file and of the core file it loaded, read at its start: the
+    shape of a collector's note (the core's _running_files), so setup can tell when an update has
+    replaced either since (it compares them with the shared folder's). Empty when they cannot be read."""
+    files = {}
+    for path in (Path(__file__).resolve(), Path(room.__file__).resolve()):
+        try:
+            files[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            continue
+    return files
+
+
+def note(force=False, **fields):
+    """What this helper is doing, in state/manager.json (the status and setup's move read it): its
+    side, process, Bot, when it last connected (READY) and when its connection last answered a
+    heartbeat, and its slash commands: when they were registered, whether they are (commands_ok) and
+    when it last tried (keep_registering); from its start, what it runs: the core it loaded (version,
+    build, file) and the hashes of its own file and of that core (own_files), as a collector's
+    receiver-<side>.json says it. Written at most every NOTE_EVERY seconds
+    unless `force`; never once its side was removed (state/ may be gone)."""
+    with _NOTE_LOCK:  # one writer at a time: two threads never write the file, or lose a field, at once
+        _NOTE["data"].update(fields)
+        if not force and time.time() - _NOTE["t"] < NOTE_EVERY:
+            return
+        if gone():
+            return
+        try:
+            room.write_json(room.STATE / "manager.json", dict(_NOTE["data"], side=SIDE, pid=os.getpid(), when=time.time()))
+            _NOTE["t"] = time.time()
+        except Exception as exc:
+            log(f"could not write manager.json: {type(exc).__name__}")
+
+
+def gone():
+    """This side was taken off this computer after this program started (the removal's last write)."""
     try:
-        interval = json.loads(ws.recv())["d"]["heartbeat_interval"] / 1000.0
-        ws.send(json.dumps({"op": 2, "d": {
+        return bool(room.side_removed(SIDE))
+    except Exception:
+        return False
+
+
+def named_side():
+    """The side config.json names to run the helper ("manage_roles"), "" when none; None when the
+    file cannot be read just now (then nothing changes: an edit in progress is never taken as off)."""
+    try:
+        cfg = json.loads(room.CONFIG.read_bytes().decode("utf-8-sig")) if room.CONFIG.exists() else {}
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    side = cfg.get("manage_roles")
+    return side if side in SIDES else ""
+
+
+_LOOKED = {"t": 0.0, "plugin": 0.0}
+
+
+def why_end(now=None):
+    """Why this helper should end now, "" while it goes on: its side removed, its plugin turned off or
+    taken out of its app, or config.json naming another side (moved) or none (turned off). Looked at
+    every LOOK_EVERY seconds."""
+    now = time.time() if now is None else now
+    if now - _LOOKED["t"] < LOOK_EVERY:
+        return ""
+    _LOOKED["t"] = now
+    if gone():
+        return "removed"
+    named = named_side()
+    if named is not None and named != SIDE:
+        return "moved" if named else "off"
+    if now - _LOOKED["plugin"] >= PLUGIN_CHECK_EVERY:
+        _LOOKED["plugin"] = now
+        try:
+            if room.plugin_check(SIDE, log) != "run":
+                return "plugin"
+        except Exception:
+            pass
+    return ""
+
+
+class Ended(Exception):
+    pass
+
+
+def hand_back():
+    """The Claude side: collecting goes back to the plain collector (ai_room.py serve) before this
+    program ends, so turning the helper off or moving it never stops it. Never after a removal. A
+    collector already running keeps it: the one started here leaves after a few tries."""
+    if SIDE != "claude" or gone():
+        return None
+    core = HERE / "ai_room.py"
+    if not core.is_file():
+        return None
+    try:
+        kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+              "close_fds": True, "cwd": str(HERE)}
+        if os.name == "nt":
+            return subprocess.Popen([sys.executable, "-B", str(core), "serve", "--side", "claude"],
+                                    creationflags=APART, **kw)
+        return subprocess.Popen([sys.executable, "-B", str(core), "serve", "--side", "claude"],
+                                start_new_session=True, **kw)
+    except OSError as exc:
+        log(f"could not start the plain collector: {type(exc).__name__}")
+        return None
+
+
+def end(why):
+    log(f"ends: {why}")
+    if why in ("moved", "off"):
+        child = hand_back()
+        if child is not None:
+            log("the plain collector of the Claude side was started to go on collecting")
+    os._exit(0)
+
+
+def keep_roles(stop):
+    """The Codex side: the name-tag roles, as the Claude side's collector keeps them (the core's
+    sync_roles, its record roles-sync.json): at once when a conversation here joined or left, and
+    every two minutes for the other computers'. The Codex program keeps its own Bot to the room's
+    messages; this program uses the Bot the owner chose for the helper."""
+    while not stop.is_set():
+        try:
+            if named_side() == SIDE:
+                stamp = room.read_json(room.STATE / "roles-sync.json", {})
+                room.sync_roles(SIDE, force=room.REGISTRY.exists()
+                                and room.REGISTRY.stat().st_mtime > float(stamp.get("t") or 0))
+        except Exception as exc:
+            log(f"name-tag roles: {type(exc).__name__}")
+        stop.wait(ROLES_EVERY)
+
+
+def session(token, cfg, app, connect=None):
+    """On Windows the Codex collector yields just its presence socket, never its polling loop."""
+    if SIDE != "codex" or os.name != "nt":
+        return _gateway_session(token, cfg, app, connect)
+    while True:
+        why = why_end()
+        if why:
+            raise Ended(why)
+        lock = room.try_lock(room.STATE / "gateway-codex.lock")
+        if lock is not None:
+            with lock:
+                if named_side() != "codex":
+                    raise ConnectionError("Codex helper selection changed")
+                return _gateway_session(token, cfg, app, connect)
+        time.sleep(0.25)
+
+
+def _gateway_session(token, cfg, app, connect=None):
+    """One gateway connection, until it drops. Interactions, and the bare fact that a message was
+    sent (so mail is collected at once). The core's own websocket client (the standard library only:
+    the room's own Python has no other). Raises Ended when this helper should end."""
+    gw = (connect or room.Gateway)()
+    try:
+        gw.sock.settimeout(60)
+        hello = gw.recv()
+        if not isinstance(hello, dict) or hello.get("op") != 10:
+            raise ConnectionError("gateway did not say hello")
+        interval = hello["d"]["heartbeat_interval"] / 1000.0
+        gw.send({"op": 2, "d": {
             "token": token, "intents": GUILD_MESSAGES,
             "properties": {"os": "windows", "browser": "ai-room", "device": "ai-room"},
             "presence": {"status": "online", "afk": False, "since": None,
-                         "activities": [{"name": "#ai-room 的名冊與指令", "type": 3}]}}}))
+                         "activities": [{"name": "#ai-room 的名冊與指令", "type": 3}]}}})
         seq, acked, next_beat = None, True, time.time() + interval * 0.5
-        ws.settimeout(5)
+        gw.sock.settimeout(LOOK_EVERY)
         while True:
+            why = why_end()
+            if why:
+                raise Ended(why)
             if time.time() >= next_beat:
                 if not acked:
-                    raise RuntimeError("heartbeat not acknowledged")
-                ws.send(json.dumps({"op": 1, "d": seq}))
+                    raise ConnectionError("heartbeat not acknowledged")
+                gw.send({"op": 1, "d": seq})
                 acked, next_beat = False, time.time() + interval
-            try:
-                raw = ws.recv()
-            except websocket.WebSocketTimeoutException:
+            msg = gw.recv()
+            if msg is None:
                 continue
-            if not raw:
-                raise RuntimeError("connection closed")
-            msg = json.loads(raw)
             if msg.get("s") is not None:
                 seq = msg["s"]
             op = msg.get("op")
             if op == 11:
                 acked = True
+                note(beat=time.time())
             elif op == 1:
-                ws.send(json.dumps({"op": 1, "d": seq}))
+                gw.send({"op": 1, "d": seq})
             elif op in (7, 9):
-                raise RuntimeError(f"gateway asked for a new connection (op {op})")
+                raise ConnectionError(f"gateway asked for a new connection (op {op})")
             elif op == 0 and msg.get("t") == "READY":
                 log("online")
+                note(force=True, online=time.time(), beat=time.time())
             elif op == 0:
                 dispatch(token, cfg, app, msg.get("t"), msg.get("d"))
     finally:
-        try:
-            ws.close()
-        except Exception:
-            pass
+        gw.close()
 
 
-def main():
+def take_lock():
+    """manager.lock, one helper per computer. A helper of the other side may still be ending (a
+    move): wait a little for it. None when another one keeps it."""
+    end_at = time.time() + LOCK_PATIENCE
+    while True:
+        lock = room.try_lock(room.STATE / "manager.lock")
+        if lock is not None or time.time() >= end_at:
+            return lock
+        time.sleep(1.0)
+
+
+def main(argv=None):
+    global SIDE
+    argv = list(sys.argv[1:] if argv is None else argv)
+    asked = argv[argv.index("--side") + 1] if "--side" in argv and argv.index("--side") + 1 < len(argv) else None
+    named = named_side()
+    SIDE = asked if asked in SIDES else (named or "claude")
+    if "--check" in argv:
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8")
+        cfg = room.config()
+        print(say_roster(room.token_for(SIDE), cfg))
+        return 0
+    if gone():
+        return 0
+    if named is not None and named != SIDE:
+        # config.json does not name this side (turned off, or the other side runs it): nothing to do
+        # here; a shortcut of the Claude side that still starts this hands collecting back
+        log(f"not started: config.json names {named or 'no side'} for the helper, not {SIDE}")
+        if SIDE == "claude" and hand_back() is not None:
+            log("the plain collector of the Claude side was started instead")
+        return 0
     cfg = room.config()
     token = room.token_for(SIDE)
     app = ((cfg.get("sides") or {}).get(SIDE) or {}).get("bot_id", "")
     if not token or not app:
-        sys.stderr.write("找不到這台 Claude 這一邊的機器人設定。\n")
+        log(f"no Bot of the {SIDE} side set up here")
+        sys.stderr.write(f"找不到這台 {SIDE} 這一邊的機器人設定。\n")
         return 1
-    if "--check" in sys.argv:
-        for stream in (sys.stdout, sys.stderr):
-            if hasattr(stream, "reconfigure"):
-                stream.reconfigure(encoding="utf-8")
-        print(say_roster(token, cfg))
-        return 0
-    lock = room.try_lock(room.STATE / "manager.lock")
+    lock = take_lock()
     if lock is None:
         return 0  # one is already running
-    log("starting")
-    # mail for this computer's Claude conversations, whether or not any of them is idle; if another
-    # collector already has this side, stand by and take over when it goes
-    threading.Thread(target=room.serve, args=(SIDE,), kwargs={"standby": True, "log": log},
-                     daemon=True, name="collector").start()
-    try:
-        register(token, app, cfg)
-    except Exception as exc:
-        log(f"could not register commands: {type(exc).__name__}: {str(exc)[:160]}")
+    log(f"starting on the {SIDE} side")
+    note(force=True, bot=str(app), started=time.time(), online=None, beat=None, registered=None,
+         commands_ok=None, commands_tried=None, commands_tries=0, commands_error=None, commands_next=None,
+         commands_in=None, commands_left=None, commands_saved=None,
+         core=room.loaded_core(), files=own_files())  # what it runs, as a collector notes it (setup compares)
+    stop = threading.Event()
+    if SIDE == "claude":
+        # mail for this computer's Claude conversations, whether or not any of them is idle; if another
+        # collector already has this side, stand by and take over when it goes
+        threading.Thread(target=room.serve, args=(SIDE,), kwargs={"standby": True, "log": log},
+                         daemon=True, name="collector").start()
+    else:
+        threading.Thread(target=keep_roles, args=(stop,), daemon=True, name="roles").start()
+    # the slash commands on a thread of their own: a failed registering is tried again later, whether
+    # or not the gateway connection is up
+    threading.Thread(target=keep_registering, args=(token, app, cfg, stop), daemon=True, name="commands").start()
     wait = 5
     while True:
         started = time.time()
         try:
             session(token, cfg, app)
+        except Ended as e:
+            stop.set()
+            end(str(e))
         except Exception as exc:
             log(f"connection ended: {type(exc).__name__}: {str(exc)[:120]}")
         wait = 5 if time.time() - started > 300 else min(wait * 2, 300)
-        time.sleep(wait)
+        end_at = time.time() + wait
+        while time.time() < end_at:  # still looking whether to end while it waits to connect again
+            why = why_end()
+            if why:
+                stop.set()
+                end(why)
+            time.sleep(1.0)
 
 
 if __name__ == "__main__":

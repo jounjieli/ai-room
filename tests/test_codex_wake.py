@@ -196,6 +196,31 @@ class Waking(Fixture):
         bridge.wake_idle()  # but new mail wakes it again
         self.assertEqual(len(self.queued), 2)
 
+    def test_a_wake_writes_down_which_messages_it_woke_the_conversation_with(self):
+        # The setup's step 8 tells a wake by its test message from a turn the owner started by this
+        # record: written once the link has opened, naming the messages the notice told of.
+        woke = room.STATE / "woke" / f"{SID}.json"
+        self.end_turn()
+        self.mail()
+
+        def no_link(sid):
+            raise OSError("no handler for the link")
+        bridge.wake_link = no_link
+        bridge.wake_idle()
+        self.assertFalse(woke.exists(), "queued, but the link did not open: not woken")
+        bridge.wake_link = lambda sid: self.linked.append(sid)
+        room.write_json(room.idle_path(SID), {**self.idle(), "retry_after": 0})
+        bridge.wake_idle()  # the notice queued before: only the link this time
+        [w] = room.read_json(woke, {})["wakes"]
+        self.assertEqual((w["ids"], w["via"], w["turn"]), ([f"{CHANNEL}:{MID}"], "app", "turn-1"))
+        self.assertLess(abs(w["t"] - time.time()), 60)
+        self.end_turn("turn-2")
+        self.mail(MID2)
+        bridge.wake_idle()
+        self.assertEqual([x["ids"] for x in room.read_json(woke, {})["wakes"]],
+                         [[f"{CHANNEL}:{MID}"], [f"{CHANNEL}:{MID2}"]], "each wake names only what it told")
+        self.assertEqual(len(self.queued), 2)
+
     def test_a_busy_conversation_is_left_to_its_own_steps(self):
         self.end_turn()
         self.mail()

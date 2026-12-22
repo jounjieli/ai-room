@@ -181,6 +181,8 @@ class HooksCheck(unittest.TestCase):
         self.assertEqual(window["notified"][CHANNEL], int(fresh))
 
     def test_resume_pointer_survives_newer_messages_and_does_not_renew(self):
+        self.put(self.root / "registry.json", {"version": 1, "sessions": [
+            {"side": "codex", "session": SID, "label": "Codex", "threads": [CHANNEL, OTHER_CHANNEL]}]})
         now = int(time.time())
         missed = message_id(now - 180)
         previous = message_id(now - 90)
@@ -201,7 +203,7 @@ class HooksCheck(unittest.TestCase):
         self.assertEqual(window["notified"], {CHANNEL: int(previous), f"resume:{CHANNEL}": int(resume)})
 
         legacy = {"channel": OTHER_CHANNEL, "id": missed, "n": 2}
-        human = {"channel": OTHER_CHANNEL, "id": resume}
+        human = {"channel": OTHER_CHANNEL, "id": resume, "human": True}
         self.inbox(current, legacy, human)
         result = self.run_hook("wait", self.event(stop_hook_active=True))
         reason = json.loads(result.stdout)["reason"]
@@ -269,6 +271,8 @@ class HooksCheck(unittest.TestCase):
 
 
     def test_active_check_is_offline_scoped_and_deduplicated(self):
+        self.put(self.root / "registry.json", {"version": 1, "sessions": [
+            {"side": "codex", "session": SID, "label": "Codex", "threads": [CHANNEL, OTHER_CHANNEL]}]})
         credential = self.root / "unexpected-preflight"
         poller = self.root / "unexpected-poll"
         env = {
@@ -325,6 +329,21 @@ class HooksCheck(unittest.TestCase):
         self.assertFalse(self.owner.exists())
         self.assertFalse(credential.exists())
         self.assertFalse(poller.exists())
+
+    def test_check_gives_only_what_was_queued_for_this_registration(self):
+        # B1F15, THE INBOX GATE: pending_items goes through it too.
+        self.put(self.root / "registry.json", {"version": 1, "sessions": [
+            {"side": "codex", "session": SID, "label": "Codex", "threads": [CHANNEL], "reg": "b" * 32}]})
+        self.inbox({"channel": OTHER_CHANNEL, "id": MID, "human": True, "reg": "a" * 32},  # an earlier registration's
+                   {"channel": OTHER_CHANNEL, "id": "500000000000000002", "human": True},  # an older build's: before
+                   {"channel": CHANNEL, "id": "500000000000000003", "reg": "b" * 32},
+                   {"channel": OTHER_CHANNEL, "id": "500000000000000004", "reg": "b" * 32})  # outside this registration's threads
+        out = self.run_hook("check", self.event(hook_event_name="PostToolUse", tool_name="Bash"))
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+        context = json.loads(out.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(f"AI 訊息在 {CHANNEL} 有 1 則", context)
+        self.assertNotIn(OTHER_CHANNEL, context)
+        self.assertNotIn("擁有者訊息", context)
 
     def test_active_check_runs_through_windows_template_without_repeating_stop(self):
         hook_dir = self.root / "installed room"

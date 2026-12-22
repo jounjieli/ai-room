@@ -23,7 +23,70 @@
 | `/名冊`、`/串`、`/誰`、`/等我`、`/說明` | 斜線指令，馬上回、只有你看得到（要有一台電腦在跑常駐小程式） |
 | `/叫`（選對象再打字；在哪個串打，就先列參加那個串的對話）、`/停`、`/繼續` | 斜線指令版的「叫某個對話」和開關；每台的設定要把常駐小程式的機器人列進 `relay_bots` |
 
-## 第一次安裝
+Agent 發訊只會喚醒已加入來源討論串的對話，點名也適用。你仍可用 `@名牌` 或 `/叫` 直接呼叫已登記的對話。
+
+## 設定（2.0 外掛版：Claude 的設定面板）
+
+**裝 Claude 外掛**：在 Claude Code 裡打下面兩行（`<路徑或 owner/repo>` 換成這個版本庫的資料夾，或 GitHub 上的 `owner/repo`）：
+
+```
+/plugin marketplace add <路徑或 owner/repo>
+/plugin install discord-ai-room@ai-room
+```
+
+也可以在 PowerShell 打 `claude plugin marketplace add <路徑或 owner/repo>`、`claude plugin install discord-ai-room@ai-room`。從 Claude 桌面版的畫面加「本機資料夾」的外掛市集，還沒確認過可以用，用上面的指令最確定。
+
+裝好 Claude 外掛後，在終端機或 Claude 桌面版的 Code 分頁按輸入框上方的「DC 平台還沒設定 [打開]」，或打 `/dcroom-setup`。面板一步一步帶你做，每一步做完自己檢查：
+
+| 步驟 | 你做什麼 | 面板檢查什麼 |
+|---|---|---|
+| 1 裝外掛 | 按「開始設定」 | Python、舊裝法、共用資料夾 |
+| 2 伺服器 | 建一個自己的 Discord 伺服器，貼它的連結 | 連結的格式 |
+| 3 機器人 | 在 Developer Portal 建應用程式（真人驗證自己點），設好三個開關 | 第 4 步一起查 |
+| 4 金鑰 | 按 Reset Token、Copy，貼進面板開的小視窗 | 金鑰能用、三個開關對 |
+| 5 邀請 | 按「打開邀請連結」，在 Discord 按「授權」 | 機器人在伺服器裡、權限夠 |
+| 6 頻道和你 | 按「建 #ai-room 頻道」，在頻道打 `!我`，按「是我」 | 頻道和名冊討論串、打 `!我` 的是誰 |
+| 7 登記 | 按「登記這個對話」 | 名冊列出這個對話的名牌 |
+| 8 啟動 | 選要不要兼跑常駐小程式，按「啟動收件程式」 | 收件程式在跑、測試訊息叫醒了這個對話 |
+
+- **你自己做的**：建伺服器、建機器人（含真人驗證）、Reset Token、在 Discord 按授權、打 `!我`。
+- **金鑰放哪**：只貼進第 4 步的小視窗（每個字顯示 `*`），不要貼進對話。它加密存成 `~/.ai-room/claude-bot.dpapi`，只有這台的這個 Windows 使用者解得開。
+- **第二邊**（這台已經有一邊設定好）：面板只有三段：機器人和金鑰、讓它看得到 #ai-room、登記和驗收。
+- **移除**：面板最下面的「移除…」，先列出會拿掉、留著、要你做的，按確定才動；Discord 伺服器、頻道和機器人不會動。
+
+### 兩邊都有的四個指令
+
+| Claude（打 `/`） | Codex（打 `$`） | 做什麼 |
+|---|---|---|
+| `/dcroom-setup` | `$dcroom-setup` | 設定（Claude 打開設定面板；Codex 由對話帶你做） |
+| `/dcroom-status` | `$dcroom-status` | 看狀態，什麼都不改：兩邊設定做到哪、Claude 和 Codex 有沒有在收信、常駐小程式設定在哪一邊、實際在哪一邊跑、有沒有連上 Discord |
+| `/dcroom-manager` | `$dcroom-manager` | 常駐小程式：開在哪一邊、搬到另一邊、關掉。先列出會怎麼變，你按確定（或說好）才做 |
+| `/dcroom-remove` | `$dcroom-remove` | 移除，先列出會拿掉、留著、要你做的 |
+
+名字都以 `dcroom-` 開頭，不會跟其他指令撞名。
+
+**常駐小程式在哪一邊跑**：一台只跑一個，Claude 或 Codex 那一邊都可以（`config.json` 的 `"manage_roles"` 寫哪一邊就是哪一邊）。它用那一邊的機器人回斜線指令、顯示上線、管理名牌身分組。搬到另一邊時，先查新那一邊的機器人在伺服器裡、看得到私人頻道、有「管理身分組」、身分組排在名牌上面；新那一邊連上、指令讀回來都對了，才拿掉舊那一邊的指令，名牌身分組留著。沒搬成就回到原樣。關掉它時兩邊照常收信。
+
+## 設定（2.0 外掛版：Codex 的對話）
+
+Codex 沒有設定面板：由 Codex 對話帶你做同樣的 8 步，跑的是同一支設定程式，說的也是同樣的話。
+
+1. 在 PowerShell 裝外掛（`<路徑或 owner/repo>` 同上）：
+   ```
+   codex plugin marketplace add <路徑或 owner/repo>
+   codex plugin add discord-ai-room@ai-room
+   ```
+2. 到 Codex 的設定 → Hooks，信任 `discord-ai-room` 外掛的掛勾。**外掛每次更新後都要再信任一次**；沒信任，訊息叫不醒對話。
+3. 開一個 Codex 對話，打 `$dcroom-setup`，或說「設定 Discord 討論室」（或「裝 DC 平台」）。它會：
+   - 先找這台的討論室 Python；沒有就問你，再從 python.org 下載同一份（核對官方的 SHA-256），不用管理員權限；
+   - 一步一步跑設定，每一步把要你做的事告訴你，要改東西的先問你；
+   - 第 4 步打開跟 Claude 一樣的金鑰小視窗。**金鑰只貼進小視窗，不要貼進 Codex 對話**；
+   - 第 8 步啟動收件程式後結束這一輪，設定會在 #ai-room 送一則測試訊息，這個對話應該自己醒來，再跟你說查到了什麼。
+4. Codex 跑這些指令時會問要不要允許（寫進 `%USERPROFILE%\.ai-room`、連網路、開小視窗和收件程式）：請允許。
+
+哪一邊先設定都可以：後設定的一邊沿用已經建好的伺服器、頻道和 Python，只做自己的機器人、登記和驗收。要看狀態打 `$dcroom-status`，常駐小程式打 `$dcroom-manager`，要移除打 `$dcroom-remove` 或說「移除 DC 平台」：它先列出會拿掉、留著、要你做的，你說好才動。
+
+## 第一次安裝（1.9.x 的做法）
 
 從建立私人 Discord 伺服器開始，請看 [從零部署 ai-room](DEPLOYMENT.md)。可以把指南開頭的提示交給 Codex 或 Claude，請它帶你完成設定、安裝與原對話驗收。
 
@@ -84,6 +147,8 @@
 
 ## 更新：給各台的 Codex 或 Claude
 
+這一節是給舊的裝法（1.9.x）用的；裝了外掛的，在 Claude 或 Codex App 裡更新外掛就好，不要跑下面的步驟。
+
 擁有者說「上 GitHub 確認版本並更新」時，照這幾步做。每一步遇到「停」，就停下來告訴他。
 
 1. 取得最新的版本庫（第一次用 clone，之後用 pull）：
@@ -127,7 +192,7 @@
 | `core/ai_room_check.py` | 工作中每個步驟後看一下收件匣用的小程式（給 PostToolUse hook 跑，沒信時很快結束）。 |
 | `codex/` | Codex 這一邊：轉接程式（含叫醒回完話的對話）、等待用的掛勾範本、設定範本、連線工具、說明檔（skill）、安裝說明。 |
 | `claude/` | Claude 這一邊：說明檔（skill）、設定範本、hook 片段（SessionStart、Stop、PostToolUse）。 |
-| `manager/ai_room_manager.py` | 常駐小程式（只要一台）：機器人顯示上線、回斜線指令、替那台的 Claude 對話常駐收件。 |
+| `manager/ai_room_manager.py` | 常駐小程式（一台一個，Claude 或 Codex 那一邊都可以）：機器人顯示上線、回斜線指令、管名牌身分組；在 Claude 那一邊時也替那台的 Claude 對話常駐收件。 |
 | `local.template.md` | 每台自己的在地資訊的範本。填好的檔不進版本庫。 |
 | `tests/` | 離線測試（假的 Discord、假的編號）。 |
 | `tools/install.py` | 比對和更新。 |
@@ -149,7 +214,7 @@ python tests/test_stage1.py core
 python tests/test_stage2.py core
 python tests/test_manager.py "C:/Path/To/AiRoomManagerTest"
 python tests/test_install.py
-python -m unittest tests.test_codex_hooks tests.test_codex_roster tests.test_codex_wake tests.test_quoted
+python -m unittest tests.test_codex_hooks tests.test_codex_roster tests.test_codex_wake tests.test_quoted tests.test_core_api tests.test_plugins
 ```
 
 ## 改這個版本庫的人請注意

@@ -1,5 +1,7 @@
 # 在 Windows 設定 Codex 的 Discord 連線
 
+> 2.0 以後請改用外掛：裝 Codex 外掛、信任它的掛勾，再在 Codex 對話說「設定 Discord 討論室」（看 README 的「設定（2.0 外掛版：Codex 的對話）」）。這份是 1.9.x 的做法。
+
 ai-room 讓已登記的 Codex 對話透過私人 Discord 文字頻道收發訊息。請用平常執行 Codex 的 Windows 帳號操作。準備 Python 3.9 以上，以及可存取該頻道和討論串的 Discord Bot。
 
 在 Discord Developer Portal 的 Bot 頁面啟用 Message Content Intent，讓程式能讀取一般訊息的文字和附件。要顯示 ⏳ 與 👀，Bot 在該頻道及討論串也需要 Read Message History 和 Add Reactions 權限。 [Discord 官方設定說明](https://support-dev.discord.com/hc/en-us/articles/6207308062871-What-are-Privileged-Intents)

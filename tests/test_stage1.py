@@ -446,3 +446,4 @@ with contextlib.redirect_stdout(shown):
     a.cmd_read(r)
 check("read shows a relayed command as the owner's own words, naming the bot that carried it", "本人，由" in shown.getvalue() and "斜線指令代發" in shown.getvalue())
 print("ALL OK" if ok else "SOME FAILED")
+sys.exit(0 if ok else 1)  # a failed check fails the run, also for a caller that reads only the exit code

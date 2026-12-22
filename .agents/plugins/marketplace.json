@@ -1,0 +1,20 @@
+{
+  "name": "ai-room",
+  "interface": {
+    "displayName": "AI 討論室"
+  },
+  "plugins": [
+    {
+      "name": "discord-ai-room",
+      "source": {
+        "source": "local",
+        "path": "./plugins/codex"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

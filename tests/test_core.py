@@ -84,11 +84,20 @@ check("alias in T1 delivered", str(base + 14) in ids)
 check("old T2 history not replayed on first sight", all(i["channel"] != T2 for i in items))
 check("command answered once (POST)", sum(1 for c in calls if c[0] == "POST" and c[1].endswith("/messages") and "200000000000000001" in c[1]) >= 1)
 
-# T2 new message after first sight is delivered (addressed explicitly, not subscribed)
+# Agent addresses do not cross threads. The owner can still call a conversation outside its threads.
 msgs[T2].append(msg(base + 20, CX, "[Codex]→[Claude]：new in T2"))
+a._guild_roles = lambda *_: {T2: {"name": "Claude", "tag": True, "bot": ""}}
+msgs[T2].extend([
+    msg(base + 21, CX, "[Codex]→[監督]：alias in T2"),
+    msg(base + 22, CX, "[JJ]→[Claude]：only the actual author determines owner status"),
+    {**msg(base + 23, CX, f"<@&{T2}> tag role"), "mention_roles": [T2]},
+    msg(base + 24, CX, f"<@{CL}> bot with no subscribers"),
+])
 a.poll_once("claude")
-items = a.take_inbox("S1")
-check("explicit address in unsubscribed thread delivered", [i["id"] for i in items] == [str(base + 20)])
+check("Agent messages from an unsubscribed thread were never queued", not a.inbox_path("S1").exists())
+msgs[T2].append(msg(base + 25, JJ, "@Claude owner call in T2"))
+a.poll_once("claude")
+check("owner may name a conversation across threads", [i["id"] for i in a.take_inbox("S1")] == [str(base + 25)])
 
 # mention of another bot written in text: not for us; reply-ping ignored
 msgs[MAIN].append(msg(base + 30, JJ, f"<@{CX}> 在嗎?"))
@@ -100,7 +109,7 @@ check("@Claude delivered", str(base + 31) in ids)
 
 # leftover .taking recovered
 (home / "state" / "inbox").mkdir(parents=True, exist_ok=True)
-(home / "state" / "inbox" / "S1.jsonl.123.taking").write_text(json.dumps({"channel": MAIN, "id": "7", "from": "x", "tag": ""}) + "\n", "utf-8")
+(home / "state" / "inbox" / "S1.jsonl.123.taking").write_text(json.dumps({"channel": MAIN, "main": True, "id": "7", "from": "x", "tag": ""}) + "\n", "utf-8")
 check("leftover taking recovered", [i["id"] for i in a.take_inbox("S1")] == ["7"])
 
 # label checks
@@ -117,4 +126,4 @@ except SystemExit:
     check("全部 rejected", True)
 
 print("ALL OK" if ok else "SOME FAILED")
-
+sys.exit(0 if ok else 1)  # a failed check fails the run, also for a caller that reads only the exit code
