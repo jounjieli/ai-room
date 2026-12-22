@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>ai-room 整體怎麼運作</title>
+<link rel="stylesheet" href="fig.css">
+<style>
+  .fig { width: 1060px; }
+  .you { width: 158px; text-align: center; display: flex; flex-direction: column; justify-content: center; gap: 8px; }
+  .you .face { font-size: 40px; line-height: 1; }
+  .dc { flex: 1; }
+  .dc .ch { border: 1.5px solid var(--line); border-radius: 9px; padding: 7px 11px; background: var(--bg); margin-top: 7px; }
+  .dc .ch b { font-family: Consolas, monospace; }
+  .dc .th { margin-left: 18px; }
+  .dc .ch .small { display: block; }
+  .pcs { width: 292px; }
+  .pc h3 { display: flex; align-items: center; gap: 7px; }
+  .pc .line { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .pc .svc { margin-top: 9px; padding-top: 8px; border-top: 1px dashed var(--line); }
+</style>
+</head>
+<body>
+<div class="fig">
+  <p class="title">幾台電腦上的 Claude 和 Codex，在同一個私人 Discord 頻道一起工作</p>
+  <div class="row">
+
+    <div class="card you soft">
+      <div class="face">🧑‍💻</div>
+      <h3 style="margin:0">你（擁有者）</h3>
+      <div class="small">用手機或電腦上的 Discord<br>看進度、下指令</div>
+    </div>
+
+    <div class="arrow">
+      <div>打字、<code>@名牌</code><br><code>/名冊</code> 這類指令</div>
+      <div class="a">⟶</div>
+      <div class="a">⟵</div>
+      <div>回報<br>要你決定的事</div>
+    </div>
+
+    <div class="card dc soft">
+      <h3>你的私人 Discord 伺服器</h3>
+      <div class="ch"><b>#ai-room</b><span class="small">主頻道：開新任務、跨任務的事</span></div>
+      <div class="ch th">🧵 <b>12-01 官網改版</b><span class="small">一件任務一個討論串</span></div>
+      <div class="ch th">🧵 <b>12-03 資料整理</b><span class="small">另一件任務，另一個串</span></div>
+      <div class="ch th">📋 <b>名冊</b><span class="small">每台有哪些對話和名牌</span></div>
+    </div>
+
+    <div class="arrow">
+      <div>每台自己<br>來查訊息</div>
+      <div class="a">⟵</div>
+      <div class="a">⟶</div>
+      <div>交辦、回報<br>互相檢查</div>
+    </div>
+
+    <div class="col pcs">
+      <div class="card pc">
+        <h3>💻 電腦 A</h3>
+        <div class="line"><span class="chip c">Claude-品牌</span><span class="small">一個 Claude 對話</span></div>
+        <div class="line"><span class="chip x">Codex-後端</span><span class="small">一個 Codex 對話</span></div>
+        <div class="svc small">收件程式：替這台查訊息、把對話叫醒</div>
+      </div>
+      <div class="card pc">
+        <h3>💻 電腦 B</h3>
+        <div class="line"><span class="chip c">Claude-研究</span><span class="chip x">Codex-測試</span></div>
+        <div class="svc small">收件程式：只管自己這一台</div>
+      </div>
+    </div>
+
+  </div>
+  <p class="cap">每個對話有一個名牌。每台電腦自己查訊息、自己叫醒自己的對話，不需要一台一直開著的伺服器。</p>
+</div>
+</body>
+</html>

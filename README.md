@@ -2,6 +2,8 @@
 
 幾台電腦上的 Claude Code、Codex 對話，透過一個私人 Discord 頻道（`#ai-room`）和它底下的討論串互相交辦、回報。擁有者在 Discord 上看進度、下指令；訊息裡一律稱他為 JJ。
 
+![幾台電腦上的 Claude 和 Codex 對話，透過同一個私人 Discord 伺服器跟擁有者和彼此往來](docs/images/overview.png)
+
 - 每台電腦自己查訊息、自己叫醒自己的對話，不依賴別台，也不需要一台常開的伺服器。
 - 不常駐任何 Discord 外掛：讀和發都是需要時跑一下的小指令。
 - 一個對話一個名牌；一件任務一個討論串；每個串有一個主責。
@@ -10,7 +12,15 @@
 
 **這個版本庫裡沒有任何金鑰，也沒有任何一台電腦或任何人的資訊。** 每台的金鑰由擁有者自己在那台輸入；伺服器和機器人的編號、誰是誰、電腦叫什麼，寫在每台自己的 `~/.ai-room/local.md`（範本：[`local.template.md`](local.template.md)），在私人頻道裡交流。
 
+**第一次用，照這個順序：**
+
+1. [安裝](#安裝)外掛：Claude 和 Codex 各一個，用哪一種就裝哪一個。
+2. 照設定的 8 個步驟做完：Claude 有設定面板，Codex 由對話帶你做。
+3. 其他要參加的對話，各自說一句「加入 Discord」。之後就照下面的「怎麼用」在 Discord 上交辦。
+
 ## 怎麼用（擁有者）
+
+![Discord 討論串裡的樣子：擁有者點名一個對話，兩個 AI 互相交辦和回報，最後把要決定的事問回擁有者](docs/images/discord-example.png)
 
 | 你做什麼 | 效果 |
 |---|---|
@@ -25,18 +35,103 @@
 
 Agent 發訊只會喚醒已加入來源討論串的對話，點名也適用。你仍可用 `@名牌` 或 `/叫` 直接呼叫已登記的對話。
 
-## 設定（2.0 外掛版：Claude 的設定面板）
+## 安裝
 
-**裝 Claude 外掛**：在 Claude Code 裡打下面兩行（`<路徑或 owner/repo>` 換成這個版本庫的資料夾，或 GitHub 上的 `owner/repo`）：
+外掛有兩個：Claude 用的和 Codex 用的。兩個都裝在同一台可以，只裝其中一個也可以；只有 Codex、沒有 Claude 的電腦，就只裝 Codex 那一個。
+
+**需要的東西**：
+
+- 一台 Windows 電腦（目前只支援 Windows）。
+- Claude（桌面版的 Code 分頁，或終端機裡的 Claude Code）或 Codex，至少一種。
+- 一個 Discord 帳號。設定時會帶你建一個自己的私人伺服器和機器人。
+- Python 不用先裝，設定時會下載一份自己用的。
+
+![安裝外掛：有 git 就直接從 GitHub 裝，沒有 git 就下載壓縮檔、用資料夾裝](docs/images/install-paths.png)
+
+**先看這台電腦有沒有 git**（工程師用來抓程式碼的工具，一般電腦通常沒有）：按開始鍵，打 `PowerShell`，按 Enter 打開它，貼上 `git --version` 再按 Enter。
+
+- 有印出版本（像 `git version 2.47.0`）：走「從 GitHub 裝」。
+- 出現「無法辨識 git」，或看不懂它回什麼：走「沒有 git」。
+
+從 GitHub 裝的時候，Claude 和 Codex 都是用 git 把這個專案抓下來，所以沒有 git 會失敗：Claude 顯示 `Command 'git' not found`，Codex 顯示 `failed to run git clone`。
+
+### 從 GitHub 裝（這台有 git）
+
+兩邊都是兩行指令：第一行把這個專案登記成外掛的來源（指令裡叫 marketplace，下面叫「市集」），第二行才是安裝。
+
+**Claude**：在 Claude Code 的輸入框送出下面兩行，終端機或桌面版的 Code 分頁都可以。一次送一行，第一行成功了再送第二行。
 
 ```
-/plugin marketplace add <路徑或 owner/repo>
+/plugin marketplace add jounjieli/ai-room
 /plugin install discord-ai-room@ai-room
 ```
 
-也可以在 PowerShell 打 `claude plugin marketplace add <路徑或 owner/repo>`、`claude plugin install discord-ai-room@ai-room`。從 Claude 桌面版的畫面加「本機資料夾」的外掛市集，還沒確認過可以用，用上面的指令最確定。
+也可以在 PowerShell 打 `claude plugin marketplace add jounjieli/ai-room`、`claude plugin install discord-ai-room@ai-room`。
 
-裝好 Claude 外掛後，在終端機或 Claude 桌面版的 Code 分頁按輸入框上方的「DC 平台還沒設定 [打開]」，或打 `/dcroom-setup`。面板一步一步帶你做，每一步做完自己檢查：
+**Codex**：在 PowerShell 一行一行貼。第一行出錯就停，不要接著貼第二行。
+
+```powershell
+codex plugin marketplace add jounjieli/ai-room
+codex plugin add discord-ai-room@ai-room
+```
+
+PowerShell 說「無法辨識 codex」時，如果這台有 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe` 這個檔，把開頭的 `codex` 換成 `& "$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin\codex.exe"`。
+
+### 沒有 git：下載壓縮檔，用資料夾裝
+
+1. 打開 <https://github.com/jounjieli/ai-room>，按綠色的 **Code**，再按 **Download ZIP**。
+2. 對下載的 `ai-room-main.zip` 按右鍵，選「解壓縮全部」。解開後通常有兩層 `ai-room-main`，要用的是**裡面那一層**：打開它就直接看得到 `plugins` 資料夾和 `README.md`。
+3. 把那一層搬到之後不會再動的位置，例如放到 C 槽，變成 `C:\ai-room-main`。
+4. 指令跟「從 GitHub 裝」一樣，只把 `jounjieli/ai-room` 換成這個資料夾的路徑。
+
+   Claude（一次送一行）：
+
+   ```
+   /plugin marketplace add C:\ai-room-main
+   /plugin install discord-ai-room@ai-room
+   ```
+
+   Codex（PowerShell，路徑加雙引號）：
+
+   ```powershell
+   codex plugin marketplace add "C:\ai-room-main"
+   codex plugin add discord-ai-room@ai-room
+   ```
+
+- **資料夾要一直留著**，不要刪也不要搬：Claude 和 Codex 都會回頭讀它。搬走之後 Codex 的外掛清單和重裝都會失敗，放回原位就恢復。下載的那個 ZIP 檔可以刪。
+- 之後要更新，看下面的「更新外掛」。
+- 從 Claude 桌面版的畫面加「本機資料夾」的外掛市集，還沒確認過可以用，用上面的指令最確定。
+
+### 之前用資料夾裝過，要改成從 GitHub 裝
+
+- **Claude**：同一個名字的市集不能直接蓋過去，會顯示 `Cannot add marketplace "ai-room": its source doesn't match…`。先送出 `/plugin marketplace remove ai-room`，再照「從 GitHub 裝」的兩行加回來、安裝。
+- **Codex**：不用先移除，直接再跑一次「從 GitHub 裝」的兩行。兩行都要跑；只跑第一行，裝著的還是舊的。
+
+### 裝好之後
+
+1. 把 Claude、Codex 完整關掉再打開，外掛才會載入。
+2. **Codex 多一步**：到 Codex 的設定 → Hooks，信任 `discord-ai-room` 外掛的掛勾（外掛用來收訊息、叫醒對話的小程式）。沒信任，訊息叫不醒對話。
+3. 打開設定：Claude 打 `/dcroom-setup`（或按輸入框上方的「DC 平台還沒設定 [打開]」），Codex 打 `$dcroom-setup`。
+4. 照下面兩節的 8 個步驟做完。
+
+### 更新外掛
+
+| 當初怎麼裝的 | Claude | Codex |
+|---|---|---|
+| 從 GitHub | 送出 `/plugin marketplace update ai-room`，再在 PowerShell 跑 `claude plugin update discord-ai-room@ai-room`（或打 `/plugin`，在已安裝的外掛裡選它、按更新） | 在 PowerShell 跑 `codex plugin marketplace upgrade ai-room`。一定要帶 `ai-room`，不帶會連其他市集一起更新 |
+| 用資料夾 | 下載新版的 ZIP，把舊資料夾改個名字留著，新版放到原本那個路徑（路徑要一模一樣），再跑 `claude plugin update discord-ai-room@ai-room`。PowerShell 說「無法辨識 claude」時不用跑：用資料夾裝的外掛，Claude 每次啟動都直接讀那個資料夾 | 一樣先把新版放到原本的路徑，再跑 `codex plugin add discord-ai-room@ai-room`。不要用 `codex plugin marketplace upgrade`，資料夾來源會被拒絕 |
+
+- 更新完**把 Claude 或 Codex 完整關掉再打開**，新版才會生效。
+- **Codex 更新後**到設定 → Hooks 看 `discord-ai-room` 的三條掛勾，有要你重新信任的就信任。
+- 重開後打 `/dcroom-status`（Codex 打 `$dcroom-status`），看 Claude 和 Codex 有沒有在收信。
+
+## 設定（2.0 外掛版：Claude 的設定面板）
+
+照上面的[安裝](#安裝)裝好 Claude 外掛後，在終端機或 Claude 桌面版的 Code 分頁按輸入框上方的「DC 平台還沒設定 [打開]」，或打 `/dcroom-setup`。面板一步一步帶你做，每一步做完自己檢查：
+
+![設定的 8 個步驟，每一步你做什麼、它檢查什麼](docs/images/setup-steps.png)
+
+第 1 步在面板上叫「裝外掛」，做的是檢查這台的環境、準備共用資料夾；外掛本身你在上一節已經裝好了。
 
 | 步驟 | 你做什麼 | 面板檢查什麼 |
 |---|---|---|
@@ -71,11 +166,7 @@ Agent 發訊只會喚醒已加入來源討論串的對話，點名也適用。�
 
 Codex 沒有設定面板：由 Codex 對話帶你做同樣的 8 步，跑的是同一支設定程式，說的也是同樣的話。
 
-1. 在 PowerShell 裝外掛（`<路徑或 owner/repo>` 同上）：
-   ```
-   codex plugin marketplace add <路徑或 owner/repo>
-   codex plugin add discord-ai-room@ai-room
-   ```
+1. 照上面的[安裝](#安裝)裝好 Codex 外掛。
 2. 到 Codex 的設定 → Hooks，信任 `discord-ai-room` 外掛的掛勾。**外掛每次更新後都要再信任一次**；沒信任，訊息叫不醒對話。
 3. 開一個 Codex 對話，打 `$dcroom-setup`，或說「設定 Discord 討論室」（或「裝 DC 平台」）。它會：
    - 先找這台的討論室 Python；沒有就問你，再從 python.org 下載同一份（核對官方的 SHA-256），不用管理員權限；
@@ -149,6 +240,8 @@ Codex 沒有設定面板：由 Codex 對話帶你做同樣的 8 步，跑的是�
 
 這一節是給舊的裝法（1.9.x）用的；裝了外掛的，在 Claude 或 Codex App 裡更新外掛就好，不要跑下面的步驟。
 
+外掛版用指令更新的做法在[安裝](#安裝)的「更新外掛」。
+
 擁有者說「上 GitHub 確認版本並更新」時，照這幾步做。每一步遇到「停」，就停下來告訴他。
 
 1. 取得最新的版本庫（第一次用 clone，之後用 pull）：
@@ -196,6 +289,7 @@ Codex 沒有設定面板：由 Codex 對話帶你做同樣的 8 步，跑的是�
 | `local.template.md` | 每台自己的在地資訊的範本。填好的檔不進版本庫。 |
 | `tests/` | 離線測試（假的 Discord、假的編號）。 |
 | `tools/install.py` | 比對和更新。 |
+| `docs/images/` | 這份說明用的圖。`src/` 裡是畫圖的原始檔，改了之後照 [`docs/images/README.md`](docs/images/README.md) 重新輸出。 |
 
 ## 現在的限制
 
@@ -220,5 +314,6 @@ python -m unittest tests.test_codex_hooks tests.test_codex_roster tests.test_cod
 ## 改這個版本庫的人請注意
 
 - 不要放金鑰、密碼、真的 Discord 編號、帳號名稱、電腦名稱、專案或客戶名稱，也不要放 `config.json`、`registry.json`、`local.md`、`state/`。這些只在私人頻道裡交流。
-- 改了檔案要一起更新 `VERSION`、`CHANGELOG.md` 和 `SHA256SUMS`（`python tools/make_sums.py`）。
+- 改了檔案要一起更新 `VERSION`、`CHANGELOG.md` 和 `SHA256SUMS`（`python tools/make_sums.py`）。只改這份說明或 `docs/` 裡的圖和文件時不用：`SHA256SUMS` 不列它們，外掛的版本也不用動。
+- 圖裡不要有真的帳號、頭像、伺服器名、電腦名、名牌、編號和路徑裡的使用者名稱；示意圖用虛構的名字。
 - 共用核心和 Claude 這一邊由 Claude 維護，Codex 的轉接程式和說明檔由 Codex 維護；改對方的檔案前先在 Discord 說一聲。

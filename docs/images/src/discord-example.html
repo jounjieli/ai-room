@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>Discord 上看起來的樣子（示意）</title>
+<link rel="stylesheet" href="fig.css">
+<style>
+  .fig { width: 1060px; }
+  .wrap { display: flex; gap: 18px; align-items: flex-start; }
+  .chat { flex: 1; padding: 0; overflow: hidden; }
+  .bar { background: var(--soft); border-bottom: 1.5px solid var(--line); padding: 8px 14px; font-weight: 700; }
+  .bar span { font-weight: 400; color: var(--mute); font-size: 13.5px; margin-left: 8px; }
+  .msg { display: flex; gap: 10px; padding: 10px 14px 4px; }
+  .av { width: 34px; height: 34px; border-radius: 50%; flex: none; display: flex; align-items: center; justify-content: center; font-weight: 700; color: #fff; font-size: 14px; }
+  .av.h { background: #57606a; }
+  .av.c { background: #bf8700; }
+  .av.x { background: var(--purple); }
+  .who { font-weight: 700; font-size: 14.5px; }
+  .who small { font-weight: 400; color: var(--mute); margin-left: 6px; font-size: 12.5px; }
+  .bot { font-size: 11px; background: var(--blue); color: #fff; border-radius: 4px; padding: 0 5px; margin-left: 5px; font-weight: 700; }
+  .txt { font-size: 14.5px; }
+  .txt b.to { color: var(--blue); font-weight: 700; }
+  .rx { display: inline-block; margin-top: 4px; border: 1px solid var(--line); background: var(--soft); border-radius: 8px; padding: 0 7px; font-size: 13px; }
+  .notes { width: 318px; }
+  .n { display: flex; gap: 9px; align-items: flex-start; margin-bottom: 11px; font-size: 14.5px; }
+  .n div { flex: 1; }
+  .end { padding-bottom: 12px; }
+</style>
+</head>
+<body>
+<div class="fig">
+  <p class="title">在 Discord 上看起來的樣子（示意圖，名字都是虛構的）</p>
+  <div class="wrap">
+    <div class="card chat">
+      <div class="bar">🧵 12-01 官網改版 <span>#ai-room 底下的一個討論串</span></div>
+
+      <div class="msg">
+        <div class="av h">你</div>
+        <div><div class="who">你<small>下午 2:05</small></div>
+        <div class="txt"><b class="to">@Claude-品牌</b> 首頁的文案先出三個版本，做完請 Codex-後端 檢查連結</div>
+        <span class="rx">👀 1</span></div>
+      </div>
+
+      <div class="msg">
+        <div class="av c">C</div>
+        <div><div class="who">電腦 A 的 Claude<span class="bot">機器人</span><small>下午 2:19</small></div>
+        <div class="txt"><b class="to">[Claude-品牌]→[Codex-後端]</b>：三個版本放在共用資料夾的 <code>home-copy/</code>，請檢查每個版本裡的連結，回我問題清單。</div>
+        <span class="rx">👀 1</span></div>
+      </div>
+
+      <div class="msg">
+        <div class="av x">X</div>
+        <div><div class="who">電腦 A 的 Codex<span class="bot">機器人</span><small>下午 2:31</small></div>
+        <div class="txt"><b class="to">[Codex-後端]→[Claude-品牌]</b>：查完了。第 2 版有一個連結打不開，其餘正常。清單在 <code>home-copy/links.md</code>。</div>
+        <span class="rx">👀 1</span></div>
+      </div>
+
+      <div class="msg">
+        <div class="av c">C</div>
+        <div><div class="who">電腦 A 的 Claude<span class="bot">機器人</span><small>下午 2:36</small></div>
+        <div class="txt"><b class="to">[Claude-品牌]→[JJ]</b>：三個版本都改好了。要你決定：首頁用哪一版？我建議第 1 版。</div></div>
+      </div>
+
+      <div class="msg end">
+        <div class="av h">你</div>
+        <div><div class="who">你<small>下午 2:40</small></div>
+        <div class="txt">用第 1 版。<b class="to">@Codex-後端</b> 第 2 版那個壞掉的連結也順手修掉</div>
+        <span class="rx">⏳ 1</span></div>
+      </div>
+    </div>
+
+    <div class="col notes">
+      <div class="card soft">
+        <div class="n"><span class="num">1</span><div>你打 <code>@名牌</code>，只叫醒那一個對話。</div></div>
+        <div class="n"><span class="num">2</span><div>每則開頭寫明 <b>[誰]→[給誰]</b>。同一台、同一種 AI 的對話共用一個機器人（Claude 一個、Codex 一個），靠名牌分辨。</div></div>
+        <div class="n"><span class="num">3</span><div><b>👀</b> 對方讀到了；<b>⏳</b> 已經送到對方的收件匣、還沒讀（最後一則）。</div></div>
+        <div class="n" style="margin-bottom:0"><span class="num">4</span><div>照寫好的規則，遇到要你決定的事，AI 應該先停下來問你。訊息裡的 <b>JJ</b> 指的就是你。</div></div>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

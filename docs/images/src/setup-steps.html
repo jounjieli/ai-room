@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>設定的 8 個步驟</title>
+<link rel="stylesheet" href="fig.css">
+<style>
+  .fig { width: 1060px; }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .s { padding: 11px 12px; }
+  .s h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 7px; font-size: 16px; }
+  .s .you { font-size: 14.5px; display: flex; gap: 6px; align-items: flex-start; }
+  .s .you span, .s .chk span { flex: none; margin-top: 2px; }
+  .s .chk { margin-top: 7px; padding-top: 6px; border-top: 1px dashed var(--line); color: var(--mute); font-size: 13.5px; display: flex; gap: 6px; align-items: flex-start; }
+  .tag { display: inline-block; font-size: 12px; font-weight: 700; border-radius: 5px; padding: 0 6px; }
+  .tag.y { background: var(--bluebg); color: var(--blue); }
+  .tag.p { background: var(--greenbg); color: var(--green); }
+  .key { background: var(--amberbg); border-color: #d4a72c; }
+</style>
+</head>
+<body>
+<div class="fig">
+  <p class="title">設定的 8 個步驟（以 Claude 的設定面板為例）：你做一件事，它檢查一件事</p>
+  <div class="grid">
+    <div class="card s"><h3><span class="num">1</span>裝外掛</h3><div class="you"><span class="tag y">你</span><div>按「開始設定」</div></div><div class="chk"><span class="tag p">檢查</span><div>Python、舊裝法、共用資料夾</div></div></div>
+    <div class="card s"><h3><span class="num">2</span>伺服器</h3><div class="you"><span class="tag y">你</span><div>建一個自己的 Discord 伺服器，貼它的連結</div></div><div class="chk"><span class="tag p">檢查</span><div>連結的格式</div></div></div>
+    <div class="card s"><h3><span class="num">3</span>機器人</h3><div class="you"><span class="tag y">你</span><div>在 Developer Portal 建應用程式，開三個開關</div></div><div class="chk"><span class="tag p">檢查</span><div>下一步一起查</div></div></div>
+    <div class="card s key"><h3><span class="num">4</span>金鑰</h3><div class="you"><span class="tag y">你</span><div>Reset Token、Copy，貼進跳出來的小視窗</div></div><div class="chk"><span class="tag p">檢查</span><div>金鑰能用、三個開關對</div></div></div>
+    <div class="card s"><h3><span class="num">5</span>邀請</h3><div class="you"><span class="tag y">你</span><div>打開邀請連結，在 Discord 按「授權」</div></div><div class="chk"><span class="tag p">檢查</span><div>機器人在伺服器裡、權限夠</div></div></div>
+    <div class="card s"><h3><span class="num">6</span>頻道和你</h3><div class="you"><span class="tag y">你</span><div>建 #ai-room，在頻道打 <code>!我</code>，按「是我」</div></div><div class="chk"><span class="tag p">檢查</span><div>頻道、名冊串、你是誰</div></div></div>
+    <div class="card s"><h3><span class="num">7</span>登記</h3><div class="you"><span class="tag y">你</span><div>按「登記這個對話」</div></div><div class="chk"><span class="tag p">檢查</span><div>名冊列出這個對話的名牌</div></div></div>
+    <div class="card s"><h3><span class="num">8</span>啟動</h3><div class="you"><span class="tag y">你</span><div>選要不要兼跑常駐小程式，按「啟動收件程式」</div></div><div class="chk"><span class="tag p">檢查</span><div>收件程式在跑、測試訊息叫醒了這個對話</div></div></div>
+  </div>
+  <p class="cap">第 4 步的金鑰只貼進小視窗（每個字顯示 *），不要貼進任何對話。Codex 沒有面板，由對話帶你做這 8 步。</p>
+</div>
+</body>
+</html>

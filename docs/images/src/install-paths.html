@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>安裝：有 git 和沒有 git 兩條路</title>
+<link rel="stylesheet" href="fig.css">
+<style>
+  .fig { width: 1060px; }
+  .q small { font-weight: 400; display: block; font-size: 13.5px; color: var(--mute); }
+  .q { text-align: center; font-weight: 700; font-size: 16px; padding: 9px 14px; border-radius: 10px; background: var(--bluebg); color: var(--blue); width: 520px; margin: 0 auto 6px; }
+  .q code { background: #fff; }
+  .split { display: flex; gap: 18px; }
+  .path { flex: 1; }
+  .path h3 { display: flex; align-items: center; gap: 8px; }
+  .step { display: flex; gap: 9px; align-items: flex-start; margin-top: 9px; }
+  .step div { flex: 1; }
+  pre { margin: 5px 0 0; font-family: Consolas, monospace; font-size: 13.5px; background: var(--soft); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; white-space: pre-wrap; word-break: break-all; }
+  .down { text-align: center; color: var(--blue); font-size: 22px; line-height: 1; margin: 8px 0 6px; }
+  .next { display: flex; gap: 12px; }
+  .next .card { flex: 1; text-align: center; }
+  .next b { font-size: 15.5px; }
+</style>
+</head>
+<body>
+<div class="fig">
+  <p class="title">安裝外掛：先看這台電腦有沒有 git</p>
+  <div class="q">在 PowerShell 打 <code>git --version</code>，有印出版本嗎？<small>git 是抓程式碼的工具，一般電腦通常沒有；看不懂結果就走右邊</small></div>
+  <div class="split">
+    <div class="card path">
+      <h3><span class="chip g">有 git</span> 直接從 GitHub 裝</h3>
+      <div class="step"><span class="num">1</span><div>Claude：在輸入框送出，一次一行
+<pre>/plugin marketplace add jounjieli/ai-room
+/plugin install discord-ai-room@ai-room</pre></div></div>
+      <div class="step"><span class="num">2</span><div>Codex：在 PowerShell 貼上，一次一行
+<pre>codex plugin marketplace add jounjieli/ai-room
+codex plugin add discord-ai-room@ai-room</pre></div></div>
+      <div class="small" style="margin-top:9px">只用其中一種 AI，就只做那一邊。</div>
+    </div>
+    <div class="card path">
+      <h3><span class="chip c">沒有 git</span> 下載壓縮檔，用資料夾裝</h3>
+      <div class="step"><span class="num">1</span><div>在 GitHub 頁面按 <b>Code → Download ZIP</b>，解壓縮，把裡面那一層 <code>ai-room-main</code> 放到固定的位置，例如 <code>C:\ai-room-main</code></div></div>
+      <div class="step"><span class="num">2</span><div>指令跟左邊一樣，只把 <code>jounjieli/ai-room</code> 換成那個資料夾
+<pre>/plugin marketplace add C:\ai-room-main
+/plugin install discord-ai-room@ai-room</pre>
+<pre>codex plugin marketplace add "C:\ai-room-main"
+codex plugin add discord-ai-room@ai-room</pre></div></div>
+      <div class="small" style="margin-top:9px">資料夾之後不要搬走或刪掉；下載的 ZIP 檔可以刪。</div>
+    </div>
+  </div>
+  <div class="down">▼</div>
+  <div class="next">
+    <div class="card soft"><b>重開</b><br><span class="small">Claude、Codex<br>完整關掉再打開</span></div>
+    <div class="card soft"><b>Codex 多一步</b><br><span class="small">設定 → Hooks<br>信任 discord-ai-room 的掛勾</span></div>
+    <div class="card soft"><b>打開設定</b><br><span class="small">Claude 打 <code>/dcroom-setup</code><br>Codex 打 <code>$dcroom-setup</code></span></div>
+    <div class="card soft"><b>照 8 個步驟做完</b><br><span class="small">每一步做完<br>它自己檢查</span></div>
+  </div>
+</div>
+</body>
+</html>

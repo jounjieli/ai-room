@@ -1,0 +1,42 @@
+/* Shared look for the README figures. Render each page with headless Chrome at 2x (see README.md in this folder). */
+:root {
+  --ink: #1f2328;
+  --mute: #59636e;
+  --line: #d1d9e0;
+  --bg: #ffffff;
+  --soft: #f6f8fa;
+  --blue: #0969da;
+  --bluebg: #ddf4ff;
+  --green: #1a7f37;
+  --greenbg: #dafbe1;
+  --amber: #9a6700;
+  --amberbg: #fff8c5;
+  --purple: #8250df;
+  --purplebg: #fbefff;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); }
+body {
+  font-family: "Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif;
+  color: var(--ink);
+  font-size: 15px;
+  line-height: 1.5;
+}
+.fig { padding: 22px 24px 20px; }
+.title { font-size: 19px; font-weight: 700; margin: 0 0 14px; }
+.cap { color: var(--mute); font-size: 14px; margin: 14px 0 0; }
+.card { border: 1.5px solid var(--line); border-radius: 12px; background: var(--bg); padding: 12px 14px; }
+.card h3 { margin: 0 0 8px; font-size: 16px; }
+.soft { background: var(--soft); }
+.chip { display: inline-block; border-radius: 999px; padding: 2px 11px; font-size: 14px; font-weight: 700; white-space: nowrap; }
+.chip.c { background: var(--amberbg); color: var(--amber); }
+.chip.x { background: var(--purplebg); color: var(--purple); }
+.chip.o { background: var(--bluebg); color: var(--blue); }
+.chip.g { background: var(--greenbg); color: var(--green); }
+.small { color: var(--mute); font-size: 13.5px; }
+code { white-space: nowrap; font-family: Consolas, "Cascadia Mono", monospace; font-size: 14px; background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; }
+.row { display: flex; gap: 14px; align-items: stretch; }
+.col { display: flex; flex-direction: column; gap: 10px; }
+.arrow { display: flex; flex-direction: column; justify-content: center; align-items: center; color: var(--mute); font-size: 13.5px; text-align: center; min-width: 96px; }
+.arrow .a { font-size: 24px; line-height: 1; color: var(--blue); letter-spacing: -2px; }
+.num { display: inline-flex; width: 26px; height: 26px; border-radius: 50%; background: var(--blue); color: #fff; font-weight: 700; align-items: center; justify-content: center; font-size: 14px; flex: none; }
