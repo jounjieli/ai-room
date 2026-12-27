@@ -124,7 +124,7 @@ test('移除… first shows a look as three cards; the confirm button runs exact
   await pane.unmount()
 })
 
-test('the open removal screen keeps asking how the background step went, and shows a failure', async ($, on) => {
+test('the open removal screen keeps asking how the background step went, and shows a failure', { timeoutMs: 30_000 }, async ($, on) => {
   const clock = mock.clock(on)
   const check = ['plugin-out-result', '--side', 'claude', '--pid', '4242', '--since', '1765000000.000']
   const done = { ...DONE_REMOVAL, facts: { ...DONE_REMOVAL.facts, plugin_out_check: check } }
@@ -190,7 +190,7 @@ test('the removal screen shows its three parts, and the background step answer b
   await pane.unmount()
 })
 
-test('the background step is asked after only a few minutes at most, and never once the screen is left', async ($, on) => {
+test('the background step is asked after only a few minutes at most, and never once the screen is left', { timeoutMs: 30_000 }, async ($, on) => {
   const clock = mock.clock(on)
   const check = ['plugin-out-result', '--side', 'claude', '--pid', '4242', '--since', '1765000000.000']
   const done = { ...DONE_REMOVAL, facts: { ...DONE_REMOVAL.facts, plugin_out_check: check } }

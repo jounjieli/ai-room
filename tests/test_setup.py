@@ -3291,20 +3291,24 @@ class Setup(unittest.TestCase):
         note.write_text(json.dumps({"pid": os.getpid(), "files": {"ai_room.py": "0" * 64}}), "utf-8")
         (state / "poll-cursor-claude.json").write_text(json.dumps({self.CHANNEL: self.NOTICE}), "utf-8")
 
+        answered = threading.Event()
+
         def ends_when_told():  # the old collector looks at the removal note each round, and ends
-            for _ in range(200):
+            while not answered.wait(0.05):  # for as long as `start` runs: on a busy PC it is slow to begin
                 if (state / "removed-claude.json").exists():
                     held[0].close()
                     return
-                time.sleep(0.05)
         try:
             rc, out, calls = self.asked(root, {}, "check", "--step", "8")
             self.assertEqual((out["state"], (out["action"] or {}).get("id"), calls), ("todo", "start", []), out)
             self.assertIn("舊程式", out["say"])
             watcher = threading.Thread(target=ends_when_told)
             watcher.start()
-            out, starts = self.starter(root)
-            watcher.join()
+            try:
+                out, starts = self.starter(root)
+            finally:
+                answered.set()
+                watcher.join()
             self.assertEqual(len(starts), 1, "the old one ended, a new one started")
             self.assertIs(json.loads((state / "removed-claude.json").read_text("utf-8"))["restart"], True)
             self.assertEqual(self.code(root, "print(ps.still_installed('claude', 0))").strip(), "True",
