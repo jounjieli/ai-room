@@ -534,18 +534,25 @@ def app_codex():
 
 
 def app_wake():
-    """The app's codex.exe when a conversation can be left to end its turn and be woken later:
-    the app is there, waking is not turned off ("codex_wake": false), and this computer's
-    collector is running (it is what wakes them). None: wait in the Stop hook as before."""
+    """Select the handoff, not whether a queue command can run this instant.
+
+    The desktop may be busy, the collector restarting or the Store lookup temporarily
+    empty. None of these should keep a desktop turn open. Only the collector decides
+    whether it can actually queue a notice. Never run an executable named by hook env.
+    """
     try:
-        if config().get("codex_wake", True) is False or not room.receiver_alive(SIDE):
-            return None
+        if config().get("codex_wake", True) is False:
+            return False  # explicit legacy mode
     except (ValueError, OSError, KeyError, TypeError):
-        return None
-    exe = app_codex()
-    if exe is not None and not app_runs(exe):
-        return None  # the collector found no copy of codex.exe it can run here: nobody could wake it
-    return exe
+        return True  # wait() reports setup errors; never start a long wait on a bad read
+    if (os.environ.get("CODEX_INTERNAL_ORIGINATOR_OVERRIDE") == "Codex Desktop"
+            or os.environ.get("CODEX_APP_RUNTIME_CLI_PATH") or os.environ.get("CODEX_APP_TOOLS_PIPE_PATH")):
+        return True
+    # Some hook launchers do not forward the desktop environment. An earlier
+    # discovery is enough for the handoff, even after a later negative probe.
+    if known_record(room.STATE / "codex-app.json").get("exe"):
+        return True
+    return room.receiver_alive(SIDE) and app_codex() is not None
 
 
 def app_runs(exe):
@@ -563,16 +570,44 @@ def app_candidates():
     return [exe] if exe else []
 
 
+_verified_app = None  # process-local proof from a successful discovery, never from the cache file
+
+
+def _app_digest(exe):
+    digest = hashlib.sha256()
+    try:
+        with open(exe, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+        return digest.digest()
+    except (OSError, ValueError):
+        return None  # vanished file or unreadable package
+
+
 def check_app(log=None, force=False):
     """The collector finds out which copy of the app's codex.exe it can run, and writes it down for
     queuing and for the Stop hooks. Looked at when the collector starts, every 10 minutes (the app
     may have been updated, or started, and moved to another copy), and after one did not start."""
+    global _verified_app
     cache = room.STATE / "codex-app.json"
     known = room.read_json(cache, {})
     known = known if isinstance(known, dict) else {}
-    if not force and time.time() - float(known.get("checked") or 0) < 600:
+    # Fast recovery after a failed lookup, without probing on each message.
+    interval = 60 if known.get("runs") is False else 600
+    if not force and time.time() - float(known.get("checked") or 0) < interval:
         return known.get("exe") if known.get("runs") is not False else None
     tried, candidates = [], app_candidates()
+    # An empty Store lookup can be a transient PowerShell timeout. Keep only
+    # an unchanged copy verified by this collector, never an arbitrary cached
+    # path, and never after a queue failure explicitly requested a fresh probe.
+    if not candidates and not force and _verified_app and known.get("runs") is True:
+        previous, digest = _verified_app
+        if previous == known.get("exe") and digest and _app_digest(previous) == digest:
+            room.write_json(cache, {**known, "checked": time.time()})
+            if log is not None:
+                log("empty Codex app lookup; keeping the unchanged verified copy")
+            return previous
+    _verified_app = None
     for exe in candidates:
         try:
             out = subprocess.run(
@@ -583,6 +618,7 @@ def check_app(log=None, force=False):
             tried.append(f"{exe}: {type(exc).__name__}: {str(exc)[:100]}")
             continue
         if out.returncode == 0 and (out.stdout or "").strip():
+            _verified_app = (exe, _app_digest(exe))
             room.write_json(cache, {"exe": exe, "runs": True, "checked": time.time()})
             if log is not None and (known.get("exe") != exe or known.get("runs") is not True):
                 log(f"codex.exe for queuing: {exe}" + (f" (could not run: {'; '.join(tried)})" if tried else ""))
@@ -591,7 +627,7 @@ def check_app(log=None, force=False):
     first = known.get("exe") or (candidates[0] if candidates else None)
     room.write_json(cache, {"exe": first, "runs": False, "checked": time.time(), "why": "; ".join(tried)[:600]})
     if log is not None and known.get("runs") is not False:
-        log("no copy of codex.exe can be run here: conversations wait in the background as before"
+        log("no copy of codex.exe can be run here: desktop mail stays in the inbox; retrying discovery"
             + (f" ({'; '.join(tried)[:300]})" if tried else " (Codex app not found)"))
     return None
 
@@ -1016,21 +1052,25 @@ def transient(exc):
 
 
 def wait(args):
-    """Stop hook. With the app's wake available: say any mail now (the turn goes on), otherwise
+    """Stop hook. With desktop handoff enabled: say any mail now (the turn goes on), otherwise
     mark the conversation idle and let the turn end, so what the user types next goes straight in;
-    the collector wakes it when mail comes. Without it: wait here as before."""
+    the collector wakes it when mail comes. CLI-only and explicit legacy mode still wait here."""
     event = registered_event(args)
     if not event:
         return 0  # every conversation ends through here: only a registered one looks for the app
-    if app_wake() is None:
+    if not app_wake():
         return wait_blocking(args, event)
     sid, turn = event["session_id"], str(event.get("turn_id") or "")
     cancelled = cancellation(sid, turn) if turn else None
     if cancelled and cancelled.exists():
         return 0
     try:
-        config()
-        check_channel(token_for(SIDE), config()["main"])
+        target = config()
+        # Only the collector fetches and validates incoming Discord mail. While
+        # it is running the hook needs only the local inbox. Do not run a second
+        # credential helper or wait for Discord HTTP before returning control.
+        if not room.receiver_alive(SIDE):
+            check_channel(token_for(SIDE), target["main"])
     except (ValueError, OSError, RuntimeError, KeyError, TypeError, AttributeError,
             subprocess.SubprocessError, room.RateLimited) as exc:
         if not transient(exc):  # not set up, no credential, no access: nothing could wake it
@@ -1040,7 +1080,11 @@ def wait(args):
         # later, so still leave the idle mark; without it nothing wakes this conversation.
     lock = wake_lock(sid)
     if lock is None:
-        return wait_blocking(args, event)
+        # The collector can still be finishing a queue/link operation for the
+        # preceding turn. Never overwrite its receipt or pin this turn for days.
+        if cancelled is None or not cancelled.exists():
+            print(json.dumps({"systemMessage": "Discord 正在處理上一筆通知，本輪未能更新待命狀態。未讀訊息仍保留，下次對話會再檢查。"}))
+        return 0
     with lock:
         if cancelled is not None and cancelled.exists():
             return 0  # stopped by hand while this hook was starting: no mark, nothing said

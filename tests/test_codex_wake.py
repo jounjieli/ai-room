@@ -571,7 +571,7 @@ class Done:
 class WhichCopy(Fixture):
     """On some computers Windows lets only the Codex app itself run the programs inside its package
     (WinError 5 for anyone else), and the app runs a copy it put in the user's folder. The collector
-    finds the copy it can run, and when none runs, conversations wait in the background as before."""
+    finds the copy it can run. If none runs, the collector retries while desktop turns can still end."""
 
     def setUp(self):
         super().setUp()
@@ -640,7 +640,7 @@ class WhichCopy(Fixture):
         self.assertEqual((known["exe"], known["runs"]), (str(package), False))
         bridge.app_codex = self.saved["app_codex"]
         self.assertEqual(bridge.app_codex(), str(package))
-        self.assertFalse(bridge.app_runs(bridge.app_codex()))  # so conversations wait in the background
+        self.assertFalse(bridge.app_runs(bridge.app_codex()))  # the collector must wait before queuing
 
     def test_no_package_no_candidates(self):
         bridge.subprocess.run = lambda argv, **kwargs: Done(0, "PKG|\n")
@@ -658,17 +658,17 @@ class WhichCopy(Fixture):
         bridge.app_candidates = lambda: self.fail("looked again within 10 minutes")
         self.assertEqual(bridge.check_app(self.logged.append), "copy.exe")
 
-    def test_when_no_copy_runs_conversations_wait_in_the_background_and_none_is_queued(self):
+    def test_when_no_copy_runs_desktop_turns_end_but_none_is_queued(self):
         bridge.app_candidates = lambda: ["inside.exe"]
         self.versions(set())
         self.assertIsNone(bridge.check_app(self.logged.append, force=True))
-        self.assertIn("wait in the background", self.logged[0])
+        self.assertIn("stays in the inbox", self.logged[0])
         self.assertFalse(bridge.app_runs("inside.exe"))
         bridge.app_codex = lambda: "inside.exe"
         saved = (bridge.app_wake, room.receiver_alive)
         try:
             bridge.app_wake, room.receiver_alive = self.saved["app_wake"], (lambda side: True)
-            self.assertIsNone(bridge.app_wake())  # the Stop hook waits as before
+            self.assertTrue(bridge.app_wake())  # the Stop hook can still hand off
         finally:
             bridge.app_wake, room.receiver_alive = saved
         room.write_json(room.idle_path(SID), {"side": "codex", "turn_id": "turn-1", "since": time.time()})
@@ -863,17 +863,21 @@ class Busy(unittest.TestCase):
 
 
 class AppWake(unittest.TestCase):
-    def test_off_by_config_or_without_a_collector(self):
+    def test_off_by_config_or_on_cli_without_a_collector(self):
         saved = (bridge.config, room.receiver_alive, bridge.app_codex)
         try:
             bridge.app_codex = lambda: "codex.exe"
             room.receiver_alive = lambda side: True
             bridge.config = lambda: {"main": CHANNEL, "codex_wake": False}
-            self.assertIsNone(bridge.app_wake())
+            self.assertFalse(bridge.app_wake())
             bridge.config = lambda: {"main": CHANNEL}
-            self.assertEqual(bridge.app_wake(), "codex.exe")
+            self.assertTrue(bridge.app_wake())
             room.receiver_alive = lambda side: False
-            self.assertIsNone(bridge.app_wake())
+            from unittest.mock import patch
+            with patch.dict(os.environ, CODEX_INTERNAL_ORIGINATOR_OVERRIDE="cli",
+                            CODEX_APP_RUNTIME_CLI_PATH="", CODEX_APP_TOOLS_PIPE_PATH=""), \
+                    patch.object(bridge, "known_record", return_value={}):
+                self.assertFalse(bridge.app_wake())
         finally:
             bridge.config, room.receiver_alive, bridge.app_codex = saved
 
