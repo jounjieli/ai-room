@@ -70,7 +70,7 @@ UA = "DiscordBot (local-ai-room, 1.0)"
 # Read by the plugins (plugin/plugin_life.py) before they replace this shared file. Keep each on its
 # own line, as NAME = value, near the top: the plugins read them as text, without importing.
 CORE_VERSION = "2.1.1"  # the same as VERSION
-CORE_BUILD = 108  # given by tools/build_plugins.py (tools/builds.json), never by hand; counts only between equal versions
+CORE_BUILD = 109  # given by tools/build_plugins.py (tools/builds.json), never by hand; counts only between equal versions
 CORE_API = 1  # what ai_room_codex.py and the manager may use of this file; raise it when that breaks
 DATA_FORMAT = 1  # format of the shared files under ~/.ai-room; raise it when older programs would misread them
 INBOX_STAMPS = 1  # this core stamps each queued event with the registration it was queued for (THE INBOX GATE)
@@ -349,9 +349,17 @@ def config():
 
 
 def load():
-    data = read_json(REGISTRY, {})
+    """The registry for what only reads it. A registry that cannot be read for a moment is tried
+    again (registry_now); one that still cannot be read, or is not a registry, reads as an empty
+    one here. Never the start of a change, and never the ground for taking something away
+    (THE REGISTRY, CHANGED)."""
+    try:
+        data = registry_now()
+    except OSError:
+        data = {}
     data.setdefault("version", 1)
-    data.setdefault("sessions", [])
+    if not isinstance(data.get("sessions"), list):
+        data["sessions"] = []
     return data
 
 
@@ -401,6 +409,29 @@ def registry_now():
             last = exc
             time.sleep(0.05)
     raise OSError(f"the registry cannot be read now: {last}")
+
+
+# THE REGISTRY, CHANGED: whatever changes the registry reads it for certain first (registry_now), in
+# the registry lock, and writes it back with _save_soon. load() reads a registry that cannot be read
+# for a moment (another program has it open; it is being replaced) or that is not JSON as an empty
+# one: a command that added its own entry to that and wrote it back took every other conversation off
+# the registry. A command stops with nothing changed (_registry_to_change); what runs in the
+# collector's round, or after something is already made in Discord, changes nothing and goes on
+# (_drop_threads, cmd_new_thread). load() stays for what only reads.
+
+def _registry_to_change():
+    """The registry to change and write back (THE REGISTRY, CHANGED), for a command that holds the
+    registry lock. Stops the command, with nothing changed, when it cannot be read now or what is
+    there is not a registry."""
+    try:
+        data = registry_now()
+    except OSError:
+        data = None
+    if data is None or not isinstance(data.get("sessions", []), list):
+        sys.exit(f"名冊現在讀不到（{REGISTRY}），這次沒有改動任何東西。請稍後再試一次。")
+    data.setdefault("version", 1)
+    data.setdefault("sessions", [])
+    return data
 
 
 def _side_sessions(side):
@@ -1006,7 +1037,7 @@ def _check_threads(side, threads):
 
 def cmd_roster(args):
     if args.action == "list":
-        return _roster(args)
+        return _roster_list()
     _mine(args)  # THE FOLLOW, before any of these decides the conversation is not registered
     with _RegistryLock():
         rc = _roster(args)
@@ -1054,6 +1085,41 @@ def _call_line(e, with_side=False):
     return f"- 呼叫 @{e['label']}" + (f"（{e['side']}）" if with_side else "") + _alias_note(e)
 
 
+def _own_roster_note(token, cfg, side, state):
+    """The id of this computer's note of this side in the roster thread; None when it has none there
+    (publish_roster posts one). The id it wrote down is used only once Discord shows that message,
+    in the roster thread, by this side's Bot, under this computer's and side's header. It used to
+    be edited as it stood: with an id another computer wrote down (its folder copied here, a backup
+    put back; computers may share a Bot), that computer's note became this one's, and its names
+    were gone for everyone. When no id is written down (also: the file could not be read this
+    moment) or the one written down is not this computer's note, the thread is looked through
+    before a new one is posted: a second note of one computer is never taken away again, and every
+    other computer keeps reading the names on it. Raises what Discord answered when that cannot be
+    told now."""
+    thread = cfg["roster_thread"]
+    head = f"[{cfg.get('machine', '本機')}-{side}-名冊]→"
+    bot = str(((cfg.get("sides") or {}).get(side) or {}).get("bot_id") or "")
+
+    def ours(m):
+        return (isinstance(m, dict) and str(m.get("content") or "").startswith(head)
+                and (not bot or str((m.get("author") or {}).get("id") or "") == bot))
+
+    mid = str(read_json(state, {}).get("id") or "")
+    if mid:
+        try:
+            if ours(api(token, "GET", f"/channels/{thread}/messages/{mid}")):
+                return mid
+        except RateLimited:
+            raise
+        except Exception as exc:
+            if not ("404" in str(exc) or "10008" in str(exc)):  # deleted since: look for another, or post
+                raise
+    for m in api(token, "GET", f"/channels/{thread}/messages?limit=50") or []:
+        if ours(m):
+            return str(m["id"])
+    return None
+
+
 def publish_roster(side):
     """Keep one message per computer and side in the roster thread, edited on every change and
     every 30 minutes as a sign of life, so anyone can see who can be addressed and who is around."""
@@ -1063,8 +1129,15 @@ def publish_roster(side):
     if not thread or not token:
         return
     machine = cfg.get("machine", "本機")
+    try:
+        # THE REGISTRY, CHANGED: the note is what other computers take this one's tags from (a tag
+        # they may give out, a role they may delete). A registry that cannot be read now is not
+        # "nobody here": the note stays as it is, and the round publishes again (False).
+        sessions = registry_now().get("sessions")
+    except OSError:
+        return False
     names = thread_names(token)
-    mine = [e for e in load()["sessions"] if e.get("side") == side]
+    mine = [e for e in (sessions if isinstance(sessions, list) else []) if isinstance(e, dict) and e.get("side") == side]
     heads = [_call_line(e) + f"｜參加 {_where(e.get('threads'), names)}" for e in mine]
     notes = [str(e.get("note") or "") for e in mine]
 
@@ -1102,17 +1175,30 @@ def publish_roster(side):
             kept.pop()
         text = (top + "\n".join(kept + [ROSTER_CUT.format(len(rows) - len(kept))]))[:ROSTER_LIMIT]
     state = STATE / f"roster-msg-{side}.json"
-    mid = read_json(state, {}).get("id")
     body = {"content": text, "allowed_mentions": {"parse": []}}
     try:
+        mid = _own_roster_note(token, cfg, side, state)
         if mid:
             try:
                 api(token, "PATCH", f"/channels/{thread}/messages/{mid}", body)
-                return
-            except Exception:
-                pass  # deleted or not ours any more: post a new one
-        msg = api(token, "POST", f"/channels/{thread}/messages", body)
-        write_json(state, {"id": msg["id"]})
+            except RateLimited:
+                raise
+            except Exception as exc:
+                if isinstance(exc, OSError) or re.match(r"Discord 5[0-9][0-9]", str(exc)):
+                    raise  # Discord cannot be reached, or cannot answer, now
+                # Its own note, and Discord will not have it edited: deleted this moment, or the
+                # thread was closed for want of posts (an edit is none). A new one, as ever:
+                # posting opens the thread again.
+                mid = None
+    except Exception:
+        # Whose note that is, or whether the edit was taken, cannot be told now: nothing more is
+        # sent (a post now could be a second note), and the round tries again.
+        return False
+    try:
+        if not mid:
+            mid = str(api(token, "POST", f"/channels/{thread}/messages", body)["id"])
+        if str(read_json(state, {}).get("id") or "") != mid:
+            write_json(state, {"id": mid})
     except Exception:
         pass  # the roster note is best effort; the local registry is the truth
 
@@ -1165,15 +1251,22 @@ def cmd_who(args):
     return 0
 
 
+def _roster_list():
+    try:
+        sessions = registry_now().get("sessions")
+    except OSError:
+        sys.exit(f"名冊現在讀不到（{REGISTRY}），請稍後再試一次。")  # not "empty": that would be an answer
+    sessions = sessions if isinstance(sessions, list) else []
+    if not sessions:
+        print("（名冊是空的）")
+    for s in sessions:
+        print(f"[{s['label']}] {s['side']} {s['session']}  串：{', '.join(s.get('threads') or [])}"
+              + (f"  備註：{s['note']}" if s.get("note") else ""))
+    return 0
+
+
 def _roster(args):
-    data = load()
-    if args.action == "list":
-        if not data["sessions"]:
-            print("（名冊是空的）")
-        for s in data["sessions"]:
-            print(f"[{s['label']}] {s['side']} {s['session']}  串：{', '.join(s.get('threads') or [])}"
-                  + (f"  備註：{s['note']}" if s.get("note") else ""))
-        return 0
+    data = _registry_to_change()  # THE REGISTRY, CHANGED
     side, sid = _side(args), _session(args)
     entry = find(side, sid, data)
     if args.action == "register":
@@ -1191,7 +1284,7 @@ def _roster(args):
             data["sessions"].append({"side": side, "session": sid, "label": args.label, "threads": threads,
                                      "note": args.note, "joined": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                                      **new_registration(side)})
-        save(data)
+        _save_soon(data)
         print(f"已登記 [{args.label}]，參加：{', '.join(threads)}。這一輪結束後開始等訊息。")
         return 0
     if not entry:
@@ -1206,10 +1299,10 @@ def _roster(args):
         entry["threads"] = [t for t in entry["threads"] if t not in drop]
     elif args.action == "leave":
         data["sessions"] = [s for s in data["sessions"] if s is not entry]
-        save(data)
+        _save_soon(data)
         print(f"[{entry['label']}] 已離開名冊，之後不會被叫醒。")
         return 0
-    save(data)
+    _save_soon(data)
     print(f"[{entry['label']}] 現在參加：{', '.join(entry['threads'])}")
     return 0
 
@@ -1225,7 +1318,7 @@ def cmd_join_room(args):
     created = []
     others = {} if _mine(args) else _labels_elsewhere(side)  # THE FOLLOW: its entry may come along first
     with _RegistryLock():
-        data = load()
+        data = _registry_to_change()  # THE REGISTRY, CHANGED: before anything is made in Discord
         entry = find(side, sid, data)
         if entry:
             label = entry["label"]
@@ -1251,7 +1344,7 @@ def cmd_join_room(args):
             entry = {"side": side, "session": sid, "label": label, "threads": threads,
                      "note": args.note, "joined": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **new_registration(side)}
             data["sessions"].append(entry)
-        save(data)
+        _save_soon(data)  # a thread may be made by now: a replace refused for a moment is tried again
     _mine(args)  # THE FOLLOW: a new entry gets its app session id
     publish_roster(side)
     _sync_roles_quietly(side)
@@ -1278,13 +1371,13 @@ def cmd_leave_room(args):
     side, sid = _side(args), _session(args)
     _mine(args)  # THE FOLLOW: leaving from the conversation itself takes off the entry it has
     with _RegistryLock():
-        data = load()
+        data = _registry_to_change()  # THE REGISTRY, CHANGED
         entry = find(side, sid, data)
         if not entry:
             print("這個對話不在名冊上。")
             return 0
         data["sessions"] = [s for s in data["sessions"] if s is not entry]
-        save(data)
+        _save_soon(data)
     try:
         _release_left(entry["session"], side)  # ⏳ off what it will never be given
     except Exception:
@@ -2319,12 +2412,27 @@ def cmd_new_thread(args):
     print(f"已開討論串 {t['id']}  {t['name']}")
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
     _mine(args)  # THE FOLLOW
-    data = load()
-    e = find(side, sid, data) if sid else None
-    if e and t["id"] not in e["threads"]:
-        e["threads"].append(t["id"])
-        save(data)
-        print(f"  [{e['label']}] 已加入這個串")
+    if not sid:
+        return 0
+    # THE REGISTRY, CHANGED. This used to read, change and write the registry with no lock: a change
+    # another program made in between was lost. The thread is made by now, so when the registry
+    # cannot be changed this says how to join it: a stop reads as "try again", and that is a second
+    # thread.
+    lock = _registry_lock_soon(5.0)
+    if lock is not None:
+        with lock:
+            try:
+                data = registry_now()
+                e = find(side, sid, data) if isinstance(data.get("sessions"), list) else None
+                if e and t["id"] not in e.setdefault("threads", []):
+                    e["threads"].append(t["id"])
+                    _save_soon(data)
+                    print(f"  [{e['label']}] 已加入這個串")
+                return 0
+            except OSError:
+                pass
+    print(f"  名冊現在讀不到或正在被別的對話更新，還沒把這個對話加進新串。串已經開好，不要再開一次；"
+          f"已登記的對話請再跑：join --threads {t['id']}")
     return 0
 
 
@@ -3094,7 +3202,12 @@ def _sync_roles_locked(side, cfg, stamp):
     made = dict(read_json(stamp, {}).get("made") or {})
     try:
         token = token_for(side)
-        wanted = {x for e in load()["sessions"] for x in [e.get("label"), *(e.get("aliases") or [])] if x}
+        # THE REGISTRY, CHANGED: read for certain. On one that cannot be read now this stops (the
+        # error is written down, the next sync tries again); it used to delete every role of this
+        # computer's tags, as if nobody were registered.
+        here = registry_now().get("sessions")
+        wanted = {x for e in (here if isinstance(here, list) else []) if isinstance(e, dict)
+                  for x in [e.get("label"), *(e.get("aliases") or [])] if x}
         wanted |= set(_labels_elsewhere(side, strict=True))
         roles = api(token, "GET", f"/guilds/{cfg['guild']}/roles") or []
         tags = {r.get("name") for r in roles if _is_tag_role(r)}
@@ -3169,8 +3282,8 @@ def poll_once(side):
     try:  # the roster note follows the registry, and is refreshed every 30 minutes as a sign of life
         pub = read_json(STATE / f"roster-pub-{side}.json", {}).get("t", 0)
         if REGISTRY.stat().st_mtime > pub or time.time() - pub > 1800:
-            publish_roster(side)
-            write_json(STATE / f"roster-pub-{side}.json", {"t": time.time()})
+            if publish_roster(side) is not False:  # False: the registry could not be read; the next round
+                write_json(STATE / f"roster-pub-{side}.json", {"t": time.time()})
     except Exception:
         pass
     try:  # THE ROSTER VIEW, read here every 10 minutes so routing a message never has to
@@ -3382,6 +3495,32 @@ def poll_once(side):
     return activity
 
 
+def _drop_threads(ids):
+    """Take these threads off every entry's list (THE REGISTRY, CHANGED): {thread: the tags that
+    followed it}. None, with nothing changed, when the registry lock does not come, or the registry
+    cannot be read or written now: this also runs in the collector's round, which a busy or
+    unreadable registry must not stop (it used to: the lock's own message, or an empty registry
+    written back)."""
+    lock = _registry_lock_soon(5.0)
+    if lock is None:
+        return None
+    with lock:
+        try:
+            data = registry_now()
+            if not isinstance(data.get("sessions"), list):
+                return None
+            who = {}
+            for e in data["sessions"]:
+                left = [t for t in e.get("threads") or [] if t not in ids]
+                for t in set(e.get("threads") or []) & ids:
+                    who.setdefault(t, []).append(e["label"])
+                e["threads"] = left
+            _save_soon(data)
+        except OSError:
+            return None
+    return who
+
+
 def sync_threads(token, side, active_ids, force=False):
     """Threads someone follows that are no longer active: deleted (404) or closed (archived)
     are removed from everyone's list on this computer, JJ is told once. Checked every 10 min."""
@@ -3406,15 +3545,11 @@ def sync_threads(token, side, active_ids, force=False):
     if not gone:
         return []
     ids = {g[0] for g in gone}
-    with _RegistryLock():
-        data = load()
-        who = {}
-        for e in data["sessions"]:
-            left = [t for t in e.get("threads") or [] if t not in ids]
-            for t in set(e.get("threads") or []) & ids:
-                who.setdefault(t, []).append(e["label"])
-            e["threads"] = left
-        save(data)
+    who = _drop_threads(ids)
+    if who is None:  # nothing changed, nothing said: the next check finds them again
+        if force:
+            sys.exit("名冊現在讀不到或正在被別的對話更新，這次沒有改動任何東西。請稍後再跑一次 sync。")
+        return []
     cur = read_json(STATE / f"poll-cursor-{side}.json", {})
     for t in ids:
         cur.pop(t, None)
@@ -4115,8 +4250,13 @@ def _lift_automatic_pauses(cfg, sessions, ctl):
         if sid not in ctl["paused"]:
             continue
         held = (ctl.get("missed") or {}).get(sid) or {}
+        if not isinstance(held, dict):
+            held = {}
         for ch, slot in list(held.items()):
-            ids = _held_ids(slot)
+            ids = _held_ids(slot) if isinstance(slot, dict) else []
+            if not ids:  # a damaged file: a slot that stands for no message has nothing to hand over
+                held.pop(ch, None)
+                continue
             item = {"channel": ch, "main": ch == cfg["main"], "from": "暫停期間的訊息",
                     "tag": "", "id": ids[-1], "ids": ids, "n": len(ids),
                     "resume_id": ids[-1], "reg": slot.get("reg"), "direct": _pointer_names(slot)}

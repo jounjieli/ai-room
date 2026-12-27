@@ -52,6 +52,11 @@ class Desktop(unittest.TestCase):
                                     for t in (TOPIC, SECOND, OUT, ROSTER)]}
             if "/messages?" in path:
                 return self.items
+            if path.startswith(f"/channels/{ROSTER}/messages/"):  # one message, as Discord gives it
+                found = [m for m in self.items if m["id"] == path.rsplit("/", 1)[-1]]
+                if not found:
+                    raise RuntimeError('Discord 404: {"message": "Unknown Message", "code": 10008}')
+                return found[0]
             if path == f"/channels/{MAIN}":
                 return dict(id=MAIN, guild_id=GUILD, type=0,
                             permission_overwrites=[dict(id=GUILD, type=0, deny=1024)])
