@@ -263,7 +263,8 @@ class RosterCheck(unittest.TestCase):
         }
         messages = {}
         requests = []
-        cfg = {"guild": GUILD, "main": MAIN, "roster_thread": ROSTER, "machine": "PC1", "humans": [JJ]}
+        cfg = {"guild": GUILD, "main": MAIN, "roster_thread": ROSTER, "machine": "PC1", "humans": [JJ],
+               "sides": {"codex": {"bot_id": BOT}}}  # as config() gives it, from the connector
 
         def api(token, method, path, body=None, files=None):
             self.assertEqual(token, "fake.test.credential")
@@ -282,10 +283,14 @@ class RosterCheck(unittest.TestCase):
                 return main if channel == MAIN else children[channel]
             self.assertIn(channel, (MAIN, TASK, ROSTER, NEW))
             self.assertEqual(parts[3], "messages")
+            if method == "GET" and len(parts) == 5:  # one message, as Discord gives it
+                if (channel, parts[4]) not in messages:
+                    raise RuntimeError('Discord 404: {"message": "Unknown Message", "code": 10008}')
+                return messages[channel, parts[4]]
             if method == "GET":
                 return [msg for (ch, _), msg in messages.items() if ch == channel]
             mid = parts[4] if method == "PATCH" else str(500000000000001000 + len(messages))
-            messages[channel, mid] = {"id": mid, **body}
+            messages[channel, mid] = {"id": mid, "author": {"id": BOT}, **body}
             return messages[channel, mid]
 
         def invoke(*args, sid=SID):

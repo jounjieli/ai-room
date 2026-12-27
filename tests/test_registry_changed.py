@@ -72,6 +72,9 @@ class Shared(unittest.TestCase):
         self.calls, self.made, self.roles = [], [], []
         self.notes, self.down = {}, False  # the roster thread: id -> message; Discord not answering for it
         self.no_edit = None  # what Discord answers an edit there with, when it will not take one
+        self.no_post = None  # and a post
+        self.no_look = None  # and a look at one note
+        self.me = BOT  # whose token Discord says this is; None: it cannot be asked (the Codex program)
         self.noted = c.STATE / "roster-msg-claude.json"  # the id of its own note, as it wrote it down
         c.token_for = lambda side: "tok"
         c.api = self.api
@@ -90,6 +93,10 @@ class Shared(unittest.TestCase):
             return self.roster_thread(method, path[len(f"/channels/{ROSTER}/messages"):], body)
         if method != "GET":
             return {"id": "999"}
+        if path == "/users/@me":
+            if not self.me:
+                raise ValueError("Discord API 路徑超出這個工具的使用範圍。")
+            return {"id": self.me, "bot": True}
         if path.startswith("/guilds/1/threads/active"):
             return {"threads": []}
         if path == "/guilds/1/roles":
@@ -103,6 +110,8 @@ class Shared(unittest.TestCase):
         if self.down:
             raise RuntimeError("Discord 503: upstream connect error")
         if method == "POST" and not rest:
+            if self.no_post:
+                raise RuntimeError(self.no_post)
             mid = f"5000000000000001{len(self.notes):02d}"
             self.notes[mid] = {"id": mid, "author": {"id": BOT}, "content": body["content"]}
             return self.notes[mid]
@@ -111,6 +120,8 @@ class Shared(unittest.TestCase):
         mid = rest.lstrip("/")
         if mid not in self.notes:
             raise RuntimeError('Discord 404: {"message": "Unknown Message", "code": 10008}')
+        if method == "GET" and self.no_look:
+            raise RuntimeError(self.no_look)
         if method == "PATCH":
             if self.no_edit:
                 raise RuntimeError(self.no_edit)
@@ -122,6 +133,12 @@ class Shared(unittest.TestCase):
         self.notes[mid] = {"id": mid, "author": {"id": BOT},
                            "content": f"[{machine}-claude-名冊]→[JJ]：{machine} 的 Claude 對話\n{row}"}
         return self.notes[mid]["content"]
+
+    def settings(self, **claude):
+        """config.json with this for the Claude side (no bot_id unless given)."""
+        cfg = json.loads((self.home / "config.json").read_text("utf-8"))
+        cfg["sides"] = {"claude": {"token_file": "", **claude}}
+        (self.home / "config.json").write_text(json.dumps(cfg), "utf-8")
 
     def own_notes(self):
         return [m["id"] for m in self.notes.values() if m["content"].startswith("[T-claude-名冊]→")]
@@ -357,6 +374,184 @@ class RosterNote(Shared):
         self.publish("claude")
         self.assertEqual(len(self.own_notes()), 1)
         self.assertEqual(json.loads(self.noted.read_text("utf-8"))["id"], self.own_notes()[0])
+
+
+ONE = {"side": "claude", "session": OTHER, "label": "Claude-乙", "threads": ["main"]}
+NOT_ONE = {  # what registry.json may hold that is not a registry
+    "no list of conversations": {"sessions": "wrong"},
+    "no conversations at all": {"v": 1},
+    "an entry that is nothing": {"sessions": [None]},
+    "one whole entry and one that is nothing": {"sessions": [ONE, None]},
+    "one whole entry and one of no side": {"sessions": [ONE, {"session": ME, "label": "Claude-甲"}]},
+    "not even an object": [ONE],
+    "an entry without its tag": {"sessions": [ONE, {"side": "claude", "session": ME, "threads": []}]},
+    "threads that are no list": {"sessions": [dict(ONE, threads=123)]},
+    "a thread that is no text": {"sessions": [dict(ONE, threads=["main", 5])]},
+    "another name that is no text": {"sessions": [dict(ONE, aliases=[1])]},
+}
+
+
+class NotARegistry(Shared):
+    """What is in registry.json but is not a registry is neither nobody registered nor the part of
+    it that can be read (registry_now, NotARegistry)."""
+
+    def hold(self, what):
+        self.file.write_text(json.dumps(what, ensure_ascii=False), "utf-8")
+        return self.file.read_bytes()
+
+    def test_it_is_never_published_as_nobody_here_nor_by_halves(self):
+        for name, what in NOT_ONE.items():  # the last ones used to stop it with a TypeError
+            with self.subTest(name):
+                self.notes.clear(), self.calls.clear()
+                old = self.note("500000000000000002", "T", "- 呼叫 @Claude-乙｜參加 主頻道")
+                self.core.write_json(self.noted, {"id": "500000000000000002"})
+                self.hold(what)
+                self.assertIs(self.publish("claude"), False, "not published")
+                self.assertEqual(self.notes["500000000000000002"]["content"], old, "it used to read 目前沒有, or one name of two")
+                self.assertEqual(self.written(), [], "nothing was sent")
+                self.assertTrue(self.core.ROSTER_HELD.get("claude"), "and it says why")
+
+    def test_a_registry_with_nobody_on_it_is_published_as_that(self):
+        self.note("500000000000000002", "T", "- 呼叫 @Claude-乙｜參加 主頻道")
+        self.core.write_json(self.noted, {"id": "500000000000000002"})
+        self.hold({"version": 1, "sessions": []})
+        self.assertIsNot(self.publish("claude"), False)
+        self.assertIn("（目前沒有）", self.notes["500000000000000002"]["content"])
+        self.assertNotIn("claude", self.core.ROSTER_HELD)
+
+    def test_no_command_changes_it(self):
+        for name, what in NOT_ONE.items():
+            with self.subTest(name):
+                self.calls.clear()
+                before = self.hold(what)
+                for why, _ in (self.join_room(), self.roster("register", session=ME, label="Claude-新"),
+                               self.roster("join", threads=T1), self.roster("leave"), self.roster("list")):
+                    self.assertIn("不是名冊", str(why), "it says what is wrong; trying again later mends nothing")
+                    self.assertNotIn("稍後再試", str(why))
+                self.assertEqual(self.file.read_bytes(), before, "the file is as it was")
+                self.assertEqual(self.written(), [], "and nothing was made in Discord")
+
+    def test_what_only_reads_takes_it_for_unreadable(self):
+        self.hold(NOT_ONE["one whole entry and one that is nothing"])
+        with self.assertRaises(OSError):
+            self.core._side_sessions("claude")  # the round reads nothing for anybody, and says so
+        self.assertEqual(self.core.load()["sessions"], [])
+        self.assertIsNone(self.core._drop_threads({T1}), "and nothing is taken off it")
+
+    def test_no_role_is_deleted_on_it(self):
+        c = self.core
+        stamp = c.STATE / "roles-sync.json"
+        c.write_json(stamp, {"t": 0, "made": {"900": "Claude-乙"}})
+        self.roles = [{"id": "900", "name": "Claude-乙", "permissions": "0", "mentionable": True}]
+        self.hold(NOT_ONE["no list of conversations"])
+        c._sync_roles_locked("claude", c.config(), stamp)
+        self.assertEqual(self.written(), [], "nobody on the list is not what it says")
+        self.assertEqual(json.loads(stamp.read_text("utf-8"))["made"], {"900": "Claude-乙"})
+
+
+class Held(Shared):
+    """A roster note that was not published: nothing is posted in its place, and it is said why."""
+
+    def setUp(self):
+        super().setUp()
+        self.note("500000000000000002", "T", "- 舊的")
+        self.core.write_json(self.noted, {"id": "500000000000000002"})
+        self.stamp = self.core.STATE / "roster-pub-claude.json"
+
+    # -- whose Bot this side is ---------------------------------------------------------------------
+
+    def test_settings_without_the_bots_id_ask_discord_who_it_is(self):
+        self.settings()
+        self.assertIsNot(self.publish("claude"), False)
+        self.assertIsNot(self.publish("claude"), False)
+        self.assertEqual([w[0] for w in self.written()], ["PATCH", "PATCH"], "its own note, edited where it is")
+        self.assertEqual([c[1] for c in self.calls].count("/users/@me"), 1, "asked once in a run")
+
+    def test_a_bot_that_cannot_be_told_publishes_nothing(self):
+        self.settings()
+        self.me = None  # as in the Codex program, kept to the room's channels
+        self.assertIs(self.publish("claude"), False)
+        self.assertEqual(self.written(), [], "it used to take the note for its own by the header alone")
+        self.assertIn("bot_id", self.core.ROSTER_HELD["claude"])
+
+    def test_another_bots_note_under_this_computers_header_is_left_alone(self):
+        self.notes["500000000000000002"]["author"] = {"id": "400000000000000009"}
+        self.assertIs(self.publish("claude"), False)
+        self.assertEqual(self.written(), [], "no edit, and no note of its own beside it at every publishing")
+        self.assertIn("bot_id", self.core.ROSTER_HELD["claude"])
+
+    def test_in_the_thread_only_its_own_bots_note_is_found_again(self):
+        self.noted.unlink()
+        self.notes["500000000000000002"]["author"] = {"id": "400000000000000009"}
+        self.publish("claude")
+        self.assertEqual([w[0] for w in self.written()], ["POST"], "the other Bot's is not taken for its own")
+
+    # -- an edit Discord will not take ---------------------------------------------------------------
+
+    def test_an_edit_refused_for_want_of_a_permission_posts_no_second_note(self):
+        self.no_edit = 'Discord 403: {"message": "Missing Permissions", "code": 50013}'
+        self.assertIs(self.publish("claude"), False)
+        self.assertEqual(self.own_notes(), ["500000000000000002"], "it used to post a new note at every publishing")
+        self.assertIn("50013", self.core.ROSTER_HELD["claude"])
+
+    def test_discords_error_code_is_read_as_the_number_it_is(self):
+        self.no_edit = 'Discord 403: {"message": "Missing Permissions", "code": 500830}'  # not 50083
+        self.assertIs(self.publish("claude"), False)
+        self.assertEqual(self.own_notes(), ["500000000000000002"], "no second note")
+        self.no_edit = None
+        self.no_look = 'Discord 403: {"message": "Missing Access (404 elsewhere)", "code": 50001}'  # not a 404
+        self.assertIs(self.publish("claude"), False)
+        self.assertEqual(self.own_notes(), ["500000000000000002"], "it is not looked for anew, nor posted")
+        self.assertEqual([w[0] for w in self.written()], ["PATCH"], "the one edit Discord refused, and no post")
+
+    def test_a_note_deleted_as_it_was_edited_is_posted_again(self):
+        self.no_edit = 'Discord 404: {"message": "Unknown Message", "code": 10008}'
+        self.assertIsNot(self.publish("claude"), False)
+        self.assertEqual([w[0] for w in self.written()], ["PATCH", "POST"])
+        self.assertNotEqual(json.loads(self.noted.read_text("utf-8"))["id"], "500000000000000002")
+
+    def test_a_post_discord_refused_is_not_a_published_note(self):
+        self.notes.clear()
+        self.no_post = 'Discord 403: {"message": "Missing Access", "code": 50001}'
+        self.assertIs(self.publish("claude"), False, "it used to count as published")
+        self.assertIn("50001", self.core.ROSTER_HELD["claude"])
+
+    # -- in the round, and in a command --------------------------------------------------------------
+
+    def test_the_round_does_not_try_a_held_note_again_in_every_round(self):
+        self.core.publish_roster = self.publish
+        self.no_edit = 'Discord 403: {"message": "Missing Permissions", "code": 50013}'
+        self.core._roster_round("claude")
+        held = json.loads(self.stamp.read_text("utf-8"))
+        self.assertIn("50013", held["why"])
+        self.assertEqual(held["t"], 0, "not counted as published")
+        sent = len(self.calls)
+        self.core._roster_round("claude")
+        self.assertEqual(len(self.calls), sent, "nothing is asked of Discord again so soon")
+        self.core.write_json(self.stamp, {**held, "held": held["held"] - self.core.ROSTER_HOLD - 1})
+        self.no_edit = None
+        self.core._roster_round("claude")
+        self.assertEqual(set(json.loads(self.stamp.read_text("utf-8"))), {"t"}, "published, when Discord takes it again")
+        self.assertIn("Claude-乙", self.notes["500000000000000002"]["content"])
+
+    def test_the_round_tries_again_at_once_when_only_the_registry_could_not_be_read(self):
+        self.core.publish_roster = self.publish
+        with unreadable():
+            try:
+                self.core._roster_round("claude")
+            except OSError:
+                pass  # the round goes on (it catches what this raises)
+        self.assertFalse(self.stamp.exists(), "nothing held, nothing published")
+        self.core._roster_round("claude")
+        self.assertIn("Claude-乙", self.notes["500000000000000002"]["content"])
+
+    def test_a_command_says_when_the_roster_thread_was_not_updated(self):
+        self.core.publish_roster = self.publish
+        self.down = True
+        why, said = self.join_room(new=())
+        self.assertIsNone(why)
+        self.assertIn("名冊串這次沒有更新", said)
+        self.assertEqual(self.entry(ME)["label"], "Claude-甲", "the registration itself is kept")
 
 
 class Rounds(Fixture):
