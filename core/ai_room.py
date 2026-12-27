@@ -69,8 +69,8 @@ API = "https://discord.com/api/v10"
 UA = "DiscordBot (local-ai-room, 1.0)"
 # Read by the plugins (plugin/plugin_life.py) before they replace this shared file. Keep each on its
 # own line, as NAME = value, near the top: the plugins read them as text, without importing.
-CORE_VERSION = "2.1.1"  # the same as VERSION
-CORE_BUILD = 113  # given by tools/build_plugins.py (tools/builds.json), never by hand; counts only between equal versions
+CORE_VERSION = "2.1.2"  # the same as VERSION
+CORE_BUILD = 114  # given by tools/build_plugins.py (tools/builds.json), never by hand; counts only between equal versions
 CORE_API = 1  # what ai_room_codex.py and the manager may use of this file; raise it when that breaks
 DATA_FORMAT = 1  # format of the shared files under ~/.ai-room; raise it when older programs would misread them
 INBOX_STAMPS = 1  # this core stamps each queued event with the registration it was queued for (THE INBOX GATE)
