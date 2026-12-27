@@ -1,4 +1,4 @@
-﻿param([string]$RenderTo, [switch]$Exercise)
+﻿param([string]$RenderTo, [switch]$Exercise, [string]$RenderRosterTo)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase
 [xml]$markup=Get-Content (Join-Path $PSScriptRoot 'RoomControl.xaml') -Raw -Encoding UTF8
@@ -62,6 +62,7 @@ function Find-PythonRuntime {
 function Set-Working([bool]$on) {
     (Find-Control Form).IsEnabled=!$on
     (Find-Control Refresh).IsEnabled=!$on
+    (Find-Control Roster).IsEnabled=!$on -and $script:state.ready
     (Find-Control Save).IsEnabled=!$on -and $script:state.ready
     (Find-Control Busy).Visibility=if($on){'Visible'}else{'Hidden'}
 }
@@ -108,6 +109,10 @@ function Confirm-Operation([string]$verb,[string]$client) {
 (Find-Control CodexStart).Add_Click({Confirm-Operation activate codex})
 (Find-Control ClaudeStart).Add_Click({Confirm-Operation activate claude})
 (Find-Control Refresh).Add_Click({Invoke-RoomAction status})
+. (Join-Path $PSScriptRoot 'RoomRoster.ps1')
+(Find-Control Roster).Add_Click({
+    try{Show-RoomRoster}catch{Set-Notice $_.Exception.Message $true}
+})
 (Find-Control Auto).Add_Checked({Update-Captions})
 (Find-Control Notify).Add_Checked({Update-Captions})
 (Find-Control Defaults).Add_Click({Set-Values auto @(40,300,600); Set-Notice '已填入預設值，按儲存後生效。'})
@@ -123,6 +128,7 @@ function Confirm-Operation([string]$verb,[string]$client) {
     }
 })
 $window.Add_Closing({param($sender,$eventArgs) if($script:job){$eventArgs.Cancel=$true; Set-Notice '正在處理，完成後即可關閉。'}})
+if($RenderRosterTo){Show-RoomRoster $RenderRosterTo; return}
 if($RenderTo){
     function Wait-ForAction {
         $until=[DateTime]::UtcNow.AddSeconds(90)

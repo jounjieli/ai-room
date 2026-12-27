@@ -54,7 +54,15 @@ def read_config():
 
 
 def configured(data):
-    return bool(data.get("main") and data.get("guild") and isinstance(data.get("sides"), dict))
+    if not data.get("main") or not data.get("guild"):
+        return False
+    if isinstance(data.get("sides"), dict):
+        return True
+    # The setup wizard stores per-client entries separately. Never merge them into config.json.
+    extra = life.read_json(life.ROOM / "sides.json", {})
+    sides = extra.get("sides") if isinstance(extra, dict) else None
+    return isinstance(sides, dict) and any(isinstance(sides.get(key), dict) and sides[key].get("bot_id")
+                                          for key in ("codex", "claude"))
 
 
 def save(mode, values, revision):
@@ -149,6 +157,10 @@ def install(side):
     if not before or presence == "absent":
         call("marketplace", "add", str(ROOT))
     if side == "claude":
+        sources = life.read_json(where / "plugins" / "known_marketplaces.json", {})
+        origin = (sources.get("ai-room") or {}).get("source") or {}
+        if origin.get("source") in ("github", "git") and not call("marketplace", "update", "ai-room"):
+            raise ValueError("Claude 無法更新 ai-room 市集，尚未執行外掛更新。請核對市集連線。")
         ok = call("update" if before else "install", ID, "--scope", "user")
     else:
         ok = call("add", ID)

@@ -25,6 +25,19 @@ class Control(unittest.TestCase):
         self.data = dict(main="1", guild="2", sides={}, extra=[1], limits={"other": 99})
         m.CONFIG.write_text(json.dumps(self.data), encoding="utf8")
 
+    def test_wizard_keeps_sides_in_its_own_file(self):
+        m = self.m
+        self.data.pop("sides")
+        m.CONFIG.write_text(json.dumps(self.data), encoding="utf8")
+        self.assertFalse(m.configured(self.data))
+        side = self.root / "sides.json"
+        side.write_text(json.dumps({"sides": {"codex": {"bot_id": "1", "token_file": "private"}}}), "utf8")
+        before = side.read_bytes()
+        self.assertTrue(m.configured(self.data))
+        m.save("notify", [7, 11, 20], m.read_config()[1])
+        self.assertNotIn("sides", m.read_config()[0])
+        self.assertEqual(side.read_bytes(), before)
+
     def test_save_retains_fields_and_rejects_stale_form(self):
         m = self.m
         old = m.read_config()[1]
@@ -62,6 +75,27 @@ class Control(unittest.TestCase):
                     self.assertFalse(m.state("codex", [])["receiving"])
             recv["core"]["build"] = 106
             self.assertFalse(m.state("codex", [])["effective"])
+
+    def test_claude_remote_market_refresh(self):
+        m = self.m
+        for source, code in (("directory", 0), ("github", 0), ("git", 1)):
+            market = {"ai-room": {"source": {"source": source}}}
+            with self.subTest(source=source), patch.object(m, "installed", return_value=self.root), \
+                    patch.object(m, "bundle", return_value=dict(side="claude", build=108)), \
+                    patch.object(m, "same_package", side_effect=[False, True]), \
+                    patch.object(m.life, "read_json", return_value=market), \
+                    patch.object(m.life, "app_presence", return_value="installed"), \
+                    patch.object(m.life, "app_cli", return_value=("tool", "")), \
+                    patch.object(m.life, "_app_run", return_value=(code, "")) as cli:
+                if code:
+                    with self.assertRaisesRegex(ValueError, "市集"):
+                        m.install("claude")
+                else:
+                    m.install("claude")
+                expected = [] if source == "directory" else [["plugin", "marketplace", "update", "ai-room"]]
+                if not code:
+                    expected.append(["plugin", "update", m.ID, "--scope", "user"])
+                self.assertEqual(expected, [call.args[3] for call in cli.call_args_list])
 
     def test_failed_cli_is_never_success(self):
         m = self.m

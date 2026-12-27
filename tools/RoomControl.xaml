@@ -18,6 +18,7 @@
  <DockPanel Margin="28,20">
   <DockPanel DockPanel.Dock="Top" Margin="0,0,0,15">
    <Button x:Name="Refresh" DockPanel.Dock="Right" Content="重新整理" VerticalAlignment="Center" Margin="0"/>
+   <Button x:Name="Roster" DockPanel.Dock="Right" Content="討論串與名冊" VerticalAlignment="Center" Background="#0B7167" Foreground="White"/>
    <StackPanel><TextBlock FontWeight="Bold" FontSize="23" Text="Discord AI 討論室"/><TextBlock x:Name="Device" Margin="0,5,0,0" Style="{StaticResource muted}" Text="正在讀取本機狀態…"/></StackPanel>
   </DockPanel>
   <StackPanel DockPanel.Dock="Bottom">
