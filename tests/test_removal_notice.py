@@ -46,16 +46,22 @@ class RemovalNotice(unittest.TestCase):
         self.cleaner_claim(side)
         return root
 
-    def run_with_discord(self, root, entry, fail=(), token=True):
+    def run_with_discord(self, root, entry, fail=(), token=True, note="own", gone=False):
         """`entry` run with Discord answered by a stand-in. Its report, and every call with whether
-        the side was still on the install record when the call was made."""
+        the side was still on the install record when the call was made. `note`: what a look at the
+        roster note shows ("own": this side's Bot's, under this computer's header); `gone`: no such
+        message."""
         return self.py_in(
             self.env, root,
-            f"calls, fail, token = [], {list(fail)!r}, {token!r}",
+            f"calls, fail, token, note, gone = [], {list(fail)!r}, {token!r}, {note!r}, {gone!r}",
             "def call(side, tok, method, path, body=None):",
             "    calls.append({'side': side, 'token': tok, 'method': method, 'path': path, 'body': body,",
             "                  'still': bool(p.mine_of(p.record(), side))})",
             "    if any(f in path for f in fail): raise RuntimeError('Discord 403: Missing Permissions')",
+            "    if method == 'GET' and '/messages/' in path:",
+            "        if gone: raise RuntimeError('Discord 404: {\"message\": \"Unknown Message\", \"code\": 10008}')",
+            "        return note if note != 'own' else {'id': path.rsplit('/', 1)[1], 'channel_id': path.split('/')[2],",
+            "            'author': {'id': '400000000000000001'}, 'content': '[TEST-' + side + '-名冊]→[JJ]：TEST 的對話'}",
             "p.discord_call = call; p.side_token = lambda side: ('token-' + side) if token else ''",
             f"print(json.dumps({{'report': {entry}, 'calls': calls}}, ensure_ascii=False))")
 
@@ -144,6 +150,83 @@ class RemovalNotice(unittest.TestCase):
         self.assertEqual(out["calls"], [], "nothing is taken, so nothing is said")
         self.assertNotIn("notice", out["report"])
         self.assertIn("claude", self.rec()["sides"])
+
+    # -- the roster note: deleted only once Discord shows it is this side's own (roster_note_ours)
+
+    NOTE = f"/channels/{ROSTER}/messages/500000000000000001"
+    TAKE = "p.discord_cleanup('claude', False, {}, False)"
+
+    def note_calls(self, out):
+        return [(c["method"], c["path"]) for c in out["calls"] if "/messages/" in c["path"]]
+
+    def test_the_roster_note_is_looked_at_before_it_is_deleted(self):
+        out = self.run_with_discord(self.gone("claude"), self.TAKE)
+        self.assertEqual(self.note_calls(out), [("GET", self.NOTE), ("DELETE", self.NOTE)])
+        self.assertEqual(out["report"]["done"], ["名冊串裡這台這一邊的那則"])
+        self.assertEqual((out["report"]["failed"], out["report"]["kept"]), ([], []))
+
+    def test_a_note_that_is_not_this_sides_own_is_never_deleted(self):
+        """The id written down may be another computer's (the shared folder copied here, a backup
+        restored): it used to be deleted as it stood."""
+        own = {"id": "500000000000000001", "channel_id": ROSTER, "author": {"id": "400000000000000001"},
+               "content": "[TEST-claude-名冊]→[JJ]：TEST 的 Claude 對話"}
+        for name, note, why in (
+                ("another computer's", dict(own, content="[PC2-claude-名冊]→[JJ]：PC2 的 Claude 對話"), "開頭不是這台這一邊"),
+                ("the other side's", dict(own, content="[TEST-codex-名冊]→[JJ]：TEST 的 Codex 對話"), "開頭不是這台這一邊"),
+                ("a header cut short", dict(own, content="[TEST-claude-名"), "開頭不是這台這一邊"),
+                ("another Bot's", dict(own, author={"id": "400000000000000009"}), "不是這一邊的機器人貼的"),
+                ("nobody's", {k: v for k, v in own.items() if k != "author"}, "不是這一邊的機器人貼的"),
+                ("in another channel", dict(own, channel_id="200000000000000009"), "不是名冊串裡記下的那一則"),
+                ("in no channel it names", {k: v for k, v in own.items() if k != "channel_id"}, "不是名冊串裡記下的那一則"),
+                ("without its id", {k: v for k, v in own.items() if k != "id"}, "不是名冊串裡記下的那一則"),
+                ("another message", dict(own, id="500000000000000009"), "不是名冊串裡記下的那一則"),
+                ("no message at all", None, "不是一則訊息"), ("a list", [own], "不是一則訊息")):
+            with self.subTest(name):
+                out = self.run_with_discord(self.gone("claude"), self.TAKE, note=note)
+                self.assertEqual(self.note_calls(out), [("GET", self.NOTE)], "looked at, and left")
+                kept, = out["report"]["kept"]
+                self.assertIn(why, kept)
+                self.assertIn("手動", kept, "the owner is told it is his to delete")
+                self.assertEqual((out["report"]["done"], out["report"]["failed"]), ([], []))
+            self.tearDown()
+            self.setUp()
+
+    def test_a_note_that_cannot_be_looked_at_now_is_left(self):
+        out = self.run_with_discord(self.gone("claude"), self.TAKE, fail=(self.NOTE,))
+        self.assertEqual(self.note_calls(out), [("GET", self.NOTE)])
+        failed, = out["report"]["failed"]
+        self.assertIn("核對不了", failed)
+        self.assertIn("沒刪", failed)
+        self.assertEqual(out["report"]["done"], [])
+
+    def test_a_note_discord_no_longer_has_counts_as_gone(self):
+        out = self.run_with_discord(self.gone("claude"), self.TAKE, gone=True)
+        self.assertEqual(self.note_calls(out), [("GET", self.NOTE)])
+        self.assertEqual(out["report"]["done"], ["名冊串裡這台這一邊的那則（已經不在）"])
+
+    def test_a_side_whose_bot_cannot_be_told_deletes_no_note(self):
+        out = self.run_with_discord(self.gone("claude"), f"(setattr(p, 'side_bot', lambda side: ''), {self.TAKE})[1]")
+        self.assertEqual(self.note_calls(out), [], "nothing to tell its own note by: not even looked at")
+        kept, = out["report"]["kept"]
+        self.assertIn("機器人的編號", kept)
+        self.assertIn("手動", kept)
+
+    def test_the_codex_sides_bot_is_the_one_its_own_program_has(self):
+        """Where the shared settings do not give the Codex Bot (the Codex program takes it from its
+        connector), the removal asks that program, as it does for the token."""
+        root = self.gone("codex")
+        cfg = json.loads((self.room / "config.json").read_text("utf-8"))
+        cfg["sides"] = {}
+        (self.room / "config.json").write_text(json.dumps(cfg), "utf-8")
+        out = self.py_in(
+            self.env, root,
+            "class Program:",
+            "    @staticmethod",
+            "    def config(): return {'sides': {'codex': {'bot_id': '400000000000000007'}}}",
+            "p.side_entry = lambda side: {}",
+            "p._room_module = lambda name: Program",
+            "print(json.dumps({'codex': p.side_bot('codex'), 'claude': p.side_bot('claude')}))")
+        self.assertEqual(out, {"codex": "400000000000000007", "claude": ""})
 
     def test_a_removal_by_hand_says_nothing(self):
         root = self.gone("claude")

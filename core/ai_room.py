@@ -70,7 +70,7 @@ UA = "DiscordBot (local-ai-room, 1.0)"
 # Read by the plugins (plugin/plugin_life.py) before they replace this shared file. Keep each on its
 # own line, as NAME = value, near the top: the plugins read them as text, without importing.
 CORE_VERSION = "2.1.1"  # the same as VERSION
-CORE_BUILD = 110  # given by tools/build_plugins.py (tools/builds.json), never by hand; counts only between equal versions
+CORE_BUILD = 111  # given by tools/build_plugins.py (tools/builds.json), never by hand; counts only between equal versions
 CORE_API = 1  # what ai_room_codex.py and the manager may use of this file; raise it when that breaks
 DATA_FORMAT = 1  # format of the shared files under ~/.ai-room; raise it when older programs would misread them
 INBOX_STAMPS = 1  # this core stamps each queued event with the registration it was queued for (THE INBOX GATE)
@@ -398,23 +398,37 @@ def find(side, session, data=None):
 class NotARegistry(OSError):
     """What registry.json holds is not a registry (registry_now). An OSError: whatever holds for a
     registry that cannot be read now holds for it (nothing is changed, nothing is taken away, here
-    or in Discord), and it does not pass with a second try."""
+    or in Discord), and it does not pass with a second try. `data`: what is there, only to say what
+    is wrong with it (setup names the entries: collected() in plugin_setup.py), never to go on with."""
+    data = None
+
+
+def _is_entry(e):
+    """Whether `e` is a registry entry as this program writes one: a conversation with its side, its
+    id and its tag; the threads it follows and its other names, where it has them, lists of text."""
+    def texts(x):
+        return x is None or (isinstance(x, list) and all(isinstance(t, str) for t in x))
+
+    return (isinstance(e, dict) and isinstance(e.get("side"), str) and e["side"] in ("claude", "codex")
+            and isinstance(e.get("session"), str) and bool(e["session"])
+            and isinstance(e.get("label"), str) and bool(e["label"])
+            and texts(e.get("threads")) and texts(e.get("aliases")))
 
 
 def _is_registry(data):
     """Whether `data` is a registry as this program writes one, so that nothing in that file can
     break a round or be published by halves (as _view_shape, for the roster view): a list of
-    conversations, each an entry with its side, its id and its tag; the threads it follows and
-    its other names, where it has them, lists of text."""
-    def texts(x):
-        return x is None or (isinstance(x, list) and all(isinstance(t, str) for t in x))
-
+    conversations, each of them an entry (_is_entry)."""
     sessions = data.get("sessions") if isinstance(data, dict) else None
-    return isinstance(sessions, list) and all(
-        isinstance(e, dict) and e.get("side") in ("claude", "codex")
-        and isinstance(e.get("session"), str) and e["session"]
-        and isinstance(e.get("label"), str) and e["label"]
-        and texts(e.get("threads")) and texts(e.get("aliases")) for e in sessions)
+    return isinstance(sessions, list) and all(_is_entry(e) for e in sessions)
+
+
+def _wrong_entries(data):
+    """The tags of the entries that keep `data` from being a registry (_is_entry), "" for one with
+    no tag to name it by, five at most; [] when it holds no list of conversations at all."""
+    sessions = data.get("sessions") if isinstance(data, dict) else None
+    return [str(e.get("label") or "")[:40] if isinstance(e, dict) else ""
+            for e in (sessions if isinstance(sessions, list) else []) if not _is_entry(e)][:5]
 
 
 def registry_now():
@@ -434,7 +448,9 @@ def registry_now():
             time.sleep(0.05)
             continue
         if not _is_registry(data):
-            raise NotARegistry(f"what is in {REGISTRY} is not a registry")
+            wrong = NotARegistry(f"what is in {REGISTRY} is not a registry")
+            wrong.data = data
+            raise wrong
         return data
     raise OSError(f"the registry cannot be read now: {last}")
 
@@ -1164,7 +1180,7 @@ def _own_roster_note(token, cfg, side, state):
 
 _BOT_IS = {}  # side -> the id Discord gave for its token, asked once in a run (_roster_bot)
 ROSTER_HELD = {}  # side -> why its roster note was not published the last time (publish_roster)
-ROSTER_HOLD = 300  # seconds before the round tries a note again that Discord's side held up
+ROSTER_RETRY = 300  # seconds before the round tries a note again that Discord's side held up
 
 
 def _roster_bot(token, cfg, side):
@@ -1208,7 +1224,7 @@ def _roster_round(side):
     stamp = STATE / f"roster-pub-{side}.json"
     was = read_json(stamp, {})
     pub, now = was.get("t", 0), time.time()
-    if not (REGISTRY.stat().st_mtime > pub or now - pub > 1800) or now - float(was.get("held") or 0) < ROSTER_HOLD:
+    if not (REGISTRY.stat().st_mtime > pub or now - pub > 1800) or now - float(was.get("held") or 0) < ROSTER_RETRY:
         return
     if publish_roster(side) is not False:  # False: nothing was published; the registry could not be read, or:
         write_json(stamp, {"t": time.time()})
@@ -3350,6 +3366,11 @@ def poll_once(side):
     allow = _allowed(cfg)
     try:
         sessions = _side_sessions(side)
+    except NotARegistry as exc:
+        # THE ROUND'S REPORT: what is there is not a registry, and no later round mends that. Nothing
+        # is read and no position moves on, so nothing is lost; which entries are wrong is told here
+        _note_round(side, skipped="registry", wrong=_wrong_entries(exc.data))
+        return False
     except OSError:
         # THE ROUND'S REPORT: the registry cannot be read this moment. That is not "nobody is
         # registered": nothing is read, and no take-over is said (the next round reads it again)
@@ -5016,7 +5037,9 @@ def _note_round(side, whole=False, **read):
     "held": True when it handed out nothing of what it read (build 101: a channel could not be read
     just now, and the round waits for it up to five minutes)}, or {"t", "skipped": "none" (no conversation of this
     side is registered) | "token" (conversations are, and there is no token to read with) | "registry"
-    (build 103: who is registered cannot be read this moment)}. Setup's
+    (build 103: who is registered cannot be read this moment; with "wrong" (build 111) what is there
+    is not a registry, and later rounds do not mend it: the tags of the entries that are not one,
+    _wrong_entries)}. Setup's
     switch of Python waits for one made after a collector began, covering what this side's
     conversations need now, before it ends the other side's: the time of the last poll alone moves
     on after five minutes of nothing read, a round returns the same whether nothing was new or

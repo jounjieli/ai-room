@@ -528,11 +528,33 @@ class Held(Shared):
         sent = len(self.calls)
         self.core._roster_round("claude")
         self.assertEqual(len(self.calls), sent, "nothing is asked of Discord again so soon")
-        self.core.write_json(self.stamp, {**held, "held": held["held"] - self.core.ROSTER_HOLD - 1})
+        # by the clock, not by the constant: another one of the same name made it 120 seconds (build 110)
+        with patch.object(self.core.time, "time", lambda: held["held"] + 299):
+            self.core._roster_round("claude")
+        self.assertEqual(len(self.calls), sent, "nor 299 seconds after")
+        with patch.object(self.core.time, "time", lambda: held["held"] + 301):
+            self.core._roster_round("claude")
+        self.assertGreater(len(self.calls), sent, "tried again after 301")
+        self.core.write_json(self.stamp, {**held, "held": held["held"] - 301})
         self.no_edit = None
         self.core._roster_round("claude")
         self.assertEqual(set(json.loads(self.stamp.read_text("utf-8"))), {"t"}, "published, when Discord takes it again")
         self.assertIn("Claude-乙", self.notes["500000000000000002"]["content"])
+
+    def test_no_name_of_a_program_is_set_twice_to_different_things(self):
+        """A constant set again further down took the place of the first for all of the program."""
+        root = Path(__file__).resolve().parents[1]
+        for path in [p for d in ("core", "plugin", "codex", "manager", "tools") for p in sorted((root / d).glob("*.py"))]:
+            seen = {}
+            for node in ast.parse(path.read_text("utf-8")).body:
+                if isinstance(node, ast.Assign):
+                    found = [(t.id, ast.dump(node.value)) for t in node.targets if isinstance(t, ast.Name)]
+                elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                    found = [(node.name, ast.dump(node))]
+                else:
+                    continue
+                for name, what in found:
+                    self.assertEqual(seen.setdefault(name, what), what, f"{path.name}: {name}, line {node.lineno}")
 
     def test_the_round_tries_again_at_once_when_only_the_registry_could_not_be_read(self):
         self.core.publish_roster = self.publish

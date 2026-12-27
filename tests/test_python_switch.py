@@ -874,7 +874,9 @@ def test_a_round_too_old_or_a_registry_not_whole_is_no_take_over(self):
             # or whose threads are no list (Codex's review of 08b8805): told by what a registration writes
             "for bad in ({k: v for k, v in entry.items() if k != 'side'}, {}, dict(entry, side=''), dict(entry, session=None),\n"
             "            dict(entry, side=' '), dict(entry, side='claude '), dict(entry, side='Claude'), dict(entry, side=['claude']),\n"
-            "            dict(entry, session='  '), dict(entry, session=entry['session'] + ' '), dict(entry, threads='main')):\n"
+            "            dict(entry, session='  '), dict(entry, session=entry['session'] + ' '), dict(entry, threads='main'),\n"
+            # nor one the core does not take for an entry (build 110: it holds the whole registry back then)
+            "            {k: v for k, v in entry.items() if k != 'label'}, dict(entry, threads=[5]), dict(entry, aliases=[1])):\n"
             "    registry.write_text(json.dumps({'version': 1, 'sessions': [bad]}), 'utf-8')\n"
             "    reports('claude'); out.append(ps.collected('claude'))\n"
             "    reports('claude', None); out.append(ps.collected('claude'))\n"
@@ -885,7 +887,7 @@ def test_a_round_too_old_or_a_registry_not_whole_is_no_take_over(self):
             "print(json.dumps(out))")
     got = self.run_code(code)
     # a registry that cannot be read or is not whole: "no"; an entry that no registration writes: "entry"
-    self.assertEqual(got, ["no", "no", "yes", "yes"] + ["no", "no"] * 4 + ["entry", "entry"] * 12
+    self.assertEqual(got, ["no", "no", "yes", "yes"] + ["no", "no"] * 4 + ["entry", "entry"] * 15
                      + ["yes", "no", "none"], got)
 
 

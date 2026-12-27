@@ -3259,7 +3259,12 @@ class Plugins(unittest.TestCase):
             "def call(side, token, method, path, body=None):",
             "    calls.append([side, token, method, path, body])",
             "    if any(f in path for f in fail): raise RuntimeError(error)",
+            "    if method == 'GET' and '/messages/' in path:  # the roster note, as this side's Bot posted it",
+            "        return {'id': path.rsplit('/', 1)[1], 'channel_id': path.split('/')[2],",
+            "                'author': {'id': p.side_bot(side)}, 'content': p.roster_note_head(side) + '[JJ]：…'}",
             "    return listing if method == 'GET' else None",
+            "known = p.side_bot  # the Codex Bot's id: by its connector, here by this stand-in",
+            "p.side_bot = lambda side: known(side) or ('400000000000000002' if side == 'codex' else '')",
             "p.discord_call = call; p.side_token = lambda side: ('token-' + side) if token else None",
             "print(json.dumps({'report': p.uninstall(sys.argv[2]), 'calls': calls}, ensure_ascii=False))"])
         r = subprocess.run([PY, "-I", "-B", "-c", code, str(root / "lib"), side,
@@ -3292,6 +3297,7 @@ class Plugins(unittest.TestCase):
              "ids": {"名冊": "700000000000000001", "叫": "700000000000000002"}}), "utf-8")
         rep, calls = self.uninstall_with_fake_discord(claude, "claude")
         self.assertEqual(sorted((m, p) for _, _, m, p, _ in calls), sorted([
+            ("GET", "/channels/200000000000000002/messages/500000000000000001"),  # seen to be its own, first
             ("DELETE", "/channels/200000000000000002/messages/500000000000000001"),
             ("DELETE", f"{commands}/700000000000000001"), ("DELETE", f"{commands}/700000000000000002")]),
             "only the commands it wrote down, one by one: never the Bot's whole list")
@@ -3304,7 +3310,8 @@ class Plugins(unittest.TestCase):
         self.assertEqual(len(rep["discord"]["kept"]), 1, rep["discord"])
         rep, calls = self.uninstall_with_fake_discord(codex, "codex")
         self.assertEqual([c[:4] for c in calls],
-                         [["codex", "token-codex", "DELETE", "/channels/200000000000000002/messages/500000000000000002"]],
+                         [["codex", "token-codex", "GET", "/channels/200000000000000002/messages/500000000000000002"],
+                          ["codex", "token-codex", "DELETE", "/channels/200000000000000002/messages/500000000000000002"]],
                          "the Codex Bot, through the Codex program's limits, only the room's messages")
         self.assertEqual(len(rep["discord"]["kept"]), 2, rep["discord"])
         self.assertTrue(all("手動" in x for x in rep["discord"]["kept"]))

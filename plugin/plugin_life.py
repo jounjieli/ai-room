@@ -84,7 +84,7 @@ LEGACY_OWN = {"claude": ("ai_room_manager.py",), "codex": ("ai_room_codex.py", "
 LEGACY_NEEDS = [0, 1]  # programs of 1.9.x work with the core they came with and with core API 1
 CONSTANT = re.compile(r'^(CORE_VERSION|CORE_BUILD|CORE_API|DATA_FORMAT)\s*=\s*("?)([0-9.]+)\2', re.M)
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-REMOVAL = 22  # what `uninstall` here does: 2 = also the startup shortcut, the removal note, Discord and
+REMOVAL = 23  # what `uninstall` here does: 2 = also the startup shortcut, the removal note, Discord and
 # the conversations (none written = 1, the first build); 3 = also checks the look confirmed
 # (`--expect`); 4 = every record that decides what is whose read by its shape (THE SHAPES), "cannot
 # read now" stops it; 5 = the nested field table and its checker (misfit), and THE ONE SOURCE: a path
@@ -141,7 +141,10 @@ REMOVAL = 22  # what `uninstall` here does: 2 = also the startup shortcut, the r
 # holds the removal back (the report's `notice` says why); a removal by hand says nothing. And the
 # task is asked through Windows' own schtasks.exe, by its place (windows_tool); 22 = the report's
 # `notice` also says how many owners were @-ed (a line posted that rang nobody's phone is told
-# apart). RAISE IT
+# apart); 23 = THE ROSTER NOTE, ITS OWN ONLY: the roster note written down for the side is deleted
+# only once Discord shows that message, in the roster thread, by this side's Bot (side_bot), under
+# this computer's and side's header (roster_note_ours); another's, or one that cannot be checked,
+# stays and is reported for the owner. RAISE IT
 # whenever the removal gains or changes a safety check: tools/build_plugins.py keeps a fingerprint
 # of all the code a removal reaches (from its entry points, REMOVAL_CODE there) next to this number
 # (tools/builds.json) and will not build while that code changed and this did not.
@@ -2594,8 +2597,8 @@ def discord_plan(side, last, mine):
     cfg = read_json(ROOM / "config.json", {})
     guild, plan, kept = cfg.get("guild"), [], []
     roster = read_json(STATE / f"roster-msg-{side}.json", {}).get("id")
-    if roster and cfg.get("roster_thread"):
-        plan.append(("DELETE", f"/channels/{cfg['roster_thread']}/messages/{roster}", None, "名冊串裡這台這一邊的那則"))
+    if roster and cfg.get("roster_thread"):  # OWN_NOTE: deleted once it is seen to be this side's own
+        plan.append(("OWN_NOTE", f"/channels/{cfg['roster_thread']}/messages/{roster}", None, "名冊串裡這台這一邊的那則"))
     made = read_json(STATE / "roles-sync.json", {}).get("made")
     made = made if isinstance(made, dict) else {}
     if made and not last:
@@ -2703,6 +2706,55 @@ def _discord_once(side, token, method, path, body):
     return None, "rate limited"
 
 
+def side_bot(side):
+    """The id of this side's Bot, as its own program has it: by the shared settings (side_entry);
+    the Codex program's give it from its connector where those do not (ai_room_codex.config).
+    "" when it cannot be told."""
+    bot = side_entry(side).get("bot_id")
+    if not bot and side == "codex":
+        try:
+            sides = _room_module("ai_room_codex").config().get("sides")
+            bot = (sides.get("codex") or {}).get("bot_id") if isinstance(sides, dict) else None
+        except (Exception, SystemExit):
+            bot = None
+    return str(bot or "")
+
+
+def roster_note_head(side):
+    """What this computer's roster note of `side` begins with, as the core writes it (publish_roster)."""
+    cfg = read_json(ROOM / "config.json", {})
+    return f"[{cfg.get('machine', '本機') if isinstance(cfg, dict) else '本機'}-{side}-名冊]→"
+
+
+def roster_note_ours(side, token, path):
+    """THE ROSTER NOTE, ITS OWN ONLY: whether the note written down for `side` is the one this side
+    of this computer posted. The id may be another computer's (the shared folder copied here, a
+    backup restored), and it used to be deleted as it stood. ("ours", None) once Discord shows that
+    message (by its own id), in the roster thread, by this side's Bot, under this computer's and side's header;
+    ("gone", None): Discord has no such message; ("kept", why): another's, or what Discord showed
+    does not tell; (None, why): Discord could not be asked now. Anything but "ours" is not deleted."""
+    bot = side_bot(side)
+    if not bot:
+        return "kept", "設定裡沒有這一邊機器人的編號，分不出那一則是不是這台貼的"
+    note, why = _discord_once(side, token, "GET", path, None)
+    if why:
+        return None, why
+    if note is GONE:
+        return "gone", None
+    if not isinstance(note, dict):
+        return "kept", "Discord 回的不是一則訊息，核對不了那一則是不是這台貼的"
+    thread, noted = path.split("/")[2], path.rsplit("/", 1)[1]
+    if str(note.get("id") or "") != noted or str(note.get("channel_id") or "") != thread:
+        # what was shown says itself which message it is and where: nothing is taken from the path
+        return "kept", "Discord 回的不是名冊串裡記下的那一則，核對不了"
+    author = note.get("author")
+    if str((author if isinstance(author, dict) else {}).get("id") or "") != bot:
+        return "kept", "那一則不是這一邊的機器人貼的"
+    if not str(note.get("content") or "").startswith(roster_note_head(side)):
+        return "kept", "那一則的開頭不是這台這一邊的名冊"
+    return "ours", None
+
+
 def discord_cleanup(side, last, mine, dry_run):
     plan, kept = discord_plan(side, last, mine)
     out = {"done": [], "failed": [], "kept": kept}
@@ -2733,6 +2785,17 @@ def discord_cleanup(side, last, mine, dry_run):
                 else:
                     out["done"].append(name + ("（已經不在）" if answer is GONE else ""))
             continue
+        if method == "OWN_NOTE":
+            whose, why = roster_note_ours(side, token, path)
+            if whose == "gone":
+                out["done"].append(what + "（已經不在）")
+            elif whose is None:
+                out["failed"].append(f"{what}：現在核對不了是不是這台貼的（{why}），沒刪")
+            elif whose != "ours":
+                out["kept"].append(f"{what}：{why}，沒刪（要刪請到名冊串手動刪）")
+            if whose != "ours":
+                continue
+            method = "DELETE"
         answer, why = _discord_once(side, token, method, path, body)
         if why:
             out["failed"].append(f"{what}：{why}")

@@ -7340,15 +7340,12 @@ TAKEN = ("yes", "none")  # collected(): the next side's program may be ended
 
 
 def entry_whole(entry):
-    """Is a registry entry what a registration writes: a side that is one of the two exactly, a
-    conversation named by text with nothing blank around it, and its threads a list (or none)? One
-    that is not cannot be told to be another side's, so collected() reads no side into it; the
-    registry is left as it is. Told by what is written, not by listing what may be wrong with it."""
-    if not isinstance(entry, dict):
-        return False
-    side, session, threads = (entry.get(k) for k in ("side", "session", "threads"))
-    return isinstance(side, str) and side in pl.SIDES and isinstance(session, str) and bool(session) \
-        and session == session.strip() and (threads is None or isinstance(threads, list))
+    """Is a registry entry what a registration writes: what the core takes for one (_is_entry: a side
+    that is one of the two exactly, a conversation and its tag named by text, its threads and other
+    names lists of text or none), with nothing blank around the conversation's id? One that is not
+    cannot be told to be another side's, so collected() reads no side into it; the registry is left
+    as it is. Told by what is written, not by listing what may be wrong with it."""
+    return core()._is_entry(entry) and entry["session"] == entry["session"].strip()
 
 
 def collected(side, note=None, said=None):
@@ -7380,7 +7377,10 @@ def collected(side, note=None, said=None):
     try:
         c = core()
         main = str(c.config()["main"])
-        data = c.registry_now()  # read for certain: one half written is not "nobody is registered"
+        try:
+            data = c.registry_now()  # read for certain: one half written is not "nobody is registered"
+        except c.NotARegistry as exc:
+            data = exc.data  # whole, but not a registry: only to tell which entries are wrong ("entry")
         sessions = data.get("sessions") if c.REGISTRY.exists() else []
         if not isinstance(sessions, list):
             return "no"

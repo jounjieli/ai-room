@@ -2523,7 +2523,11 @@ class Setup(unittest.TestCase):
         # gone with nothing waiting, the empty shared locks, the removal note and the emptied registry.
         rep = json.loads(self.code(root, "\n".join([
             "calls = []",
-            "def call(side, token, method, path, body=None): calls.append([method, path]); return None",
+            "def call(side, token, method, path, body=None):",
+            "    calls.append([method, path])",
+            "    if method == 'GET' and '/messages/' in path:  # the roster note, as this side's Bot posted it",
+            "        return {'id': path.rsplit('/', 1)[1], 'channel_id': path.split('/')[2],",
+            "                'author': {'id': pl.side_bot(side)}, 'content': pl.roster_note_head(side) + '[JJ]：…'}",
             "pl.discord_call = call",
             "rep = pl.uninstall('claude'); rep['calls'] = calls; print(json.dumps(rep))"])))
         self.assertIn(["DELETE", f"/channels/{self.ROSTER}/messages/{self.ROSTER_MSG}"], rep["calls"])
@@ -3632,7 +3636,12 @@ class Setup(unittest.TestCase):
     CODEX_ROSTER_MSG = "100000000000000062"
     # Stand-ins for a removal: Discord through the side's program, the detached start, the apps' command lines.
     REMOVAL = "\n".join([
-        "pl.discord_call = lambda s, tok, m, p, b=None: calls.append([m, p, s]) or None",
+        "def discord(s, tok, m, p, b=None):",
+        "    calls.append([m, p, s])",
+        "    if m == 'GET' and '/messages/' in p:  # the roster note, as this side's Bot posted it",
+        "        return {'id': p.rsplit('/', 1)[1], 'channel_id': p.split('/')[2],",
+        "                'author': {'id': pl.side_bot(s)}, 'content': pl.roster_note_head(s) + '[JJ]：…'}",
+        "pl.discord_call = discord",
         # The Codex program reads its Bot's token its own way (part 4); here each side's kept file.
         "pl.side_token = lambda s: core.read_token_file(str(pl.ROOM / (s + '-bot.dpapi')))",
         "class Child: pid = 1",

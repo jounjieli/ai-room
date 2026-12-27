@@ -1236,8 +1236,8 @@ try {
     check('還在跑的時候說「顯示過了」不算：做完之後結果照樣帶著', run2.job.state === 'running' && early.job.state === 'running' && fin2.state === 'done' && r.job?.id === run2.job.id && r.job.result.ok === true, { early: early.job.state, job: r.job })
     check('這支伺服器正常結束', (await n2.close()) === 0)
 
-    // 整件的總時限：每一步各自的時限加起來比它長，所以要另外管
-    const LIMIT = 3200, SPARE = 900
+    // 整件的總時限：每一步各自的時限加起來比它長，所以要另外管。（時間留給每一步的程式最多 0.8 秒啟動：電腦忙的時候開一個 Python 就要 0.3～0.5 秒）
+    const LIMIT = 8000, SPARE = 900
     const n3 = start({ job: LIMIT, jobSpare: SPARE, spare: 200, quick: 100, wait: 1000 }); servers.push(n3); await n3.hello()
     const slowly = e => (Array.isArray(e) ? e.map(slowly) : e && typeof e === 'object' && !('state' in e) ? Object.fromEntries(Object.entries(e).map(([k, v]) => [k, slowly(v)])) : { a: e, sleep: 800 })
     const J = T(81), base = joinSc()
@@ -1252,10 +1252,10 @@ try {
     check('這支伺服器正常結束', (await n3.close()) === 0)
 
     // 啟動明確沒成、要收回登記的時候時間已經到上限：不拿剩下的一點點時間去跑「退出登記」，留按鈕給人按
-    const n4 = start({ job: 4000, jobSpare: 900, spare: 1500, quick: 100, wait: 1000 }); servers.push(n4); await n4.hello()
+    const n4 = start({ job: 9000, jobSpare: 900, spare: 5000, quick: 100, wait: 1000 }); servers.push(n4); await n4.hello()
     const K = T(82)
     setSc(joinSc()); r = await n4.call('dcroom_read', {}, K)
-    setSc(joinSc({ 'do start': { a: ans('stuck', '收件程式沒有啟動起來。', {}, 8), sleep: 600 }, 'check 8': { registered: [c8(), { a: stopped, sleep: 2000 }], unregistered: first7 } }))
+    setSc(joinSc({ 'do start': { a: ans('stuck', '收件程式沒有啟動起來。', {}, 8), sleep: 600 }, 'check 8': { registered: [c8(), { a: stopped, sleep: 3500 }], unregistered: first7 } }))
     const m4 = mark(), y = await act(n4, r, 'join-and-start', { label: 'Codex-測試' }, K), rec4 = since(m4)
     check('要收回登記時已經到時間上限：沒有再跑「退出登記」，登記留著，結果寫明沒有收回和為什麼，卡上有「退出登記」', y.job.result.ok === false && !rec4.some(c => c.key === 'leave-room') && rec4.some(c => c.key === 'do start') && regHas(K) === true && y.job.result.rollback?.done === false && y.job.result.rollback.why.includes('時間上限') && !!button(y.job.result, 'leave-room'), { result: y.job.result, keys: rec4.map(c => c.key) })
     check('這支伺服器正常結束', (await n4.close()) === 0)

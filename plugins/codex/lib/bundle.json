@@ -2,16 +2,16 @@
   "plugin": "discord-ai-room",
   "side": "codex",
   "version": "2.1.1",
-  "build": 110,
+  "build": 111,
   "core": {
     "version": "2.1.1",
-    "build": 110,
+    "build": 111,
     "api": 1,
     "format": 1,
     "files": {
-      "ai_room.py": "77f335363d4aab8434b63bfc202db7dfc38b41ee9d4d340903b7f2ba3ede6c3b",
+      "ai_room.py": "2598068da69cc026dedfe5b401a6d95d518087959d94b2cd73f29aa8e824270e",
       "ai_room_check.py": "a3998c792ee4677d32cf5a65c51b2ae2d3944e12a40347b678f56df7fa34d85c",
-      "plugin_life.py": "7e99ddba61da160cd65fb787cb886b2d411c98fafdf19ae11c8c22674c810084"
+      "plugin_life.py": "11c55c9822decb794f485546207be8e21dc3802e70b0a94c59b58a9fc9f11d41"
     }
   },
   "needs_core_api": [
@@ -20,11 +20,11 @@
   ],
   "python_note": 2,
   "files": {
-    "ai_room.py": "77f335363d4aab8434b63bfc202db7dfc38b41ee9d4d340903b7f2ba3ede6c3b",
+    "ai_room.py": "2598068da69cc026dedfe5b401a6d95d518087959d94b2cd73f29aa8e824270e",
     "ai_room_check.py": "a3998c792ee4677d32cf5a65c51b2ae2d3944e12a40347b678f56df7fa34d85c",
     "ai_room_codex.py": "fd13a2868c7dcdfdb21c9d7d15c10f47722c0032ee52ff4e18dba39231c4663c",
     "ai_room_manager.py": "e127548ea1aaf65aa554ff608ccfb9e4badaaeecbf550529182a218c7d9c7408",
-    "plugin_life.py": "7e99ddba61da160cd65fb787cb886b2d411c98fafdf19ae11c8c22674c810084",
-    "plugin_setup.py": "494190062a03ddd747072c142c802d1eeb6b853372cb5c57a2ac8d6a9684006b"
+    "plugin_life.py": "11c55c9822decb794f485546207be8e21dc3802e70b0a94c59b58a9fc9f11d41",
+    "plugin_setup.py": "8874fd486caf2da1795445445b4d49c89526816bfcca15faf8d06e5fc2b816f5"
   }
 }

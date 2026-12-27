@@ -256,6 +256,24 @@ class RoundReport(unittest.TestCase):
         self.assertEqual(self.round(), {"skipped": "none"})
         self.assertGreater(self.whole()["t"], was["t"], "no registry at all: nobody is registered, for certain")
 
+    def test_a_registry_with_an_entry_that_is_not_one_says_which(self):
+        """Build 111. Nothing is read for anyone then, and no later round mends it: the report has to
+        say so, or all there is to see is that no message comes in."""
+        registry = self.home / "registry.json"
+        whole = registry.read_bytes()
+        good = json.loads(whole.decode("utf-8-sig"))["sessions"]
+        self.round()
+        was = self.whole()
+        for bad, wrong in ((dict(good[0], label="Claude-壞", threads=[5]), ["Claude-壞"]),
+                           ({k: v for k, v in good[0].items() if k != "label"}, [""]), (None, [""])):
+            self.write("registry.json", {"version": 1, "sessions": [*good, bad]})
+            self.assertEqual(self.round(), {"skipped": "registry", "wrong": wrong})
+        self.write("registry.json", {"version": 1})
+        self.assertEqual(self.round(), {"skipped": "registry", "wrong": []})
+        self.assertEqual(self.whole(), was, "not a whole round: the take-over's mark stays as it was")
+        registry.write_bytes(whole)
+        self.assertNotIn("skipped", self.round(), "mended: it reads again")
+
     def test_an_error_file_left_behind_does_not_colour_a_round_that_read(self):
         self.down = {THREAD: TIMED_OUT}
         self.round()
