@@ -70,7 +70,7 @@ UA = "DiscordBot (local-ai-room, 1.0)"
 # Read by the plugins (plugin/plugin_life.py) before they replace this shared file. Keep each on its
 # own line, as NAME = value, near the top: the plugins read them as text, without importing.
 CORE_VERSION = "2.1.1"  # the same as VERSION
-CORE_BUILD = 111  # given by tools/build_plugins.py (tools/builds.json), never by hand; counts only between equal versions
+CORE_BUILD = 112  # given by tools/build_plugins.py (tools/builds.json), never by hand; counts only between equal versions
 CORE_API = 1  # what ai_room_codex.py and the manager may use of this file; raise it when that breaks
 DATA_FORMAT = 1  # format of the shared files under ~/.ai-room; raise it when older programs would misread them
 INBOX_STAMPS = 1  # this core stamps each queued event with the registration it was queued for (THE INBOX GATE)
@@ -3369,13 +3369,17 @@ def poll_once(side):
     except NotARegistry as exc:
         # THE ROUND'S REPORT: what is there is not a registry, and no later round mends that. Nothing
         # is read and no position moves on, so nothing is lost; which entries are wrong is told here
-        _note_round(side, skipped="registry", wrong=_wrong_entries(exc.data))
+        wrong = _wrong_entries(exc.data)
+        _note_round(side, skipped="registry", wrong=wrong)
+        _registry_unread(token, cfg, wrong)
         return False
     except OSError:
         # THE ROUND'S REPORT: the registry cannot be read this moment. That is not "nobody is
         # registered": nothing is read, and no take-over is said (the next round reads it again)
         _note_round(side, skipped="registry")
+        _registry_unread(token, cfg)
         return False
+    _registry_read()
     sure = True  # THE TAKE-OVER'S MARK: only of a round that knows who is registered
     if not token or not sessions:
         # THE ROUND'S REPORT: why this round reads nothing. With conversations registered and no
@@ -4620,6 +4624,65 @@ def _alert_claim(sid, ch, mid):
         _claim(key, mid)  # told under 1.9.9 and before, which kept one note per message
         return None
     return key if _claim(key, mid) else None
+
+
+# THE REGISTRY, NOT READ (build 112). A round that cannot read who is registered collects for nobody
+# on this computer: nothing is lost (no position moves on), but all the owner sees is that no message
+# is answered. He is told once, in the main channel, when it has gone on for REGISTRY_ALERT seconds.
+# Kept under claims/, shared by both sides, so one of them tells him and only once a computer:
+#   registry-unread   when it began (its text); its file time is the last round that could not read
+#   registry-told     he was told; not again until a round has read the registry (_registry_read)
+REGISTRY_ALERT = 300
+REGISTRY_GAP = 180  # rounds farther apart than this are not one stretch (the computer slept, no one collected)
+
+
+def _registry_read():
+    """This round read the registry: what was noted of the rounds that could not is over."""
+    for key in ("registry-unread", "registry-told"):
+        if (STATE / "claims" / key).exists():
+            _unclaim(key)
+
+
+def _registry_unread(token, cfg, wrong=None):
+    """THE REGISTRY, NOT READ, from a round that could not. `wrong`: the entries that are not one
+    (_wrong_entries) where the file could be read; None where it could not. When Discord does not
+    take it, the wait begins again: tried once more after as long, not in every round."""
+    key, now = "registry-unread", time.time()
+    note = STATE / "claims" / key
+    try:
+        since = float(note.read_bytes())
+        going = since <= now and -1 <= now - note.stat().st_mtime <= REGISTRY_GAP
+    except (OSError, ValueError):
+        going = False
+    if not going:
+        _unclaim(key)
+        _claim(key, str(int(now)))
+    try:
+        os.utime(note, (now, now))
+    except OSError:
+        pass
+    if not going or now - since < REGISTRY_ALERT or not token or not _claim("registry-told"):
+        return
+    try:
+        api(token, "POST", f"/channels/{cfg['main']}/messages", _to_owner(
+            cfg, f"{cfg.get('machine', '這台')} 的名冊檔已經 {int((now - since) // 60)} 分鐘讀不出來"
+                 f"（{_wrong_said(wrong)}），這台的對話先停止收信。訊息沒有丟，修好後會補收。"
+                 "請先不要刪 `registry.json`，到 App 裡把這則貼給負責討論室的對話，請它修。"))
+    except Exception as exc:
+        _unclaim("registry-told")
+        _unclaim(key)
+        if isinstance(exc, RateLimited):
+            raise
+
+
+def _wrong_said(wrong):
+    """What is wrong with the registry, for the owner. The tags come from a damaged file: only what
+    can be printed of them."""
+    if wrong is None:
+        return "檔案打不開，或內容不完整"
+    names = ["".join(ch for ch in x if ch.isprintable() and ch not in "`<>@").strip() for x in wrong]
+    said = [f"「{x}」" for x in names if x] + [f"沒有名牌的 {names.count('')} 筆"] * ("" in names)
+    return f"寫壞的登記是{'、'.join(said)}" if said else "檔案的內容不是名冊"
 
 
 def _unread_alerts(token, cfg, marks, sessions):

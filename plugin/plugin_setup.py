@@ -8211,6 +8211,29 @@ def room_status(side):
 
 # ---------------------------------------------------------------- where setup stands (the panel's band)
 
+def in_use_before(side, progress):
+    """SET UP BEFORE THIS SETUP (build 112): this side's Bot, token and conversations were put in place
+    before the plugins had a setup, and are in use: there is nothing to do again. Before this such a
+    side stood at step 4 for good, and the panel told its owner to make the Bot again and reset its
+    token, which cuts off the one in use. Read from files only, all of it needed: nothing this setup
+    keeps for the side (one begun here goes on here), its Bot known, its token there (the Claude
+    side's read, and that Bot's; the Codex program's own is only looked for), a conversation
+    registered, and mail collected with it once."""
+    if sealed_of(side) or any(progress.get(k) for k in ("config_written", "joined", "session", "wake_ok")):
+        return False
+    try:
+        bot, c = str(pl.side_bot(side) or ""), core()
+        if not bot or not pl.read_json(pl.STATE / f"poll-cursor-{side}.json", {}).get("__last_poll"):
+            return False
+        if not any(e["side"] == side for e in c.registry_now().get("sessions") or []):
+            return False
+        if side == "claude":
+            return id_in_token(c.token_for(side) or "") == bot
+        return any(p.is_file() for p in pl.token_paths(side))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def status_from(side, progress, mine):
     """The step setup stands at, read from the files, and the Python python.txt names run as it is
     now (a file says only what was checked once): the first step whose mark is missing."""
@@ -8224,7 +8247,8 @@ def status_from(side, progress, mine):
         (7, bool(progress.get("session") and progress.get("label"))),
         (8, bool(progress.get("wake_ok"))),
     ]
-    return next((step for step, ok in marks if not ok), None)
+    at = next((step for step, ok in marks if not ok), None)
+    return None if at not in (None, 1) and not first and in_use_before(side, progress) else at
 
 
 def check_args(side, step, sid, first):
@@ -8263,7 +8287,9 @@ def status(side, sid=None):
             facts["tidy_commands"] = tidy_button(left)
         old = legacy_left_row(side)  # what step 1 promised to list once the plugin took over
         facts["legacy_left"] = old
-        said = "DC 平台設定好了。" + (f"{old[0]}：{old[1]}。" if old else "")
+        facts["in_use_before"] = in_use_before(side, progress)
+        said = ("DC 平台設定好了。" + ("沿用這台原本的機器人和金鑰，不用再設定一次。" if facts["in_use_before"] else "")
+                + (f"{old[0]}：{old[1]}。" if old else ""))
         behind = programs_behind(pl.record(), now)  # A RESIDENT PROGRAM STILL ON THE OLD BUILD
         noted = pl.noted_python()
         if noted is not None and pl.noted_copy() is None:  # the owner's own Python (not a copy of ours), usable now

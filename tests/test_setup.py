@@ -3440,6 +3440,68 @@ class Setup(unittest.TestCase):
                            {"type": 1, "allow": str((1 << 13) | self.BASE), "deny": str(1 << 17)}]],
                          "this Bot's own setting with the rights added; the friend's and the others' not sent")
 
+    # -- SET UP BEFORE THIS SETUP (build 112) --------------------------------------------------------
+
+    def before_the_panel(self, root, side="claude"):
+        """A computer whose room was made before the plugins had a setup, the plugin put in since: the
+        owner's config.json with this side's Bot and plain token file, a conversation, mail collected."""
+        self.assertEqual(self.setup(root, "do", "begin")[1]["state"], "done")
+        kept = self.tmp / "old-token.env"
+        kept.write_text("DISCORD_BOT_TOKEN=" + FAKE_TOKEN + "\n", "utf-8")
+        own = {"bot_id": self.BOT, "token_file": str(kept)}
+        (self.room / "config.json").write_text(json.dumps({
+            "guild": self.GUILD, "main": self.CHANNEL, "roster_thread": self.ROSTER, "humans": [self.OWNER],
+            "allow": [self.OWNER, self.BOT], "machine": "PC1", "sides": {side: own}}), "utf-8")
+        (self.room / "registry.json").write_text(json.dumps({"version": 1, "sessions": [
+            {"side": side, "session": "11111111-2222-3333-4444-555555555555", "label": "X-1", "threads": ["main"]}]}), "utf-8")
+        (self.room / "state" / f"poll-cursor-{side}.json").write_text(json.dumps({"__last_poll": 1700000000.0}), "utf-8")
+        return kept
+
+    def test_a_side_in_use_before_this_setup_is_not_sent_to_make_its_bot_again(self):
+        root = self.plugin("claude")
+        kept = self.before_the_panel(root)
+        before = kept.read_bytes(), (self.room / "config.json").read_bytes()
+        rc, out = self.setup(root, "status")
+        self.assertEqual((rc, out["step"], out["state"]), (0, None, "done"), out)
+        self.assertEqual((out["facts"]["finished"], out["facts"]["checks"]), (True, []), out)
+        self.assertIn("沿用這台原本的機器人和金鑰", out["say"])
+        self.assertNotIn(FAKE_TOKEN, json.dumps(out))
+        self.assertIn(["Claude 設定", "做完了"], self.setup(root, "room-status")[1]["facts"]["rows"])
+        self.assertEqual((kept.read_bytes(), (self.room / "config.json").read_bytes()), before)
+
+    def test_a_side_not_in_use_before_this_setup_goes_through_it(self):
+        """One of what shows it in use missing: the step it stood at before."""
+        root = self.plugin("claude")
+        kept = self.before_the_panel(root)
+        state, reg, cfg = self.room / "state", self.room / "registry.json", self.room / "config.json"
+        other = json.loads(cfg.read_text("utf-8"))
+        other["sides"]["claude"]["bot_id"] = "123456789012345678"
+        codex_only = json.loads(reg.read_text("utf-8"))
+        codex_only["sessions"][0]["side"] = "codex"
+        for what, path, new in (("its token file is gone", kept, None), ("another Bot's token", cfg, json.dumps(other)),
+                                ("no conversation of this side", reg, json.dumps(codex_only)),
+                                ("a registry that is not one", reg, "[]"),
+                                ("never collected", state / "poll-cursor-claude.json", None),
+                                ("positions that are none", state / "poll-cursor-claude.json", "[1]"),
+                                ("begun in the panel", state / "setup-claude.json", json.dumps({"joined": True}))):
+            was = path.read_bytes() if path.exists() else None
+            with self.subTest(what=what):
+                path.unlink() if new is None else path.write_text(new, "utf-8")
+                rc, out = self.setup(root, "status")
+                self.assertEqual((rc, out["step"], out["facts"]["finished"]), (0, 4, False), out)
+            path.write_bytes(was) if was is not None else path.unlink()
+        self.assertTrue(self.setup(root, "status")[1]["facts"]["finished"], "all of it there again")
+
+    def test_the_codex_side_in_use_before_this_setup(self):
+        root = self.plugin("codex")
+        self.before_the_panel(root, "codex")
+        self.assertEqual(self.setup(root, "status")[1]["step"], 4, "no token of the Codex program here")
+        kept = self.tmp / "home" / ".codex" / "mcp" / "discord" / "bot.credential.xml"
+        kept.parent.mkdir(parents=True)
+        kept.write_text("<not read here/>", "utf-8")
+        rc, out = self.setup(root, "status")
+        self.assertEqual((rc, out["step"], out["facts"]["finished"]), (0, None, True), out)
+
     def core_view(self, root):
         """What the core uses: this side's Bot, whether its token is FAKE_TOKEN, and allow."""
         return json.loads(self.code(root, "\n".join([

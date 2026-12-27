@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
@@ -273,6 +274,78 @@ class RoundReport(unittest.TestCase):
         self.assertEqual(self.whole(), was, "not a whole round: the take-over's mark stays as it was")
         registry.write_bytes(whole)
         self.assertNotIn("skipped", self.round(), "mended: it reads again")
+
+    # -- THE REGISTRY, NOT READ (build 112): the owner asked to be told ------------------------------
+
+    def rounds(self, *ats, side="claude"):
+        """A round at each of these seconds from now on; what was posted to Discord in them."""
+        posts, api = [], self.core.api
+
+        def heard(token, method, path, body=None, files=None):
+            if method == "POST":
+                posts.append((path, body))
+                if self.refused:
+                    raise self.refused
+            return self.api(token, method, path, body, files)
+        self.core.api = heard
+        try:
+            for at in ats:
+                with mock.patch.object(self.core.time, "time", lambda at=at: self.t0 + at):
+                    self.core.poll_once(side)
+        finally:
+            self.core.api = api
+        return posts
+
+    def broken(self, text=None):
+        self.t0, self.refused = time.time(), None
+        self.good = (self.home / "registry.json").read_bytes()
+        entry = json.loads(self.good.decode("utf-8"))["sessions"][0]
+        bad = json.dumps({"version": 1, "sessions": [entry, dict(entry, session="S2", label="Claude-壞", threads=[5])]})
+        (self.home / "registry.json").write_text(bad if text is None else text, "utf-8")
+
+    def test_the_owner_is_told_once_when_the_registry_stays_unread(self):
+        self.broken()
+        self.assertEqual(self.rounds(0, 30, 150, 299), [], "not before five minutes")
+        (path, body), = self.rounds(301)
+        self.assertEqual(path, f"/channels/{MAIN}/messages")
+        self.assertEqual(body["allowed_mentions"], {"parse": [], "users": [rr.JJ]})
+        for said in ("[T-系統]→[JJ]", "5 分鐘", "「Claude-壞」", "不要刪", f"<@{rr.JJ}>"):
+            self.assertIn(said, body["content"])
+        self.assertEqual(self.rounds(330, 480, 9000, 9100, 9250, 9400), [], "once, also after the computer slept")
+        broken, now = (self.home / "registry.json").read_bytes(), 9430
+        (self.home / "registry.json").write_bytes(self.good)
+        self.assertEqual(self.rounds(now), [], "mended: nothing to say")
+        (self.home / "registry.json").write_bytes(broken)
+        self.assertEqual(self.rounds(now + 30, now + 200, now + 320), [], "the five minutes begin again")
+        self.assertEqual(len(self.rounds(now + 335)), 1, "broken again is news")
+
+    def test_what_is_wrong_is_said_as_far_as_it_can_be_told(self):
+        for text, said in (('{"version": 1, "sess', "打不開，或內容不完整"), ("[]", "不是名冊"),
+                           ('{"sessions": [null, {}]}', "沒有名牌的 2 筆"),
+                           ('{"sessions": [{"label": "a`<@1>\\n b"}]}', "「a1 b」")):
+            with self.subTest(text=text):
+                self.broken(text)
+                (_, body), = self.rounds(0, 150, 301)
+                self.assertIn(said, body["content"])
+                (self.home / "registry.json").write_bytes(self.good)
+                self.rounds(310)
+
+    def test_rounds_far_apart_are_not_one_stretch(self):
+        """A read that failed for a moment, a night asleep, and one more: not a night unread."""
+        self.broken()
+        self.assertEqual(self.rounds(0, 30000, 60000, 60200), [])
+
+    def test_one_side_tells_for_the_computer(self):
+        self.broken()
+        self.rounds(0, 150)
+        self.assertEqual(len(self.rounds(301, side="codex") + self.rounds(302) + self.rounds(303, side="codex")), 1)
+
+    def test_a_message_discord_refused_is_tried_again_later_not_in_every_round(self):
+        self.broken()
+        self.refused = RuntimeError('Discord 403: {"message": "Missing Access", "code": 50001}')
+        self.assertEqual(len(self.rounds(0, 150, 301, 310, 340, 450, 600)), 1, "one try, then the wait again")
+        self.refused = None
+        self.assertEqual(len(self.rounds(605, 612, 640)), 1)
 
     def test_an_error_file_left_behind_does_not_colour_a_round_that_read(self):
         self.down = {THREAD: TIMED_OUT}
