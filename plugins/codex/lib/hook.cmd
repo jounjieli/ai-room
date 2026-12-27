@@ -48,22 +48,19 @@ if exist "%room%\state\" ("%find%" /r /c:"\"%~1\": *{" "%room%\plugins.json" >nu
 exit /b 0
 
 :claude_wait
-rem exit code 2 with a line on stderr wakes the conversation (asyncRewake): pass it on
-"%py%" -I -B "%~dp0plugin_life.py" run --side claude ai_room.py wait --side claude
-exit /b %errorlevel%
+rem exit code 2 with a line on stderr wakes the conversation. ONE LINE: see the bottom
+"%py%" -I -B "%~dp0plugin_life.py" run --side claude ai_room.py wait --side claude & exit
+rem spacer (17)
 
 :claude_check
 if not exist "%room%\ai_room_check.py" exit /b 0
-"%py%" -I -S -B "%room%\ai_room_check.py"
-exit /b 0
+"%py%" -I -S -B "%room%\ai_room_check.py" & exit 0
 
 :codex_wait
-"%py%" -I -B "%~dp0plugin_life.py" run --side codex ai_room_codex.py wait --lifetime "%~3"
-exit /b 0
+"%py%" -I -B "%~dp0plugin_life.py" run --side codex ai_room_codex.py wait --lifetime "%~3" & exit 0
 
 :codex_interrupt
-"%py%" -I -B "%~dp0plugin_life.py" run --side codex ai_room_codex.py interrupt
-exit /b 0
+"%py%" -I -B "%~dp0plugin_life.py" run --side codex ai_room_codex.py interrupt & exit 0
 
 :codex_check
 rem Use the desktop thread environment only to skip an empty inbox.
@@ -72,5 +69,15 @@ if defined CODEX_THREAD_ID if not exist "%room%\state\inbox\%CODEX_THREAD_ID%.js
 if not exist "%room%\ai_room_codex.py" exit /b 0
 rem Through plugin_life like the other verbs: a Codex program that cannot use the core there now
 rem (the other side swapped it while this side waits for an update) is not run.
-"%py%" -I -B "%~dp0plugin_life.py" run --side codex ai_room_codex.py check
-exit /b 0
+"%py%" -I -B "%~dp0plugin_life.py" run --side codex ai_room_codex.py check & exit 0
+
+rem ONE LINE. While a program runs, cmd keeps only the line it is on. When the program ends it opens
+rem this file again and reads on at the byte it had reached. A wait lasts for days, and an update may
+rem replace this file meanwhile (a plugin installed from a folder runs it from that folder): cmd then
+rem read some other line, the exit code 2 was lost and the message never woke the conversation
+rem (12-28: a longer file came in under the waits of 2.0.2). With the exit on the same line nothing is
+rem read again, whatever happened to the file: changed, deleted or moved. exit and not exit /b, which
+rem looks for the file once more. Each hook has a cmd of its own (hooks.json), so ending it is safe.
+rem The waits of 2.1.1 still read on. Their two lines above start at the byte they had there (the
+rem spacer is for that), so what those waits find is the rest of the line: exit.
+rem tests/test_hook_swapped.py holds both.
