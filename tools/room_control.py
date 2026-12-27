@@ -86,6 +86,23 @@ def save(mode, values, revision):
             raise RuntimeError("請重新整理並確認這次設定。")
 
 
+def registry_warning(report):
+    """Read only the error summary from the collector. A failed read need not mean bad data."""
+    if report.get("skipped") != "registry":
+        return ""
+    help_text = "請把這個畫面截圖給負責討論室的對話協助修復，先不要刪除 registry.json。"
+    wrong = report.get("wrong")
+    if not isinstance(wrong, list):
+        return "讀不到共用名冊。重新整理後若仍停收，" + help_text
+    if not wrong:
+        return "共用名冊格式有誤。" + help_text
+    labels = []
+    for item in wrong[:5]:
+        name = "".join(ch for ch in item[:40] if ch.isprintable()).strip() if isinstance(item, str) else ""
+        labels.append(name or "未填名牌")
+    return "共用名冊中「" + "」、「".join(labels) + "」的登記資料有誤。" + help_text
+
+
 def state(side, sessions):
     p = installed(side)
     b = bundle(p)
@@ -99,13 +116,17 @@ def state(side, sessions):
     ts = last.get("t") or 0
     whole = poll.get("whole") or {}
     presence = life.app_presence(side, home(side))
-    live = bool(alive and note.get("started") and whole.get("began") == note["started"]
-                and whole.get("t") == ts and 0 <= time.time() - ts < 240 and last.get("read")
-                and not any(last.get(key) for key in ("held", "failed", "skipped", "released"))
-                and not poll.get("released"))
+    current = bool(alive and note.get("started") and ts >= note["started"] and 0 <= time.time() - ts < 240
+                   and not poll.get("released") and not last.get("released"))
+    live = bool(current and whole.get("began") == note["started"]
+                and whole.get("t") == ts and last.get("read")
+                and not any(last.get(key) for key in ("held", "failed", "skipped")))
+    warning = registry_warning(last) if current else ""
     return dict(installed=bool(b and presence == "installed"), presence=presence,
                 version=b.get("version"), build=b.get("build"),
-                sessions=sum(s.get("side") == side for s in sessions if isinstance(s, dict)),
+                sessions=(None if sessions is None or warning else
+                          sum(s.get("side") == side for s in sessions if isinstance(s, dict))),
+                registry_warning=warning,
                 manual=bool(ctl.get("stop")), paused=len(ctl.get("paused") or {}),
                 receiving=live, active=version.get("build") if alive else None,
                 effective=bool(live and presence == "installed" and version.get("build", 0) >= 108),
@@ -114,7 +135,11 @@ def state(side, sessions):
 
 
 def overview():
-    sessions = life.read_json(life.ROOM / "registry.json", {}).get("sessions", [])
+    path = life.ROOM / "registry.json"
+    data = life.read_json(path, {}) if path.exists() else {"sessions": []}
+    sessions = data.get("sessions")
+    if not isinstance(sessions, list) or not all(isinstance(s, dict) for s in sessions):
+        sessions = None
     cfg, revision = read_config() if CONFIG.exists() else ({}, "")
     lim = {**DEFAULT, **cfg.get("limits", {})}
     return dict(ready=configured(cfg), revision=revision,

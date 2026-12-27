@@ -29,15 +29,20 @@ function Update-Room($data) {
         $r=$data.$key
         $app=if($r.installed){"$($r.version) · 建置 $($r.build)"}elseif($r.presence -eq 'disabled'){'已停用'}elseif($r.version){'待確認安裝狀態'}else{'未偵測到安裝'}
         $live=Find-Control ($key+'Live')
-        $live.Text=if($r.manual){'已手動暫停'}elseif($r.paused){ "$($r.paused) 個對話暫停" }elseif($r.failed){'部分收件異常'}elseif($r.receiving){'收件中'}elseif($r.active){'待確認輪詢'}else{'未收件'}
+        $live.Text=if($r.registry_warning){'名冊異常，暫停收件'}elseif($r.manual){'已手動暫停'}elseif($r.paused){ "$($r.paused) 個對話暫停" }elseif($r.failed){'部分收件異常'}elseif($r.receiving){'收件中'}elseif($r.active){'待確認輪詢'}else{'未收件'}
         $live.Foreground=if($live.Text -eq '收件中'){'#06755F'}else{'#986023'}
-        (Find-Control ($key+'Version')).Text="$app   /   $($r.sessions) 個對話"
+        $count=if($null -eq $r.sessions){'對話數待確認'}else{"$($r.sessions) 個對話"}
+        (Find-Control ($key+'Version')).Text="$app   /   $count"
         (Find-Control ($key+'Stats')).Text=if($r.active){"收件建置 $($r.active)    上次輪詢 $($r.last)"}else{'尚未確認收件程式運行'}
         $action=Find-Control ($key+'Install')
         $action.Content=if($r.installed){'核對並更新'}else{'安裝插件'}
         (Find-Control ($key+'Start')).IsEnabled=$r.installed -and $data.ready
         $setup=if($key -eq 'Codex'){'$dcroom-setup'}else{'/dcroom-setup'}
-        (Find-Control ($key+'Help')).Text=if($r.installed -and $r.active -and !$r.effective){"更新或啟用新版後再確認模式。"}else{"對話設定入口   $setup"}
+        $help=Find-Control ($key+'Help')
+        $help.Foreground=if($r.registry_warning){'#A33924'}else{'#506479'}
+        $help.Text=if($r.registry_warning){
+            $r.registry_warning + $(if($r.manual){' 手動暫停仍有效。'}else{''})
+        }elseif($r.installed -and $r.active -and !$r.effective){"更新或啟用新版後再確認模式。"}else{"對話設定入口   $setup"}
     }
     (Find-Control Settings).IsEnabled=$data.ready
     (Find-Control Saved).Text=if(!$data.ready){'尚未設定討論室'}elseif($data.mode -eq 'notify'){'已儲存 · 只提醒'}else{'已儲存 · 自動暫停'}

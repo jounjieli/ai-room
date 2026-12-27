@@ -76,6 +76,53 @@ class Control(unittest.TestCase):
             recv["core"]["build"] = 106
             self.assertFalse(m.state("codex", [])["effective"])
 
+    def test_bad_registry_does_not_break_status_or_count_as_empty(self):
+        m = self.m
+        with patch.object(m, "installed", return_value=None), patch.object(m.life, "app_presence", return_value="installed"):
+            for text in ('{', '[]', '{}', '{"sessions": 1}', '{"sessions": [null]}'):
+                with self.subTest(text=text):
+                    (self.root / 'registry.json').write_text(text, encoding='utf8')
+                    self.assertIsNone(m.overview()["codex"]["sessions"])
+            (self.root / 'registry.json').write_text('{"sessions": []}', encoding='utf8')
+            self.assertEqual(m.overview()["claude"]["sessions"], 0)
+            (self.root / 'registry.json').write_text('{"sessions": [{"side":"claude"},{"side":"codex"}]}', encoding='utf8')
+            self.assertEqual(m.overview()["codex"]["sessions"], 1)
+
+    def test_registry_reasons_are_separate_and_bounded(self):
+        warning = self.m.registry_warning
+        self.assertEqual(warning(dict(skipped="token", wrong=["bad"])), "")
+        self.assertIn("讀不到", warning(dict(skipped="registry")))
+        self.assertIn("格式", warning(dict(skipped="registry", wrong=[])))
+        detail = warning(dict(skipped="registry", wrong=["測試\n組", "", "b", "c", "d", "ignored"]))
+        self.assertIn("測試組", detail)
+        self.assertIn("未填名牌", detail)
+        self.assertNotIn("ignored", detail)
+        for report in ({}, {"wrong": []}, {"wrong": ["測試組"]}):
+            message = warning(dict(skipped="registry", **report))
+            self.assertIn("截圖", message)
+            self.assertIn("不要刪除 registry.json", message)
+
+    def test_only_current_collector_can_report_a_blocked_registry(self):
+        m, ts = self.m, time.time()
+        last = dict(t=ts, skipped="registry", wrong=["測試組"])
+        poll = dict(pid=10, round=last)
+        notes = {"receiver-codex.json": dict(pid=10, started=ts-10, core={"build":111}), "poller-codex.json": poll}
+        with patch.object(m, "installed", return_value=None), patch.object(m.life, "app_presence", return_value="installed"), \
+                patch.object(m.life, "lock_in_use", return_value=True), \
+                patch.object(m.life, "read_json", side_effect=lambda path, default: notes.get(path.name, default)):
+            status = lambda: m.state("codex", [])
+            self.assertIn("測試組", status()["registry_warning"])
+            self.assertFalse(status()["receiving"])
+            for change in (dict(released=True), dict(pid=92)):
+                with patch.dict(poll, change):
+                    self.assertEqual(status()["registry_warning"], "")
+            for t in (ts - 241, ts - 15, ts + 60):
+                with patch.dict(last, t=t):
+                    self.assertEqual(status()["registry_warning"], "")
+            poll.update(round=dict(t=ts, read=["1"]), whole=dict(t=ts, began=ts-10))
+            self.assertEqual(status()["registry_warning"], "")
+            self.assertTrue(status()["receiving"])
+
     def test_claude_remote_market_refresh(self):
         m = self.m
         for source, code in (("directory", 0), ("github", 0), ("git", 1)):
