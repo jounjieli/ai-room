@@ -27,6 +27,7 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -523,13 +524,44 @@ def swap_in(made, live, sides=("claude", "codex")):
     return left
 
 
+def release_problem(ref="origin/main", repo=REPO):
+    """Why what is here cannot be published over `ref` (what is public now; fetch it first), or "".
+    An app updates an installed plugin by its version alone: 2.1.1 build 113 was published over 2.1.1
+    build 108, and `claude plugin update` called the old one the latest. So other plugins/ need a higher
+    VERSION. What cannot be looked up is said and counts as a problem, never as fine."""
+    def git(*args):
+        ran = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, timeout=60)
+        if ran.returncode:
+            raise ValueError(ran.stderr.decode("utf-8", "replace").strip()[-200:])
+        return ran.stdout.decode("utf-8", "replace").strip()
+
+    try:
+        if git("status", "--porcelain", "--", "VERSION", "plugins"):
+            return "VERSION 或 plugins/ 還有沒提交的改動，先提交再查。"
+        if git("rev-parse", "HEAD:plugins") == git("rev-parse", f"{ref}:plugins"):
+            return ""
+        here, there = git("show", "HEAD:VERSION"), git("show", f"{ref}:VERSION")
+        if tuple(map(int, here.split("."))) > tuple(map(int, there.split("."))):
+            return ""
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return f"查不到 {ref} 的版本，不能當成可以發布：{exc}"
+    return (f"外掛內容跟 {ref} 不同，版本號卻沒有變大（這裡 {here}，那裡 {there}）。"
+            "已經裝了那一版的電腦會更新不到，先提高 VERSION 和 CORE_VERSION。")
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--release", nargs="?", const="origin/main", metavar="REF",
+                    help="before publishing: other plugins/ than REF's need a higher VERSION")
     a = ap.parse_args(argv)
+    if a.release:
+        why = release_problem(a.release)
+        print("不能發布：" + why if why else "版本號可以發布。")
+        return 1 if why else 0
     if a.check:
         diff = check()
         if diff:

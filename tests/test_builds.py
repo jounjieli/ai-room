@@ -152,6 +152,37 @@ class Builds(unittest.TestCase):
         finally:
             build_plugins.LEDGER = saved
 
+    def test_other_plugins_are_not_published_under_the_same_version(self):
+        """2.1.1 build 113 went out over 2.1.1 build 108, and no computer that had it could update."""
+        repo = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
+
+        def run(*args):
+            ran = subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t.invalid",
+                                  "-c", "core.autocrlf=false", *args], capture_output=True, timeout=60)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+
+        def commit(version, content):
+            (repo / "plugins").mkdir(exist_ok=True)
+            (repo / "VERSION").write_text(version, "utf-8")
+            (repo / "plugins" / "a.py").write_text(content, "utf-8")
+            run("add", "-A")
+            run("commit", "-q", "--allow-empty", "-m", "x")
+
+        run("init", "-q")
+        commit("2.1.9", "old")
+        run("tag", "public")
+        for version, content, why in (("2.1.9", "old", ""), ("2.1.9", "new", "版本號卻沒有變大"),
+                                      ("2.1.8", "new", "版本號卻沒有變大"), ("2.1.10", "new", ""),
+                                      ("2.1.x", "new", "查不到")):
+            with self.subTest(version=version, content=content):
+                commit(version, content)
+                got = build_plugins.release_problem("public", repo)
+                self.assertTrue(why in got and bool(why) == bool(got), got)
+        self.assertIn("查不到", build_plugins.release_problem("no-such-ref", repo))
+        (repo / "plugins" / "a.py").write_text("not committed", "utf-8")
+        self.assertIn("還有沒提交的改動", build_plugins.release_problem("public", repo))
+
     def test_a_changed_removal_needs_a_higher_removal_level(self):
         text = build_plugins.LIFE.read_text("utf-8")
         now = build_plugins.removal_now(text)
