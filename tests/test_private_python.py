@@ -1272,6 +1272,11 @@ print(json.dumps({"out": out, "events": events}, ensure_ascii=False))
                                text=True, encoding="utf-8", errors="replace", env=self.env, cwd=str(self.tmp), timeout=60)
             self.assertNotIn("ModuleNotFoundError", r.stderr, script)
             self.assertNotIn("ImportError", r.stderr, script)
+            # every one of them answers --help and ends: the helper once took it for a plain start
+            # and left a collector running after the test (one per run, until the next sign-out)
+            self.assertEqual(r.returncode, 0, script + r.stderr)
+            if script == "ai_room_manager.py":
+                self.assertIn("--check", r.stdout, "the helper says how it is run and starts nothing")
         r = subprocess.run([str(exe), "-I", "-c", "import ssl, ctypes, _socket, json, sqlite3, sys; print(sys.path)"],
                            capture_output=True, text=True, env=self.env, cwd=str(self.lib), timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)

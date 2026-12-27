@@ -31,6 +31,9 @@ One copy sits in each plugin's lib folder, next to plugin_life.py.
     plugin_setup.py status [--session ID] [--side claude]        finished or not, and the checks to run from
                                                                  here (files only: no Discord; nothing written
                                                                  but a relay_bots note config.json no longer needs)
+    plugin_setup.py status --project-dir DIR [--side codex]      the same, the Codex hooks looked at for that
+                                                                 project's folder (room-status takes it too);
+                                                                 without it: for the folder this runs in
     plugin_setup.py do relay-ask --id ID --keep|--drop --mark M [--side claude]
                                                                  a relay_bots id of a side gone from its app
                                                                  (status and check ask): keep it, or take it
@@ -147,6 +150,20 @@ def progress_path(side):
 
 def load_progress(side):
     return pl.read_json(progress_path(side), {})
+
+
+def progress_now(side):
+    """The side's progress read for certain, where what is read decides something or is written
+    back (THE TAKE-OVER, build 103): {} when there is none; OSError (pl.RecordUnreadable) when it
+    cannot be read now, after a few tries. load_progress reads that as an empty one: the time the
+    switch began would read as "never", and a write of it back would take all that was kept."""
+    for left in (4, 3, 2, 1, 0):
+        try:
+            return pl.read_record(progress_path(side)) or {}
+        except pl.RecordUnreadable:
+            if not left:
+                raise
+            time.sleep(0.05)
 
 
 def check_safe(value, where="progress"):
@@ -461,8 +478,11 @@ PROBLEMS = {
 }
 DROP = ("bad_token", "not_bot")  # this token is no good: the window asks for another one
 # Where the owner goes back to from the token window: the Claude panel, or the Codex conversation
-# whose setup guide opened it (Codex has no panel).
+# whose setup guide opened it. The Codex plugin's own panel runs every command with FRONT set to
+# "panel" (the window and the background check started from one inherit it): the Codex side's texts
+# then say the panel, as the Claude side's do. Any other value, or none: word for word as before.
 BACK = {"claude": "設定面板", "codex": "Codex 對話"}
+FRONT = "AI_ROOM_SETUP_FRONT"
 
 # What the window uses to talk to the owner. Tests put stand-ins here; nothing real opens in a test.
 spawn = subprocess.Popen
@@ -890,9 +910,10 @@ READBACK_SAY = ("讀回不符：金鑰寫進去了，可是讀回來的不是剛
 
 def back_to(text, side):
     """A text of the window or of setup that sends the owner back to the Claude panel, for this
-    side: Codex has no panel, the owner goes back to the Codex conversation that guides setup (a
-    space before it after a Chinese letter, as the other texts write Latin words). Claude's: as is."""
-    if side == "claude":
+    side: Codex's guide has no panel, the owner goes back to the Codex conversation that guides setup
+    (a space before it after a Chinese letter, as the other texts write Latin words). Claude's, and
+    Codex's when its own panel runs this (FRONT): as is."""
+    if side == "claude" or (side == "codex" and os.environ.get(FRONT) == "panel"):
         return text
     place = BACK.get(side, BACK["claude"])
     return re.sub(r"(?<=[\u3400-\u9fff])設定面板", " " + place, text).replace("設定面板", place)
@@ -1867,6 +1888,19 @@ def token_readable(blob, res):
     user and is the Bot's on record. Never shown."""
     token = token_in(blob)
     return bool(token) and id_in_token(token) == res.get("bot_id")
+
+
+def token_reads(side):
+    """Step 4's mark for `status` (local only: DPAPI, nothing asked of Discord): the record speaks for
+    the token file as it is, and the file reads back for this Windows user as the Bot's on record:
+    the judgment step 4's own check makes. A file whose bytes are as recorded but that this Windows
+    user can no longer open (the password reset by an administrator, the folder brought from another
+    computer) is step 4 again: its check says so and offers the token window. Before this the status
+    went on with 「設定好了」 while that side's collector, with no token, collected nothing and said
+    nothing."""
+    blob, sealed = snapshot(side)
+    res = load_result(side)
+    return record_matches(side, res, sealed) and token_readable(blob, res)
 
 
 def recheck_button(side):
@@ -4346,7 +4380,7 @@ def replace_unchanged(tmp, path, was):
             time.sleep(REPLACE_PAUSE)
 
 
-def write_shortcut(side, argv):
+def write_shortcut(side, argv, only=False):
     """Put this side's startup shortcut in place, unless it is right: intent, act, done. The new
     shortcut is made in a temp file first; its fingerprint (SHA-256 of the whole file) and that of
     the file it replaces are written down before anything is replaced (pl.shortcut_intent; when that
@@ -4354,7 +4388,9 @@ def write_shortcut(side, argv):
     fingerprint: changed meanwhile in any field, it is the owner's and stays. "Done" that cannot be
     written leaves the intent, which names the very file in place: it is completed first, before the
     shortcut is looked at (pl.settle_shortcut), so a new intent never pushes it aside. Never to a
-    Python that failed its present check (windowless_python gave none)."""
+    Python that failed its present check (windowless_python gave none). `only` (THE SWITCH of Python):
+    only the shortcut setup made is replaced; when none is setup's own at that moment (gone, the
+    owner's, or held by a program so it cannot be read), nothing is made: no second shortcut."""
     if not argv or not argv[0]:
         raise OSError("no Python passed its check to start at sign-in")
     try:
@@ -4366,7 +4402,10 @@ def write_shortcut(side, argv):
         return False
     if not settled:  # the last replacement's "done" cannot be written: no new intent may push it aside
         raise OSError("the startup shortcut's note cannot be written")
-    ours, path = pl.our_shortcut(side), shortcut_path(side)
+    ours = pl.our_shortcut(side)
+    if only and not ours:
+        raise OSError("no shortcut of setup's own to replace")
+    path = Path(ours["path"]) if ours else shortcut_path(side)  # one look decides: the one read as ours, never another name beside it
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp.lnk")
     args = subprocess.list2cmdline(argv[1:])
@@ -4405,33 +4444,408 @@ def start_detached(argv, cwd=None):
         return spawn(argv, creationflags=pl.APART, **kw)
 
 
-def start_via_task(side, what, argv, op):
+# THE START ORDER. A program started under the App that runs setup ends with that App: seen on the real
+# Codex App (12-25), also when it is started apart and out of the App's job. What Windows' shell starts
+# (explorer.exe opening a shortcut) is the shell's own child and stays. So setup's own start of an
+# always-on program (start_resident) goes in this order, each step only when the one before did not
+# start it:
+#   task    KEEP's task is asked to start it (pl.keep_ask): it runs under the task.
+#   shell   Windows' shell is asked to open this side's startup shortcut: only the one setup wrote, as
+#           setup wrote it, while it starts the very program asked for (startup_link). explorer.exe
+#           gives no answer, so this counts only once the program is seen up (resident_up), begun since,
+#           as a child of an explorer.exe that ran before the ask (shell_start). The Codex side's helper
+#           has no shortcut of its own (the Codex program starts it at sign-in): for it this step is "no".
+#   direct  started here (start_detached), under the App: written down (keep-direct.json) and said.
+# Before each step the program is looked at again (its own lock, and the process its own note names):
+# up meanwhile, nothing more is started. One chain at a time, and no pass of the task beside it: the
+# chain runs under the lock of its own operation (pl.ASK_SKIPS: start-<side>.lock, helper-move.lock),
+# past which a pass of the task starts nothing (pl.keep_skip), so a pass that comes late (its ask
+# withdrawn) never starts the program a second time. Setup's own operations take that lock with
+# own_lock, which writes down that this process holds it; a call without it takes it here, and when
+# it cannot be had (another process holds it, or the lock file cannot be opened) nothing is started:
+# a lock that could not be taken is never counted as held by the caller.
+# The shell gives no answer, so its program may come up after the wait for it has run out, when setup
+# has already started its own. The program's own lock lets only one of the two run (the other ends by
+# itself); which one is read from the lock after a start (_settle), never taken from the start alone.
+# What each step did ("tried") and what was confirmed ("by") are kept apart. A step's result is "yes"
+# only when the program was seen up (its lock held) by the very process that step started. "by" names
+# a route only on that route's own evidence (the pass's receipt, the shell's child seen up, the
+# process started here); up or on its way by a route that cannot be told is "unknown", never a guess.
+SHELL_WAIT = 10.0  # seconds a program the shell was asked to start may take to hold its own lock
+CONFIRM_WAIT = 8.0  # seconds a program the pass or setup itself just started is waited for to hold it
+UP_SLACK = 2.0  # seconds two readings of one moment may differ (a note's own time, Windows' creation time)
+STARTED = []  # this process's own starts of always-on programs, in order (start_resident's answers)
+OWN_LOCKS = set()  # the locks under state/ an operation of this very process holds now (own_lock)
+
+
+class own_lock:
+    """pl.FileLock(name, wait, busy) for an operation of setup's own, written down while it is held
+    (OWN_LOCKS). Taking a lock this process holds fails exactly as taking one another process holds:
+    start_resident tells the two apart by what is written here, never by the take failing."""
+
+    def __init__(self, name, wait, busy):
+        self.name, self.lock = name, pl.FileLock(name, wait, busy)
+
+    def __enter__(self):
+        self.lock.__enter__()
+        OWN_LOCKS.add(self.name)
+        return self
+
+    def __exit__(self, *exc):
+        OWN_LOCKS.discard(self.name)
+        return self.lock.__exit__(*exc)
+
+
+def resident_files(side, what, argv):
+    """(lock, note) under state/ of the program `argv` starts: the helper's, also when it is the
+    Claude side's own program (it collects too; the pass judges it by the same lock: pl._keep_round),
+    else this side's collector's."""
+    helper = what == "helper" or (len(argv) > 2 and Path(str(argv[2])).name == MANAGER)
+    return ("manager.lock", "manager.json") if helper else (f"receiver-{side}.lock", f"receiver-{side}.json")
+
+
+def process_facts(pid):
+    """What Windows says of a process: {"created": when it began (epoch seconds), "parent": the file
+    name of the program that started it, "parent_pid", "parent_created": when that one began, "why":
+    what kept a part from being read, "parent_seen"}. A part that cannot be told is None (elsewhere
+    than Windows, the process gone, no right to look). The parent is named only while a process of its
+    number runs that began no later than the process itself: a number Windows gave to another program
+    since names nobody. "parent_seen" is less: the file name Windows' list has now under the parent's
+    number, also when nothing more may be read of that process (a service's, to a user who is no
+    administrator: `parent` is None then); a name, not checked against when it began."""
+    out = {"created": None, "parent": None, "parent_pid": None, "parent_created": None, "why": "", "parent_seen": None}
+    if os.name != "nt":
+        return dict(out, why="not Windows")
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # its own copy: no other caller's argument types
+
+        class Entry(ctypes.Structure):  # PROCESSENTRY32W
+            _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD),
+                        ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                        ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+                        ("exe", wintypes.WCHAR * 260)]
+
+        k32.OpenProcess.restype = k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        def created(number):
+            handle = k32.OpenProcess(0x1000, False, int(number))  # query limited information
+            if not handle:
+                return None
+            try:
+                times = [wintypes.FILETIME() for _ in range(4)]
+                if not k32.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+                    return None
+                return ((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime) / 1e7 - 11644473600.0  # 1601 to 1970
+            finally:
+                k32.CloseHandle(handle)
+
+        out["created"] = created(pid)
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # every process
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return dict(out, why=f"no list of processes (error {ctypes.get_last_error()})")
+        rows = {}
+        try:
+            entry = Entry()
+            entry.size = ctypes.sizeof(Entry)
+            more = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while more:
+                rows[int(entry.pid)] = (int(entry.parent), entry.exe)
+                more = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
+        row = rows.get(int(pid))
+        if row is None or out["created"] is None:
+            return dict(out, why="the process is not there, or may not be looked at")
+        if row[0] in rows:
+            out["parent_seen"] = rows[row[0]][1]
+        began = created(row[0])
+        if row[0] not in rows or began is None or began > out["created"]:
+            return dict(out, why="the program that started it has ended, or may not be looked at")
+        out.update(parent=rows[row[0]][1], parent_pid=row[0], parent_created=began)
+    except Exception as exc:  # noqa: BLE001 - cannot be told: said so, never guessed
+        out["why"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def resident_up(side, what, argv, since=None):
+    """Whether the program `argv` starts is up now, read from the real thing, three answers kept
+    apart: {"up": "yes" (its own lock is held), "no" (seen free, or no lock file) or "unknown" (the
+    lock file cannot be looked at), "pid": the process holding it, or None}. The process is named
+    only when the program's own note names one that runs; with `since`, only one that began at or
+    after it, by its note's own time and by Windows' creation time of that process: a note an ended
+    program left, or a number given to another program since, names nobody (the lock still says yes)."""
+    lock, name = resident_files(side, what, argv)
+    held = lock_held(lock, unknown=None)
+    if held is not True:
+        return {"up": "no" if held is False else "unknown", "pid": None}
+    note = pl.read_json(pl.STATE / name, {})
+    if not (isinstance(note, dict) and note_alive(note)):
+        return {"up": "yes", "pid": None}
+    pid = int(note["pid"])
+    if since is not None:
+        try:
+            noted = float(note.get("started") or 0)
+        except (TypeError, ValueError):
+            noted = 0.0
+        made = process_facts(pid)["created"]
+        if noted < since - UP_SLACK or made is None or made < since - UP_SLACK:
+            pid = None
+    return {"up": "yes", "pid": pid}
+
+
+def startup_link(side, argv):
+    """(this side's startup shortcut, "") while it is setup's own, as setup wrote it, and starts the
+    very program `argv` is (shortcut_ok); else (None, why not). The shell is asked to open nothing else."""
+    try:
+        ours = pl.our_shortcut(side)
+        if ours and shortcut_ok(side, argv):
+            return Path(ours["path"]), ""
+        if ours:
+            return None, "the startup shortcut starts another program than the one asked for"
+        return None, ("the startup shortcut cannot be read now (a program holds it)" if pl.held_shortcut(side)
+                      else "no startup shortcut of setup's own")
+    except (OSError, ValueError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def shells_child(seen, asked, sent):
+    """Whether what Windows says of a process (`seen`: process_facts) shows that Windows' shell started
+    it, after explorer.exe was asked to open a file (`asked`: that explorer.exe's process number,
+    `sent`: when). Its parent is an explorer.exe, never the one asked here (that one runs under the
+    App), which either ran before the ask (the shell itself), or began since and was itself started by
+    svchost.exe: asked to open a file, explorer.exe hands it over to a new explorer.exe that Windows'
+    own service host starts, and that one opens it (the published description of this very call; on
+    this computer, 12-22, the program's parent was an explorer.exe started by svchost.exe; when that
+    explorer.exe began was not written down then). An explorer.exe begun since the ask that the App,
+    this process or the explorer.exe asked here started is not the shell's."""
+    if not pl.same_text(str(seen.get("parent") or ""), "explorer.exe") or seen.get("parent_created") is None \
+            or seen.get("parent_pid") in (None, asked):
+        return False
+    if seen["parent_created"] < sent:
+        return True
+    return pl.same_text(str(process_facts(seen["parent_pid"]).get("parent_seen") or ""), "svchost.exe")
+
+
+def started_from(pid, argv):
+    """process_facts of what started the program running as `pid`: of the process itself, or of the
+    Python's own launcher above it (a venv's python starts the real one, under the same file name),
+    stepped over once; nothing else is stepped over: the App itself is a child of the shell."""
+    seen = process_facts(pid)
+    if seen.get("parent") and pl.same_text(seen["parent"], Path(str(argv[0])).name):
+        seen = process_facts(seen["parent_pid"])
+    return seen
+
+
+def shell_start(side, what, argv, link):
+    """THE START ORDER's second step: Windows' shell is asked to open the startup shortcut `link`
+    (explorer.exe "<link>", Windows' own explorer.exe by its full path), then the program is waited for
+    (SHELL_WAIT). {"result", "pid", "why", "up", "asked", "sent"}: "yes" only when the program is up,
+    began since the ask, and is the shell's child (shells_child; never the child of the explorer.exe
+    started here, which runs under the App); "no" when the shell could not be asked; "unknown"
+    otherwise: not seen up in time (it may still come: `asked`, the explorer.exe started here, and
+    `sent`, when, are what a later look tells the shell's child by), or up (`up`) by a process that is
+    not seen to be the shell's child. The Python's own launcher between the two is stepped over, once
+    (started_from)."""
+    exe = Path(os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows") / "explorer.exe"
+    if not exe.is_file():
+        return {"result": "no", "pid": None, "why": f"{exe} is not there", "up": False}
+    sent = time.time()
+    try:
+        asked = spawn([str(exe), str(link)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL, close_fds=True, cwd=str(pl.ROOM), creationflags=pl.NO_WINDOW)
+    except OSError as exc:
+        return {"result": "no", "pid": None, "why": f"{type(exc).__name__}: {exc}", "up": False}
+    said = {"asked": getattr(asked, "pid", None), "sent": sent}
+    while True:
+        now = resident_up(side, what, argv, sent)
+        if (now["up"] == "yes" and now["pid"]) or time.time() >= sent + SHELL_WAIT:
+            break
+        time.sleep(0.5)
+    if now["up"] != "yes":
+        return dict(said, result="unknown", pid=None, up=False,
+                    why=f"explorer.exe was asked; the program did not hold its lock within {SHELL_WAIT:g} s")
+    if not now["pid"]:
+        return dict(said, result="unknown", pid=None, up=True,
+                    why="its lock is held, but its note names no process that began since the ask")
+    seen = started_from(now["pid"], argv)
+    if shells_child(seen, said["asked"], sent):
+        return dict(said, result="yes", pid=now["pid"], why="", up=True)
+    return dict(said, result="unknown", pid=now["pid"], up=True,
+                why=f"up (process {now['pid']}), but not seen to be the shell's child: started by "
+                    f"{seen['parent'] or 'a program that cannot be named'}" + (f" ({seen['why']})" if seen["why"] else ""))
+
+
+def start_resident(side, what, argv, op):
     """Setup's own start of an always-on program (`what`: "program", or "helper"; `op`: the operation
-    asking, whose own lock it holds: pl.ASK_SKIPS), done by KEEP's task when this side is enrolled, so
-    the program runs under the task, not under the App that runs setup (an App update ends what runs
-    under it). An ask is written, the task run (only after a look right before it finds the task still
+    asking, whose own lock it holds: pl.ASK_SKIPS, taken with own_lock), by THE START ORDER. First by
+    KEEP's task when this side is enrolled, so the program runs under the task, not under the App that
+    runs setup: an ask is written, the task run (only after a look right before it finds the task still
     the one the ledger knows, switched on), its receipt waited for (pl.keep_ask). A refusal is said as
     the pass said it; nothing is started. No task, a task that is not ours, a run that fails or no
     answer in time (the ask withdrawn first: a pass that took it answers, setup does not start it too):
-    started here (start_detached), but only after the very checks a pass makes (pl.keep_skip:
-    a removal under way, an install or update, another move, the plugin off), and written down as
-    running under an App (keep-direct.json, which a pass counts as a start a moment ago). (process id
-    or None, why nothing was started or ""). A side not enrolled is not asked for and passes the same
-    checks before it is started here. With no scheduler on this computer: started here as before
-    build 82, nothing else looked at. The program's own lock is the last line either way."""
-    sched, led, rec = pl.scheduler(), pl.keep_ledger(), pl.record()
-    if sched is None:  # no scheduler on this computer: as before build 82, nothing written
-        return int(start_detached(argv).pid), ""
-    got = None
+    started by setup, but only after the very checks a pass makes (pl.keep_skip: a removal under way,
+    an install or update, another move, the plugin off): by the shell (shell_start), else here
+    (start_detached), which is written down as running under an App (keep-direct.json, which a pass
+    counts as a start a moment ago). A side not enrolled is not asked for and passes the same checks.
+    With no scheduler on this computer: started here as before build 82, nothing waited for; the shell
+    is not asked either (pl.scheduler gives none elsewhere than Windows and for a home that is not this
+    account's own, a test's: neither the real scheduler nor the real shell is reached from there). The
+    lock of `op` that this process does not hold is taken here for the chain; one that cannot be had
+    (another process holds it, or the file cannot be opened) starts nothing and is said in `why`. The
+    program's own lock is the last line either way.
+
+    {"what", "side", "argv", "pid": the process that runs it or was started for it, or None, "why": why
+    nothing was started and nothing may be ("" otherwise), "by": the route ("task", "shell", "direct")
+    on that route's own evidence, "unknown" when the program is up or on its way and it cannot be told
+    by which route, None when nothing was started (it ran already; or `why`), "pending": True when a
+    pass of the task took the ask and has not answered (it may be starting it now), "tried": each step
+    taken, in order: {"by", "result", "why": the raw cause, "pid": the process that step started, "up":
+    resident_up's answer after a step that started one}}. A step's result is "yes" only when the
+    program was seen up (its own lock held) by the process that step started; "no" when the step
+    started nothing, or what it started is not what holds the lock; "unknown" when it started a process
+    not seen holding the lock yet, or the lock is held and it cannot be told by whom. "by" may name a
+    route ("task", "direct") whose process was started and is not seen up yet: whether it is up is the
+    step's result, never "by". The same is kept in STARTED, for the answer of the command
+    (start_facts): of a start that raises too."""
+    got = {"what": what, "side": side, "argv": [str(a) for a in argv], "pid": None, "why": "", "by": None, "tried": []}
+    STARTED.append(got)
+    sched = pl.scheduler()
+    if sched is None:  # no scheduler on this computer: as before build 82, nothing written, nobody asked
+        return _start_here(got, argv, None)
+    name, guard = pl.ASK_SKIPS[op].format(side=side), None
+    if name not in OWN_LOCKS:  # not held by this process's own operation: taken here, or nothing is started
+        try:
+            guard = pl.FileLock(name, 0, "held")
+            guard.__enter__()
+        except OSError as exc:  # another process holds it (TimeoutError), or the lock file cannot be opened
+            got["why"] = f"正在安裝、搬移或啟動（{name}）" if isinstance(exc, TimeoutError) else \
+                f"鎖檔 {name} 打不開（{type(exc).__name__}）"
+            return got
+    try:
+        return _start_chain(sched, got, argv, op)
+    finally:
+        if guard is not None:
+            guard.__exit__(None, None, None)
+
+
+def _settle(got, argv, by, pid, since, wait, shell=None):
+    """After a step that started a process for the program (`by`: "task", the pass's receipt names
+    `pid`; "direct", the one started here): the program's own lock is waited for (`wait` seconds; 0: one
+    look) and who holds it is read (resident_up: a process begun since `since`). The step is written in
+    `tried` and `got` gets its route, each only on what was seen:
+      held by that process, or by the one its Python's own launcher started: result "yes", route `by`
+      held by another process begun since: result "no". With the shell asked before and not seen in
+        time (`shell`: {"asked", "sent", "step": its own step in `tried`}), that process seen to be
+        the shell's child: route "shell", and the shell's step says "yes" now; else route "unknown"
+      held, its note naming no process begun since: result "unknown", route "unknown"
+      not held in time: result "unknown"; route `by`, the only process started; "unknown" when the
+        shell was asked too, whose program may still come and take the lock first
+    True when the process started in this step may be the one that runs (a start here is then written
+    down for the pass); False when the lock is held and it is not seen to be that process."""
+    side, what, end = got["side"], got["what"], time.time() + wait
+    while True:
+        now = resident_up(side, what, argv, since)
+        if (now["up"] == "yes" and now["pid"]) or time.time() >= end:
+            break
+        time.sleep(0.25)
+    step = {"by": by, "result": "unknown", "why": "", "pid": pid, "up": now["up"]}
+    got["tried"].append(step)
+    holder = now["pid"] if now["up"] == "yes" else None
+
+    def its(seen):  # the Python's own launcher was started in this step, and started the process that holds the lock
+        return seen.get("parent_pid") == pid and pl.same_text(str(seen.get("parent") or ""), Path(str(argv[0])).name)
+
+    if holder and pid and (holder == pid or its(process_facts(holder))):
+        step["result"] = "yes"
+        got.update(pid=holder, by=by)
+        return True
+    if holder:
+        step.update(result="no", why=f"started as process {pid}, but the program's lock is held by process "
+                                     f"{holder}, which is not it")
+        route = "unknown"
+        if shell and shells_child(started_from(holder, argv), shell["asked"], shell["sent"]):
+            route = "shell"
+            shell["step"].update(result="yes", pid=holder, up="yes",
+                                 why=f"it held its lock only after the {SHELL_WAIT:g} s it was waited for")
+        got.update(pid=holder, by=route)
+        return False
+    if now["up"] == "yes":
+        step["why"] = f"started as process {pid}; the program's lock is held, but its note names no process that began since"
+        got.update(pid=None, by="unknown")
+        return False
+    step["why"] = f"started as process {pid}; " + ("its lock cannot be looked at now" if now["up"] == "unknown" else
+                                                   f"it did not hold its lock within {wait:g} s" if wait else
+                                                   "its lock is not held yet")
+    got.update(pid=pid, by="unknown" if shell else by)
+    return True
+
+
+def _start_here(got, argv, key, since=None, wait=0.0, shell=None):
+    """THE START ORDER's last step: started here, under the App that runs setup, then read from the
+    program's own lock (_settle: `since`, `wait`, `shell`). `key`: what it is written down as for the
+    pass (keep-direct.json), unless the lock is seen held by another process; None: nothing written. A
+    start that fails is written in `tried` with its cause, and raised as it always was."""
+    try:
+        child = start_detached(argv)
+    except OSError as exc:
+        got["tried"].append({"by": "direct", "result": "no", "why": f"{type(exc).__name__}: {exc}", "pid": None})
+        raise
+    if _settle(got, argv, "direct", int(child.pid), since, wait, shell) and key:
+        pl.note_direct(key, int(child.pid))
+    return got
+
+
+def _start_chain(sched, got, argv, op):
+    """THE START ORDER where there is a scheduler, under the lock of `op`: see start_resident."""
+    side, what, began = got["side"], got["what"], time.time()
+
+    def step(by, result, why="", pid=None, **more):
+        got["tried"].append(dict({"by": by, "result": result, "why": why, "pid": pid}, **more))
+        return got["tried"][-1]
+
+    def up_already(since):
+        """The look before a step: up (its lock held), so nothing is started. Up before the first
+        step, nothing was started at all; up since, by a route that cannot be told."""
+        now = resident_up(side, what, argv, since)
+        if now["up"] == "yes":
+            got.update(pid=now["pid"], by=None if since is None else "unknown")
+        return now["up"] == "yes"
+
+    if up_already(None):
+        return got
+    led, rec = pl.keep_ledger(), pl.record()
+    ask, cause = None, "this side is not enrolled in the task"
     if side in led["sides"]:  # not enrolled (an install was under way, the task could not be seen): not asked for
         try:
-            got = pl.keep_ask(sched, side, what, op)
-        except (OSError, ValueError):
-            got = None
-    if got and got.get("state") in ("done", "taken"):
-        return got.get("pid"), ""
-    if got and got.get("state") == "refused":
-        return None, str(got.get("why") or "")
+            ask = pl.keep_ask(sched, side, what, op)
+            cause = "the task could not be run, or no pass of it answered in time: the ask was withdrawn"
+        except (OSError, ValueError) as exc:
+            ask, cause = None, f"{type(exc).__name__}: {exc}"
+    state = ask.get("state") if ask else None
+    if state == "done" and ask.get("why") == "started":  # the pass's own receipt: it started this process
+        _settle(got, argv, "task", ask.get("pid"), began, CONFIRM_WAIT)
+        return got
+    if state == "done":  # the pass found it running: up since the look above, started by neither
+        step("task", "no", f"the pass of the task found it {ask.get('why') or 'running'} already")
+        got.update(pid=resident_up(side, what, argv, began)["pid"] or ask.get("pid"), by="unknown")
+        return got
+    if state == "taken":  # a pass took the ask and has not answered: it may be starting it, setup must not too
+        step("task", "unknown", "a pass of the task took the ask and has not answered")
+        got.update(by="unknown", pending=True)
+        return got
+    if state == "refused":
+        got["why"] = str(ask.get("why") or "")
+        step("task", "no", f"the pass of the task refused: {got['why']}")
+        return got
+    step("task", "no", "the task is not the one the ledger knows, or is switched off: not run"
+         if state == "not_ours" else cause)
     entry = led["sides"].get(side)
     entry = entry if isinstance(entry, dict) else {"since": float("inf")}
     if pl.mine_of(rec, side):
@@ -4441,10 +4855,135 @@ def start_via_task(side, what, argv, op):
         why = next((f"正在安裝、搬移或啟動（{n}）" for n in ("install.lock", "helper-move.lock", f"start-{side}.lock")
                     if n != own and pl.lock_in_use(n)), "")
     if why:
-        return None, why
-    child = start_detached(argv)
-    pl.note_direct("helper" if what == "helper" and side == "codex" else side, int(child.pid))
-    return int(child.pid), ""
+        got["why"] = why
+        return got
+    if up_already(began):
+        return got
+    link, why = startup_link(side, argv)
+    shell = None  # once the shell was asked and its program not seen in time: what tells its child later
+    if link is None:
+        step("shell", "no", why)
+    else:
+        seen = shell_start(side, what, argv, link)
+        mark = step("shell", seen["result"], seen["why"], seen["pid"], **({"up": "yes"} if seen["up"] else {}))
+        if seen["up"]:  # up: by the shell, or by a route that cannot be told; nothing more is started
+            got.update(pid=seen["pid"], by="shell" if seen["result"] == "yes" else "unknown")
+            return got
+        if seen["result"] == "unknown" and seen.get("sent") is not None:
+            shell = {"asked": seen.get("asked"), "sent": seen["sent"], "step": mark}
+        now = resident_up(side, what, argv, began)
+        if now["up"] == "yes":  # up at the look before setup's own start: no second one is started
+            late = bool(shell and now["pid"] and shells_child(started_from(now["pid"], argv), shell["asked"], shell["sent"]))
+            if late:  # the shell's own child, after the wait for it ran out
+                mark.update(result="yes", pid=now["pid"], up="yes",
+                            why=f"it held its lock only after the {SHELL_WAIT:g} s it was waited for")
+            got.update(pid=now["pid"], by="shell" if late else "unknown")
+            return got
+    return _start_here(got, argv, "helper" if what == "helper" and side == "codex" else side, began, CONFIRM_WAIT, shell)
+
+
+def start_via_task(side, what, argv, op):
+    """start_resident's (process id or None, why nothing was started or ""), for what asks no more."""
+    got = start_resident(side, what, argv, op)
+    return got["pid"], got["why"]
+
+
+STOPS_WITH = {"claude": "Claude 關掉或更新時它可能跟著停", "codex": "Codex 關掉時它會跟著停"}
+BACK_BY_TASK = {"yes": "排程開著，通常幾分鐘內會再把它叫起來",
+                "no": "排程現在沒有開著，停了不會在幾分鐘內自己回來",
+                "unknown": "排程現在查不到，停了會不會在幾分鐘內自己回來不確定"}
+BACK_BY_LINK = {"yes": "下次登入 Windows 時會自己啟動",
+                "no": "「啟動」資料夾裡沒有設定放的捷徑，下次登入 Windows 時不會自己啟動",
+                "other": "「啟動」資料夾裡設定放的捷徑啟動的是另一個程式，下次登入 Windows 時不會自己啟動這一個",
+                "unknown": "「啟動」資料夾裡的捷徑現在讀不到，下次登入 Windows 時會不會自己啟動不確定"}
+BACK_BY_COLLECTOR = {"yes": "Codex 的收件程式在跑時，約 5 分鐘內會把它叫起來",
+                     "unknown": "Codex 的收件程式有沒有在跑現在查不到，停了會不會在幾分鐘內自己回來不確定"}
+
+
+def comes_back(side, what="program", argv=None):
+    """What brings a program of `side` back once it has stopped, each read now:
+    {"task": KEEP's task is there, switched on, the one setup made, and covers this side: "yes", "no",
+    "unknown" (the scheduler cannot tell, or the task is one the owner changed); "shortcut": setup's own
+    startup shortcut of this side is in place and starts the very program `argv` is: "yes", "no" (none
+    of setup's own), "other" (setup's own, starting another program than this one), "unknown" (a
+    program holds it). Without `argv` (asked of the side, not of one program): "yes" for any shortcut
+    of setup's own. The Codex side's helper (`what`) has no shortcut of its own: the Codex collector
+    starts it, at its own start and every few minutes (HELPER_EVERY there), so for it "shortcut" is
+    the Codex collector's, and a third fact says whether that collector brings it back now:
+    "collector": "yes" (it runs, and config.json names Codex for the helper), "no", "unknown" (its
+    lock cannot be looked at)}."""
+    try:
+        sched, led = pl.scheduler(), pl.keep_ledger()
+        state = pl.keep_task(sched, led)[0] if sched is not None else "none"
+        task = "unknown" if state in ("unknown", "changed") else \
+            "yes" if state in ("ours", "adopt") and side in led["sides"] else "no"
+    except Exception:  # noqa: BLE001 - not read: not told
+        task = "unknown"
+    codex_helper = what == "helper" and side == "codex"
+    try:
+        starts = pl.program_argv("codex", False, argv[0] if argv else windowless_python()) if codex_helper else argv
+        ours = pl.our_shortcut(side)
+        link = ("yes" if starts is None or shortcut_ok(side, starts) else "other") if ours else \
+            "unknown" if pl.held_shortcut(side) else "no"
+    except Exception:  # noqa: BLE001
+        link = "unknown"
+    out = {"task": task, "shortcut": link}
+    if codex_helper:
+        try:
+            held = lock_held("receiver-codex.lock", unknown=None)
+            out["collector"] = "unknown" if held is None else "yes" if held and pl.helper_side() == "codex" else "no"
+        except Exception:  # noqa: BLE001
+            out["collector"] = "unknown"
+    return out
+
+
+def start_facts(side, result, starts):
+    """`result` (an answer) with how this command's own starts of always-on programs went (`starts`:
+    STARTED's, from where the command began), what was tried and what was confirmed kept apart:
+      start_tried        every step taken, in order: {"what", "side", "by", "result", "why", "pid", "up"}.
+                         result "yes": the program was seen up (its own lock held) by the process that
+                         step started; "no": the step started nothing, or what it started is not what
+                         holds the lock; "unknown": started and not seen up yet, or up by a process
+                         that cannot be told to be this step's (start_resident)
+      started_by         the route of the side's own program, on that route's own evidence: "task",
+                         "shell" or "direct"; "unknown": up or on its way, by a route that cannot be
+                         told; absent: none started. "task" and "direct" may be said of a process
+                         started and not seen up yet: that it is up is start_tried's "yes" (and the
+                         answer's state), never this
+      helper_started_by  the same for the helper, when it was started apart from the side's program
+      started_say        for the owner, when a start was "direct": it ends with the App that runs this
+                         command (`side`'s), and what brings it back is said from what is there now
+                         (comes_back), never promised; or "unknown": that it cannot be told
+      comes_back         comes_back of the program started "direct" (the last one)
+      raw                when the answer is stuck or waiting: the raw cause of every step that was not
+                         "yes" (never over 600 characters); left alone when the answer has one already
+    `say` stays as it is: the panel shows started_say beside it."""
+    tried = [dict(step, what=s["what"], side=s["side"]) for s in starts for step in s["tried"]]
+    if not (tried or any(s["by"] for s in starts)):
+        return result
+    facts, lines, app = result["facts"], [], pl.APP_NAME[side]
+    facts["start_tried"] = tried
+    for s in starts:
+        if not s["by"]:
+            continue
+        facts["helper_started_by" if s["what"] == "helper" else "started_by"] = s["by"]
+        name = pl.KEEP_PROGRAM["helper" if s["what"] == "helper" else s["side"]]
+        if s["by"] == "direct":
+            back = facts["comes_back"] = comes_back(s["side"], s["what"], s.get("argv"))
+            minutes = BACK_BY_TASK[back["task"]] if back["task"] == "yes" or back.get("collector") in (None, "no") \
+                else BACK_BY_COLLECTOR[back["collector"]]
+            nothing = (back["task"], back.get("collector", "no")) == ("no", "no") and back["shortcut"] in ("no", "other")
+            lines.append(f"{name}這次是在 {app} 裡直接啟動的：{STOPS_WITH[side]}。{minutes}；{BACK_BY_LINK[back['shortcut']]}。"
+                         + (f"要它回來，到 {RESTART_AT[s['side']]}按「再啟動一次」。" if nothing else ""))
+        elif s["by"] == "unknown":
+            lines.append(f"{name}這次是誰帶起來的看不出來（排程、捷徑或別的程式都有可能）："
+                         f"{app} 關掉時它會不會跟著停，這裡不能確定。")
+    if lines:
+        facts["started_say"] = "".join(lines)
+    causes = [f"{t['what']} {t['by']} {t['result']}: {t['why']}" for t in tried if t["result"] != "yes" and t.get("why")]
+    if causes and result["state"] in ("stuck", "waiting") and "raw" not in facts:
+        facts["raw"] = "; ".join(causes)[:600]
+    return result
 
 
 def collecting(side, manager):
@@ -4461,15 +5000,30 @@ def runs_old(files):
     return any(not (pl.ROOM / str(n)).is_file() or pl.sha(pl.ROOM / str(n)) != d for n, d in files.items())
 
 
-def collector_old(side):
+def runs_other_python(note):
+    """THE SWITCH of Python (build 91): a running program's own note names the Python that runs it,
+    and that is in another folder than the Python python.txt names now: python.txt was pointed
+    elsewhere after the program started, which a running program does not follow. None when it cannot
+    be told: the note names none (a program from before build 91: its files are older too, so it is
+    said to be behind by them), or python.txt names none."""
+    noted = pl.noted_python()
+    python = note.get("python") if isinstance(note, dict) else None
+    if noted is None or not isinstance(python, str) or not python.strip():
+        return None
+    return not pl.same_place(Path(python).parent, noted.parent)
+
+
+def collector_old(side, python=True):
     """The collector holding this side's lock runs programs since replaced (its receiver-<side>.json),
-    or an older core than the shared folder's (version, then build)."""
+    or an older core than the shared folder's (version, then build); with `python` (what a start
+    asks: it starts it again either way), also one that another Python runs than python.txt names."""
     note = pl.read_json(pl.STATE / f"receiver-{side}.json", {})
     if not (lock_held(f"receiver-{side}.lock") and isinstance(note, dict)):
         return False
     shared = pl.core_info(pl.ROOM)
     return bool(runs_old(note.get("files"))
-                or (shared and isinstance(note.get("core"), dict) and loaded_older(note, shared)))
+                or (shared and isinstance(note.get("core"), dict) and loaded_older(note, shared))
+                or (python and runs_other_python(note) is True))
 
 
 def loaded_older(note, shared):
@@ -4531,14 +5085,24 @@ def stop_old_collector(side):
 
 
 def just_started(progress):
+    """A start made for this side a moment ago (START_GRACE) may still come up: the process it started
+    runs; or a pass of the task took the ask and had not answered (started_pending): what it starts is
+    no process setup knows."""
     try:
         return time.time() - float(progress.get("started_at") or 0) < START_GRACE \
-            and pl._pid_alive(int(progress.get("started_pid") or 0))
+            and (progress.get("started_pending") is True or pl._pid_alive(int(progress.get("started_pid") or 0)))
     except (TypeError, ValueError):
         return False
 
 
 def do_start(side, manager=False):
+    """`do start`: _do_start's answer, with how its own starts went (start_facts: started_by, what was
+    tried, and what to tell the owner when a program was started under the App)."""
+    before = len(STARTED)
+    return start_facts(side, _do_start(side, manager), STARTED[before:])
+
+
+def _do_start(side, manager=False):
     """The startup shortcut, and the collector (or the manager, which also collects) started now
     unless one already runs. Never a second one: looked at and started under a lock of its own."""
     facts, first = room_ready(side, 8)
@@ -4589,21 +5153,33 @@ def do_start(side, manager=False):
         return answer(8, "stuck", f"收件程式要用的{pl.broken_text(pl.noted_python(), pl.noted_usable() or 'failed')}"
                       "沒有放捷徑。回第 1 步按「開始設定」換一個能用的 Python。", facts)
     try:
-        with pl.FileLock(f"start-{side}.lock", WINDOW_LOCK_WAIT, "busy"):
+        with own_lock(f"start-{side}.lock", WINDOW_LOCK_WAIT, "busy"):
             progress = load_progress(side)
             write_shortcut(side, argv)
             progress["manager"] = bool(manager)
             pl.ensure_keep_task(side, argv[0])  # KEEP: never raises; a refusal is written down, setup goes on
             if collector_old(side) and not stop_old_collector(side):
-                return answer(8, "waiting", "收件程式還在跑更新前的舊程式：已經請它結束，它還沒停下來。等一下再按「再啟動一次」。",
+                what = "跑更新前的舊程式" if collector_old(side, python=False) else "用原本那一份 Python"
+                return answer(8, "waiting", f"收件程式還在{what}：已經請它結束，它還沒停下來。等一下再按「再啟動一次」。",
                               facts, start_button(side, True))
             if not collecting(side, manager) and not just_started(progress):
-                pid, why = start_via_task(side, "program", argv, "start")
-                if why:
+                got = start_resident(side, "program", argv, "start")
+                if got["why"]:
                     save_progress(side, progress)
-                    return answer(8, "waiting", f"收件程式這次沒有啟動：{why}。等一下再按「再啟動一次」。",
+                    return answer(8, "waiting", f"收件程式這次沒有啟動：{got['why']}。等一下再按「再啟動一次」。",
                                   facts, start_button(side, True))
-                progress.update(started_pid=int(pid or 0), started_at=int(time.time()))
+                if not got["by"] and not got["tried"] and not collecting(side, manager):
+                    # Nothing was started, for the lock of the program asked for is held; yet this side's
+                    # mail is not collected. The helper (it collects too) holds its own lock a moment
+                    # before it collects, and one that is ending holds it still: no second one beside it,
+                    # and nothing written down as started.
+                    save_progress(side, progress)
+                    return answer(8, "waiting", "常駐小程式已經有一個在跑（剛啟動，或正在結束），這一邊的收件還沒開始，"
+                                                "這次沒有再啟動一個。等一下再按「再啟動一次」。", facts, start_button(side, True))
+                progress.update(started_pid=int(got["pid"] or 0), started_at=int(time.time()))
+                progress.pop("started_pending", None)
+                if got.get("pending"):  # a pass of the task took the ask: it may be starting it right now
+                    progress["started_pending"] = True
             progress.setdefault("started_at", int(time.time()))
             save_progress(side, progress)
     except TimeoutError:
@@ -4944,8 +5520,11 @@ def check_step8(side, again=False, resend=None):
         log = pl.STATE / "manager.log"
         return answer(8, "stuck", f"收件程式在跑，常駐小程式沒有在跑（斜線指令沒人回答）。按「再啟動一次」；"
                                   f"一直不行，看看 {log} 最後幾行。", facts, start_button(side, True))
-    if collector_old(side):
+    if collector_old(side, python=False):
         return answer(8, "todo", "共用程式更新了，收件程式卻還在跑更新前的舊程式。按「再啟動一次」換成新的。", facts,
+                      start_button(side, True))
+    if collector_old(side):  # THE SWITCH of Python: python.txt names another Python than the one that runs it
+        return answer(8, "todo", f"收件程式{python_line(receiver_note(side))}。按「再啟動一次」。", facts,
                       start_button(side, True))
     main = facts["channel"]
     subscribed = core().channels_for(entry, main)
@@ -5550,6 +6129,38 @@ def tidy_left():
     return "做完了。" + "；".join(said)
 
 
+# Codex: the background part that takes the plugin out runs under the Codex App (the removal's command
+# started it) and ends with it. Closed or restarted in those seconds, the plugin stays in Codex with no
+# receipt (measured 2/2 on the isolated app-server, 12-25). So the row says to wait, before "restart".
+OUT_STAY_OPEN = ("這一段做完之前先別關閉或重開 Codex：現在關掉，背景這一段會跟著停，外掛會留在 Codex 裡。"
+                 "確認拿掉之後再重開 Codex 才生效")
+REMOVAL_LEFT = "上次的移除沒做完：這台的檔案拿掉了，可是外掛還在 {app} 裡（多半是 {app} 在背景拿掉外掛之前就關掉或重開了）。"
+
+
+def removal_left(side):
+    """This side's removal still waits for its App part after THE APP CONFIRM has just run: the plugin
+    is still in the App's list, or the list cannot be read now. {listed, step, say} for the setup
+    screen, which would otherwise look like a computer never set up; None when nothing waits."""
+    try:
+        note = pl.app_waits().get(side)
+    except OSError:
+        return None
+    if note is None:
+        return None
+    snap = pl.app_snapshot(side, note["app_home"]) if note.get("app_home") else {"state": "unknown", "ids": []}
+    listed = None if snap["state"] == "unknown" else bool(snap["ids"])
+    if listed is False:  # read for certain, without the plugin: the confirm closes it by itself next time
+        return None
+    step = pl.manual_step(side, snap["ids"] or [pl.PLUGIN_NAME])
+    app = pl.APP_NAME[side]
+    say = (REMOVAL_LEFT.format(app=app) if listed else
+           f"上次的移除還在等 {app} 把外掛拿掉，可是現在讀不到 {app} 的外掛清單，不知道拿掉了沒。")
+    say += (f"要移除完：{step}。拿掉之後，討論室的程式下次在這台跑到時會自動確認、清掉剩下的幾個小紀錄檔"
+            "（這台沒有別的討論室程式的話，那幾個小檔會留在 .ai-room 裡，不影響使用）。"
+            "要繼續用：照下面的步驟重新設定就可以。")
+    return {"listed": listed, "step": step, "say": say}
+
+
 def app_part(out):
     """One App's plugin, as a removal's part: taken out (confirmed by reading the App's list back), in
     the background, or by the owner's hand (the exact step)."""
@@ -5559,8 +6170,9 @@ def app_part(out):
         return [label, f"要你動手：{pl.manual_step(side, out['ids'])}；拿掉後會自動確認"]
     if out.get("later"):
         cli = f"{pl.CLI[side]} plugin {pl.CLI_REMOVE[side]}"
-        panel = "，這個面板也會跟著不見" if side == "claude" else ""
-        return [label, f"幾秒後在背景用 {cli} 拿掉{panel}，拿掉後讀回 App 的清單確認；重開 {app} 後生效"]
+        if side == "codex":  # the background part was started under the App and ends with it: said before he restarts
+            return [label, f"幾秒後在背景用 {cli} 拿掉，拿掉後讀回 App 的清單確認。{OUT_STAY_OPEN}"]
+        return [label, f"幾秒後在背景用 {cli} 拿掉，這個面板也會跟著不見，拿掉後讀回 App 的清單確認；重開 {app} 後生效"]
     if out.get("removed"):
         return [label, f"拿掉了，已讀回 App 的清單確認；重開 {app} 後生效"]
     return [label, "App 裡沒有這個外掛"]
@@ -6105,7 +6717,7 @@ def helper_back_how(chosen):
     if sched is not None and chosen in led["sides"] and pl.keep_task(sched, led)[0] in ("ours", "adopt"):
         return "自動重新啟動通常幾分鐘內會叫它起來，連續失敗時會久一點"
     if chosen == "codex":
-        return "Codex 的收件程式在跑的話，幾分鐘內會叫它起來；不然重開機，或到 $dcroom-setup 第 8 步按「再啟動一次」"
+        return "Codex 的收件程式在跑的話，幾分鐘內會叫它起來；不然重開機，或到 Codex 的設定面板（或打 $dcroom-setup）第 8 步按「再啟動一次」"
     return "重開機，或到 Claude 的設定面板（/dcroom-setup）第 8 步按「再啟動一次」"
 
 
@@ -6193,7 +6805,7 @@ def helper_start(side):
     if not argv[0]:
         raise OSError("no usable Python")
     if not lock_held("manager.lock"):
-        why = start_via_task(side, "helper", argv, "helper-move")[1]  # the caller holds helper-move.lock
+        why = start_resident(side, "helper", argv, "helper-move")["why"]  # under helper-move.lock: the caller's, or taken there
         if why:
             raise OSError(why)
 
@@ -6203,14 +6815,14 @@ def helper_up(side):
     (helper_change): started here when it does not run, then checked as a move checks it (its heartbeat
     from this side, connected, its slash commands read back from Discord). "" when ready, else why not."""
     try:
-        with pl.FileLock("helper-move.lock", WINDOW_LOCK_WAIT, "busy"):
+        with own_lock("helper-move.lock", WINDOW_LOCK_WAIT, "busy"):
             helper_start(side)
             if wait_for(lambda: helper_now()["side"] == side and helper_now()["connected"]
                         and helper_commands_back(side)[0], HELPER_ONLINE, every=1.0):
                 return ""
     except TimeoutError:
         return "另一個常駐小程式的變更還在進行，等一下再按「再啟動一次」"
-    except OSError as exc:  # a reason said in words (start_via_task's), else its kind
+    except OSError as exc:  # a reason said in words (start_resident's), else its kind
         return f"啟動不了（{exc if str(exc) and not str(exc).isascii() else type(exc).__name__}）"
     now = helper_now()
     return (f"{int(HELPER_ONLINE)} 秒內沒看到它在跑" if now["side"] != side else
@@ -6340,7 +6952,7 @@ def helper_change(to):
     if old == "claude" and side_here("claude") and not lock_held("receiver-claude.lock"):
         argv = collector_argv("claude", False)
         if argv[0] and not wait_for(lambda: lock_held("receiver-claude.lock"), 10):
-            start_via_task("claude", "program", argv, "helper-move")  # the helper hands it back before it ends; this when it could not
+            start_resident("claude", "program", argv, "helper-move")  # the helper hands it back before it ends; this when it could not
     done.append(["allow.json", "代發：" + ("、".join(app[s] for s in pl.allow_note()[1]) or "沒有")])
     return True, done, ""
 
@@ -6361,17 +6973,18 @@ def do_helper(side, to, confirm=False, mark=None):
         return answer(None, "stuck", pl.CHANGED, facts)
     if not WINDOWS and to in pl.SIDES:
         return answer(None, "stuck", "常駐小程式目前只支援 Windows。", facts)
+    before = len(STARTED)
     try:
-        with pl.FileLock("helper-move.lock", WINDOW_LOCK_WAIT, "busy"):
+        with own_lock("helper-move.lock", WINDOW_LOCK_WAIT, "busy"):
             ok, done, why = helper_change(to)
     except TimeoutError:
         return answer(None, "waiting", "另一個常駐小程式的變更還在進行，等一下再看。", facts)
     facts.update(rows=done, helper=helper_now(), ok=ok)
     left = with_leftovers(facts)  # what could not be deleted: named, with the one action that retries it
     if not ok:
-        return answer(None, "stuck", f"沒改成，已經回到原樣：{why}。" + left, facts)
+        return start_facts(side, answer(None, "stuck", f"沒改成，已經回到原樣：{why}。" + left, facts), STARTED[before:])
     what = "關掉了" if to == "off" else f"現在在 {pl.APP_NAME[to]} 那一邊跑"
-    return answer(None, "done", f"常駐小程式{what}。兩邊照常收件。" + left, facts)
+    return start_facts(side, answer(None, "done", f"常駐小程式{what}。兩邊照常收件。" + left, facts), STARTED[before:])
 
 
 # -- the status both sides show (dcroom-status): each read from the real thing
@@ -6408,7 +7021,7 @@ def collecting_row(side):
 # A helper from before it wrote these down is said to be of a version not known (HELPER_UNKNOWN),
 # unless it is the very process that collects: then the collector's note is its own.
 
-RESTART_AT = {"claude": "Claude 的設定面板（/dcroom-setup）", "codex": "Codex（打 $dcroom-setup）"}
+RESTART_AT = {"claude": "Claude 的設定面板（/dcroom-setup）", "codex": "Codex 的設定面板（或打 $dcroom-setup）"}
 
 
 def receiver_note(side):
@@ -6438,7 +7051,7 @@ def receiver_behind(side):
     """That line for this side's always-on collector while it still runs what an update replaced
     (collector_old, as step 8 judges it), else None; None too when its note is of a process gone."""
     note = receiver_note(side)
-    return behind_line(note) if note_alive(note) and collector_old(side) else None
+    return behind_line(note) if note_alive(note) and collector_old(side, python=False) else None
 
 
 HELPER_UNKNOWN = "看不出在跑哪個版本（它開始跑時沒有記下來），再啟動一次就看得出來"
@@ -6472,6 +7085,660 @@ def helper_behind(now):
     return behind_line(note) if old else None
 
 
+# THE SWITCH of Python (build 91). python.txt is the one file the hooks read, every run; the sign-in
+# shortcut, KEEP's task and a program already running each hold the Python they were written or started
+# with. So after python.txt is pointed at another Python (the room's own, downloaded on a computer that
+# was set up with the owner's), those three still use the one before it, and nothing moves them by
+# itself: when the owner later takes that Python away, they stop without a word. switch_left lists
+# them, read now; `do repoint` moves them, both sides, and only what is there and still setup's own: a
+# shortcut that is the owner's (or gone) and a task that is absent, switched off or changed stay exactly
+# as they are, nobody is enrolled, no second shortcut is made (「再啟動一次」, `do start`, is the owner's
+# own ask to put them in place again). A program is ended and started again only when its own note says
+# another Python runs it, one side after the other: a side that did not come back keeps the next one
+# from being ended. Every step may be run again; what is left is said place by place, never "the rest".
+PYTHON_WAS = "還指著原本的 Python（{path}）"
+REPOINT_WAIT = 20.0  # seconds a program started for the switch is waited for to say which Python runs it
+PASS_WAIT = 15.0  # seconds a pass of KEEP's task under way is waited for before a program is ended
+ROUND_WAIT = 30.0  # seconds a program started for the switch is waited for to report a round it collected (THE TAKE-OVER)
+ROUND_FRESH = 120.0  # a round older than this says nothing of now (a collector looks every 4 to 30 seconds)
+HELPER_FOLLOWS = 330.0  # seconds a collector started again is given to bring its side's helper back (it looks every 5 minutes)
+
+
+def python_line(note):
+    return f"還在用原本的 Python（{note.get('python')}），要再啟動一次才會改用討論室現在用的那一份"
+
+
+def started_sides(rec):
+    """The sides THE SWITCH covers: on record, and started under the plugin before (KEEP's ledger has
+    the side, or its progress says a start ran)."""
+    led = pl.keep_ledger()
+    return [s for s in pl.SIDES if pl.mine_of(rec, s) and (s in led["sides"] or load_progress(s).get("started_at"))]
+
+
+def side_argv(side):
+    """(argv, manager) of a side's always-on program as it was last started (step 8's own judgment:
+    the helper when it was started there and config.json still names this side), with python.txt's
+    Python as it is now."""
+    progress = load_progress(side)
+    # as step 8 judges it: a progress that does not say (one written anew, one from before it was
+    # kept there) leaves it to config.json, never to "the plain collector"
+    asked = bool(progress.get("manager")) if "manager" in progress else runs_manager(side)
+    manager = asked and helper_chosen() == side
+    return collector_argv(side, manager), manager
+
+
+def helper_apart(now):
+    """The helper runs as a process of its own (the Codex side's: its collector starts it), so the
+    collector's start does not start it again."""
+    return bool(now["side"]) and note_alive(helper_note()) and not helper_collects(now)
+
+
+def switch_left(rec, now, side=None):
+    """[(what, its side, the line)]: each place that still starts or runs an always-on program with a
+    Python in another folder than the one python.txt names, of the sides THE SWITCH covers
+    (started_sides: what is listed is what `do repoint` moves), and a side's collector that setup
+    asked to end and that is not back (collector_down: what `do repoint` brings back). Setup's own shortcut of a side; the
+    task as the scheduler shows it now (ours: the action the ledger wrote; one that cannot be read
+    now: what the ledger last wrote, said as that), for `side` when it is enrolled; a side's running
+    collector, and the helper when it is a process of its own, by their own notes (one whose files
+    are older too is said by programs_behind: one start does both). Reads only."""
+    noted = pl.noted_python()
+    if noted is None or not WINDOWS:
+        return []
+    out, sides = [], started_sides(rec)
+    for s in sides:
+        ours = pl.our_shortcut(s)
+        if ours and ours.get("target") and not pl.same_place(Path(ours["target"]).parent, noted.parent):
+            out.append((f"{pl.APP_NAME[s]} 的開機捷徑", s, PYTHON_WAS.format(path=ours["target"])))
+        note = receiver_note(s)
+        if note_alive(note) and collector_old(s) and not collector_old(s, python=False):
+            out.append((f"{pl.APP_NAME[s]} 的收件程式", s, python_line(note)))
+        elif collector_down(s):  # ended for the switch (or a start) and not back: the same button brings it back
+            out.append((f"{pl.APP_NAME[s]} 的收件程式", s, "被請去結束之後還沒啟動回來，現在沒在收訊息"))
+        elif unsaid(s, note):  # it cannot be told which Python runs it: said, with the button, never taken for moved
+            out.append((f"{pl.APP_NAME[s]} 的收件程式", s, UNSAID_LEFT))
+        elif owed_left(s):  # the switch started it again and has not seen it collect: asked again from here
+            out.append((f"{pl.APP_NAME[s]} 的收件程式", s, HELD_LEFT if switch_owes(s) == float("inf") else OWED_LEFT))
+    led = pl.keep_ledger()
+    enrolled = [s for s in sides if s in led["sides"]]
+
+    def elsewhere(action):  # the Python an action of the task names, when it is in another folder than python.txt's
+        exe = action.get("exe") if isinstance(action, dict) else None
+        return str(exe) if exe and not pl.same_place(Path(str(exe)).parent, noted.parent) else None
+    wrote = elsewhere(led.get("action"))
+    meant = elsewhere(led["intent"].get("action")) if isinstance(led.get("intent"), dict) else None
+    sched = pl.scheduler() if enrolled and (wrote or meant) else None  # asked only when what setup wrote names another Python
+    if sched is not None:
+        try:
+            state = pl.keep_task(sched, led)[0]
+        except Exception:  # noqa: BLE001 - not read now: said from what the ledger last wrote
+            state = "unknown"
+        exe = meant if state == "adopt" else wrote if state in ("ours", "unknown") else None
+        if exe:
+            line = PYTHON_WAS.format(path=exe) if state != "unknown" else f"現在查不到；上次寫的是原本的 Python（{exe}）"
+            out.append(("自動重新啟動的排程", side if side in enrolled else enrolled[0], line))
+    if helper_apart(now) and now["side"] in sides and not helper_behind(now) and runs_other_python(helper_note()) is True:
+        out.append(("常駐小程式", now["side"], python_line(helper_note())))
+    return out
+
+
+def repoint_button(side):
+    return button("repoint", "把這幾處也換過去", "do", "repoint", "--side", side)
+
+
+def left_said(left):
+    return "還沒跟著換的：" + "；".join(f"{what}{line}" for what, _, line in left) + "。"
+
+
+def repoint_shortcut(side, argv, manager=None):
+    """A side's sign-in shortcut follows python.txt, only while it is setup's own and as setup made
+    it (claude_signin's rule): "moved", "same", "not_ours" (none of setup's, or the owner changed it:
+    it stays, and no second one is made), "held" (setup's own, which a program holds now so it cannot
+    be read: not touched, asked again), "edited" (changed while it was being replaced: his), or
+    "failed". THE SWITCH changes the Python, never which program a shortcut starts: where the Claude
+    side's starts the other of the two (the helper, the plain collector) than `manager` says (what
+    side_argv made of the progress and config.json), it goes on starting the one it starts now,
+    with python.txt's Python. Under the side's start lock (the caller's)."""
+    try:
+        pl.settle_shortcut(side)
+        ours = pl.our_shortcut(side)
+        if not ours:
+            return "held" if pl.held_shortcut(side) else "not_ours"
+        if manager is not None and side == "claude":
+            starts = pl.HELPER in str(ours.get("args") or "")
+            if starts != bool(manager):
+                argv = collector_argv(side, starts)
+        return "moved" if write_shortcut(side, argv, only=True) else "same"
+    except OwnerEdited:
+        return "edited"
+    except OSError:
+        return "failed"
+
+
+def ended_by_ask(side):
+    """This side's collector does not run since setup asked it to end (stop_old_collector's note,
+    marked a restart: a start, or a switch cut short before its own start) and none was started
+    after: the last note of a collector is of one begun before that ask. Who asked brings it back.
+    When that ask was made (its time), else 0.0."""
+    gone, note = pl.read_json(pl.STATE / f"removed-{side}.json", {}), receiver_note(side)
+    try:
+        when = float(gone.get("when") or 0) if isinstance(gone, dict) and gone.get("restart") is True else 0.0
+        return when if when > float(note.get("started") or 0) else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+UNSAID_LEFT = "看不出它用哪一份 Python（它跑的是討論室更新前的程式，不會記下來；外掛把討論室的程式更新好之後才看得出來）"
+OWED_LEFT = "換 Python 時重新啟動過，還沒看到它收到信"
+HELD_LEFT = "設定紀錄這一刻讀不到（檔案正被別的程式開著），看不出這一邊換好了沒"  # not read now: neither owed nor done
+
+
+def unsaid(side, note=None):
+    """This side's collector runs, and its own note, of a process that runs, names no Python (a
+    core from before build 91 writes none) while its files are the shared folder's as they are (one
+    whose files were replaced since is behind by them: collector_old, a start does both). Which
+    Python runs it cannot be told from here: it is not ended on that, and never said to have moved."""
+    note = receiver_note(side) if note is None else note
+    return bool(note_alive(note) and lock_held(f"receiver-{side}.lock") and runs_other_python(note) is None
+                and pl.noted_python() is not None and not collector_old(side, python=False))
+
+
+def switch_began(side):
+    """THE TAKE-OVER, across asks: written into the side's progress (the time) right before THE
+    SWITCH asks its running program to end, or starts one that is down. From then on the switch has
+    this side's program to see collecting (switch_owes), whatever becomes of the one it starts. In
+    milliseconds (a progress keeps whole numbers only): the program ended began before it, however
+    short a while, and the one started begins after it. OSError when the progress cannot be read
+    now (progress_now): nothing is written over what was kept, and nothing is ended on a time
+    that is not kept."""
+    progress = progress_now(side)
+    progress["switch_ms"] = int(time.time() * 1000)
+    save_progress(side, progress)
+
+
+def switch_owes(side):
+    """When THE SWITCH last ended or started this side's program (switch_began), as long as no
+    always-on program of this side begun since then has collected. Else 0.0. That is the
+    collector's own to say, at the time, and it stays said: THE TAKE-OVER'S MARK in the report of
+    its rounds (the core's _note_round: a whole round, by what this side's conversations followed
+    then, handed out, made by the always-on program; kept through later rounds, through the
+    program's end and through whoever collects next). Never the last round alone: one that read
+    the main channel and not a thread a conversation follows took nothing over, and a later round
+    held back, or a program gone, does not undo a take-over that was made (Codex's review of
+    9bcd03e). Whether it collects NOW is collected(), asked before another side's program is ended.
+    One the switch started that ended before a whole round is still owed, on the next ask as well:
+    it is started again, and the side after it is not ended. One that collected and ended later is
+    no longer the switch's: the owner's own stop is never undone."""
+    try:
+        at = float(progress_now(side).get("switch_ms") or 0) / 1000.0  # not read now is not "never"
+        if not at:
+            return 0.0
+        report = pl.read_json(pl.STATE / f"poller-{side}.json", {})
+        whole = report.get("whole") if isinstance(report, dict) else None
+        try:
+            if isinstance(whole, dict) and float(whole["began"]) > at:
+                return 0.0
+        except (KeyError, TypeError, ValueError):
+            pass  # a mark that names no program: none
+        return at
+    except Exception:  # noqa: BLE001 - not read now: nothing is taken for seen
+        return float("inf")
+
+
+def owed_left(side):
+    """The switch still owes this side a take-over (switch_owes) and the same button can do
+    something about it: its program runs (it is looked at again), or a start may be made, or is
+    refused only for this moment. One whose plugin is off or gone is not started from here."""
+    if not switch_owes(side):
+        return False
+    if lock_held(f"receiver-{side}.lock", unknown=True):
+        return True
+    why = start_refused(side)
+    return not why or refusal_passes(why)
+
+
+def start_refused(side):
+    """Why a start of `side`'s program asked for now would be refused ("" when it may be made): what
+    setup's own start and a pass of the task both look at (pl.keep_skip, as the ask of a start): a
+    removal under way, an install or a move, the plugin off or gone from its App. Read before a
+    running program is asked to end: one that could not be started again is left running."""
+    try:
+        rec, entry = pl.record(), pl.keep_ledger()["sides"].get(side)
+        if pl.mine_of(rec, side):
+            return pl.keep_skip(side, rec, entry if isinstance(entry, dict) else {"since": float("inf")},
+                                {"op": "start"}, automatic=False)
+        own = pl.ASK_SKIPS["start"].format(side=side)  # a 1.9.x side, as _start_chain looks: only what is under way
+        return next((f"正在安裝、搬移或啟動（{n}）" for n in ("install.lock", "helper-move.lock", f"start-{side}.lock")
+                     if n != own and pl.lock_in_use(n)), "")
+    except Exception as exc:  # noqa: BLE001 - not read: nothing is ended
+        return f"現在看不出能不能把它啟動回來（{type(exc).__name__}）"
+
+
+def refusal_passes(why):
+    """That refusal (start_refused's) is of this moment: something under way, or not readable now.
+    The others last until the owner changes something (the plugin off or out of its App, the side
+    removed): a program is not to be started from here then."""
+    return why.startswith(("正在", "紀錄暫時", "現在看不出"))
+
+
+def collector_down(side):
+    """This side's collector does not run because setup asked it to end and nothing was started since
+    (ended_by_ask), no start made after that ask may still come up, and a start may be made now: the
+    one `do repoint` brings back, so it is listed and the button is there. Reads only."""
+    if lock_held(f"receiver-{side}.lock", unknown=True):
+        return False
+    asked = ended_by_ask(side)
+    if not asked:
+        return False
+    progress = load_progress(side)
+    if just_started(progress) and float(progress.get("started_at") or 0) + 1 >= asked:
+        return False
+    return not start_refused(side)
+
+
+TAKEN = ("yes", "none")  # collected(): the next side's program may be ended
+
+
+def entry_whole(entry):
+    """Is a registry entry what a registration writes: a side that is one of the two exactly, a
+    conversation named by text with nothing blank around it, and its threads a list (or none)? One
+    that is not cannot be told to be another side's, so collected() reads no side into it; the
+    registry is left as it is. Told by what is written, not by listing what may be wrong with it."""
+    if not isinstance(entry, dict):
+        return False
+    side, session, threads = (entry.get(k) for k in ("side", "session", "threads"))
+    return isinstance(side, str) and side in pl.SIDES and isinstance(session, str) and bool(session) \
+        and session == session.strip() and (threads is None or isinstance(threads, list))
+
+
+def collected(side, note=None, said=None):
+    """THE TAKE-OVER: whether this side's collector, as it runs now (`note`, its own), is seen
+    collecting. Before the other side's program is ended for the switch, the one before it must be:
+      "none"     no conversation of this side is registered now: no round is made, none is waited for
+      "yes"      the report of the one holding poller-<side>.lock is this very process's, and its
+                 last round, made after this program began (the core's THE ROUND'S REPORT), read the
+                 main channel and every thread this side's conversations follow now, but for those
+                 the round found gone; nothing new in them is read all the same. Never by the time
+                 of the last poll (it moves on after five minutes of nothing read), by what a round
+                 returned, or by an error file being there or not
+      "token"    that round was skipped: the collector has no token this Windows user can read
+      "failing"  that round could not read the main channel, or a thread they follow (which ones:
+                 `said["unread"]`, when a dict is given)
+      "held"     that round read what is needed and handed out nothing of it: a channel (one this
+                 side follows or not) could not be read just then, and the collector waits for it,
+                 up to five minutes, lest a stop said there be passed by (`said["unread"]`: which)
+      "old"      the collector runs a core that does not report its rounds (before build 94)
+      "entry"    the registry holds an entry that is not what a registration writes (entry_whole()):
+                 it may be this side's, and waiting does not mend it (which ones, by their tags:
+                 `said["entries"]`, when a dict is given). Never "none" then.
+      "no"       no round of its own after it began (yet), or none in the last two minutes (nor one
+                 dated after now: the clock was set back, the next round says); one from before a
+                 conversation joined, or followed another thread (a thread first seen in a round is
+                 read by the next); or what is needed now cannot be told here: the registry cannot
+                 be read this moment, or is not whole (never "none" then)."""
+    note = receiver_note(side) if note is None else note
+    try:
+        c = core()
+        main = str(c.config()["main"])
+        data = c.registry_now()  # read for certain: one half written is not "nobody is registered"
+        sessions = data.get("sessions") if c.REGISTRY.exists() else []
+        if not isinstance(sessions, list):
+            return "no"
+        odd = [entry for entry in sessions if not entry_whole(entry)]
+        if odd:
+            if isinstance(said, dict):
+                said["entries"] = [str(e.get("label") or "")[:40] if isinstance(e, dict) else "" for e in odd]
+            return "entry"
+        need = set()
+        for entry in sessions:
+            if entry.get("side") == side:
+                need |= {main} | {str(ch) for ch in c.channels_for(entry, main)}
+    except Exception:  # noqa: BLE001
+        return "no"
+    if not need:
+        return "none"
+    report = pl.read_json(pl.STATE / f"poller-{side}.json", {})
+    if not isinstance(report, dict) or not note.get("pid") or report.get("pid") != note.get("pid") \
+            or report.get("released") or not lock_held(f"poller-{side}.lock"):
+        return "no"
+    if "round" not in report:
+        return "old"
+    got = report["round"]
+    try:
+        if not isinstance(got, dict) or float(got["t"]) < float(note.get("started") or 0) \
+                or not 0 <= time.time() - float(got["t"]) <= ROUND_FRESH:
+            return "no"
+    except (KeyError, TypeError, ValueError):
+        return "no"
+    if got.get("skipped"):
+        return "token" if got["skipped"] == "token" else "no"  # "none": a conversation joined since
+    read, failed, gone = ({str(ch) for ch in got.get(k) or []} for k in ("read", "failed", "gone"))
+    if main not in read or need & failed:
+        if isinstance(said, dict):
+            said["unread"] = sorted((need & failed) | ({main} - read))
+        return "failing"
+    if got.get("held"):
+        if isinstance(said, dict):
+            said["unread"] = sorted(failed)
+        return "held"
+    return "yes" if need <= read | gone else "no"
+
+
+def repoint_program(side, argv, helper=False):
+    """A side's always-on program, ended and started again only when it runs and its own note says
+    another Python runs it than python.txt names; or says nothing of its Python while it runs files
+    since replaced (one from before build 91: started while python.txt named the Python before, and to
+    be started again for its files anyway); or `helper`: the helper runs on this side as a process of
+    its own with the Python before (it ends by the same ask, and the collector started again brings
+    it back with its own Python). One that does not run because setup asked it to end before and
+    nothing was started since (ended_by_ask: a switch cut short, a start refused) is brought back.
+    Before a running one is asked to end: a start must be possible now (start_refused), and a pass of
+    the task under way is let end. {"state": not_running | same | unknown (its lock or its note cannot
+    be read, or it has just begun; "why": "held" when the side's progress, where the switch keeps
+    its time, cannot be read now: nothing done) | blocked (a start would be refused now: not ended)
+    | changed (while the pass was waited for, the program, python.txt, which program this side runs
+    or whether it may be started changed: not ended, looked at anew by the next ask)
+    | down (ended before, and a start is refused this moment) | moved (up again, its note names
+    python.txt's, and it is seen collecting: THE TAKE-OVER, "collects": how) | silent (it runs on
+    python.txt's and is not seen collecting, "why": collected()'s: the next side is not ended) |
+    pending (started, not seen up on it yet) |
+    waiting (a pass under way: nothing done; or asked to end and not ended yet) | failed (ended, not
+    started: the next ask brings it back) | busy, "why"; "started": this ask started it}."""
+    lock = f"receiver-{side}.lock"
+    try:
+        with own_lock(f"start-{side}.lock", WINDOW_LOCK_WAIT, "busy"):
+            held = lock_held(lock, unknown=None)
+            if held is None:
+                return {"state": "unknown"}
+            if held:
+                note = receiver_note(side)
+                other = runs_other_python(note) if note_alive(note) else None
+                if other is None and note_alive(note) and collector_old(side, python=False):
+                    other = True  # from before build 91: no Python in its note, and behind by its files anyway
+                if other is False and helper:
+                    other = True  # the helper beside it still runs with the Python before
+                if other is None:  # "unsaid": a process that runs, and its note names no Python
+                    return {"state": "unknown", **({"why": "unsaid"} if note_alive(note) else {})}
+                if other is False:  # on python.txt's already (an earlier ask started it): seen collecting, or the next is not ended
+                    said = {}
+                    how = collected(side, note, said)
+                    if how in TAKEN:
+                        return {"state": "same"}
+                    if not (how == "old" and collector_old(side, python=False)):
+                        return {"state": "silent", "why": how, **said}
+                    # it cannot say what it reads, and runs files since replaced: started again as
+                    # one on the Python before is, so that the one started says
+                why = start_refused(side)
+                if why:
+                    return {"state": "blocked", "why": why}
+                # A pass of the task under way began before the shortcut and the task were pointed anew: it
+                # is let end first, so nothing it sees free is started with the Python before.
+                if not wait_for(lambda: not pl.lock_in_use(pl.KEEP_LOCK), PASS_WAIT):
+                    return {"state": "waiting", "why": "pass"}
+                # Looked at again after that wait, right before the ask to end: the very program read
+                # before it, what would start it (python.txt, which program this side runs), and
+                # whether it may be started. One that changed meanwhile is not ended on what was read.
+                again = receiver_note(side)
+                if not lock_held(lock) or not note_alive(again) or again.get("pid") != note.get("pid") \
+                        or side_argv(side)[0] != list(argv):
+                    return {"state": "changed"}
+                why = start_refused(side)
+                if why:
+                    return {"state": "blocked", "why": why}
+                try:
+                    switch_began(side)  # from here on the switch has this side's program to see collecting
+                except OSError:  # its progress cannot be read or written now: left running as it is
+                    return {"state": "unknown", "why": "held"}
+                if not stop_old_collector(side):
+                    return {"state": "waiting", "why": "stop"}
+            else:
+                # Ended by setup's ask and not started since, or started by the switch and gone
+                # before it was seen collecting (switch_owes): brought back. One that did not run
+                # before the switch came to it is the owner's to start.
+                asked = ended_by_ask(side) or switch_owes(side)
+                if not asked:
+                    return {"state": "not_running"}
+                if asked == float("inf"):  # whether the switch has it to bring back cannot be read now:
+                    return {"state": "unknown", "why": "held"}  # not started, nor taken for the owner's to start
+                try:
+                    progress = progress_now(side)
+                except OSError:  # whether a start made a moment ago may still come up cannot be read now
+                    return {"state": "unknown", "why": "held"}
+                if just_started(progress) and float(progress.get("started_at") or 0) + 1 >= asked:
+                    return {"state": "pending"}  # a start made after that ask may still come up: never a second one beside it
+                why = start_refused(side)
+                if why:  # of this moment: asked again; one that lasts (its plugin off or gone): not started from here
+                    return {"state": "down" if refusal_passes(why) else "not_running", "why": why}
+
+            def up():  # the lock held by a program whose own note, of a process that runs, names python.txt's
+                now = receiver_note(side)
+                return lock_held(lock) and note_alive(now) and runs_other_python(now) is False
+            def taken(out):  # THE TAKE-OVER: up on python.txt's is "moved" only once it is seen collecting
+                wait_for(lambda: collected(side) not in ("no", "failing", "held"), ROUND_WAIT, every=1.0)
+                said = {}
+                how = collected(side, None, said)
+                return dict(out, state="moved", collects=how) if how in TAKEN else dict(out, state="silent", why=how, **said)
+            if not switch_owes(side):
+                switch_began(side)  # one that was down (a start cut short): the switch starts it, and has it to see collecting
+            got = start_resident(side, "program", argv, "start")
+            if got["why"]:
+                return {"state": "failed", "why": got["why"]}
+            if not got["by"] and not got["tried"]:  # nothing was started here: its lock was held again already
+                return taken({}) if up() else {"state": "failed", "why": "這次沒有啟動任何程式"}
+            try:
+                progress = progress_now(side)
+                progress.update(started_pid=int(got["pid"] or 0), started_at=int(time.time()))
+                progress.pop("started_pending", None)
+                if got.get("pending"):
+                    progress["started_pending"] = True
+                save_progress(side, progress)
+            except OSError:
+                pass  # not kept this time: what was kept is never written over unread
+            if not wait_for(up, REPOINT_WAIT):
+                return {"state": "pending", "by": got.get("by"), "started": True}
+            return taken({"by": got.get("by"), "started": True})
+    except TimeoutError:
+        return {"state": "busy"}
+    except OSError as exc:
+        return {"state": "failed", "why": type(exc).__name__}
+
+
+SHORTCUT_SAID = {"moved": "換好了", "same": "本來就是這一份", "busy": "另一個「啟動」或「換過去」還在進行，這次沒動",
+                 "not_ours": "沒動：「啟動」資料夾裡沒有設定自己放的捷徑（不在，或你改過），照原樣留著；你改過的那一個如果還指著原本的 Python，要你自己改",
+                 "held": "這次讀不到（檔案正被別的程式開著），沒動",
+                 "edited": "沒動：剛被改過，照你改的留著；它如果還指著原本的 Python，要你自己改", "failed": "沒換成，等一下再按一次"}
+TASK_SAID = {"ours": "本來就是這一份", "moved": "換好了", "none": "這台不用排程", "absent": "沒動：這台沒有這個排程",
+             "disabled": "沒動：你把排程關掉了，照你的留著；它裡面寫的還是原本的 Python",
+             "changed": "沒動：排程被改過，照你改的留著；它如果還指著原本的 Python，要你自己改",
+             "unknown": "查不到排程現在的狀態，這次沒動", "refused": "沒換成：Windows 不讓建立排程",
+             "busy": "另一邊正在安裝或移除，這次沒動", "error": "沒換成，等一下再按一次"}
+PROGRAM_SAID = {"not_running": "現在沒在跑；下次啟動就用新的", "same": "本來就是這一份",
+                "unknown": "看不出它用哪一份 Python（它剛啟動、紀錄還沒寫好，或它的紀錄和鎖檔讀不到），這次沒動",
+                "blocked": "沒動：現在沒辦法把它啟動回來，所以沒有請它結束",
+                "changed": "沒動：等排程檢查的那幾秒裡，這一邊的收件程式、Python 或設定變了，所以沒有請它結束；再按一次會重新看",
+                "down": "已經結束，這一刻還不能啟動回來；等一下再按一次會把它啟動回來",
+                "moved": "重新啟動好了，用新的這一份", "pending": "已經重新啟動，還沒看到它用新的這一份起來，等一下再看狀態",
+                "busy": "另一個「啟動」或「換過去」還在進行，這次沒動", "failed": "已經結束，還沒啟動回來；再按一次會把它啟動回來"}
+PROGRAM_UNSAID = ("看不出它用哪一份 Python：它跑的是討論室更新前的程式，不會記下自己用哪一份，這次沒動；"
+                  "重開 App 讓外掛把討論室的程式更新好，再按一次")
+PROGRAM_HELD = "這一邊的設定紀錄這一刻讀不到（檔案正被別的程式開著），這次沒動；等一下再按一次"
+PROGRAM_WAITS = {"pass": "排程正在檢查，等它跑完再換；收件程式照原樣在跑",
+                 "stop": "已經請它結束，它還沒停下來；再按一次會把它啟動回來"}
+# THE TAKE-OVER not seen (collected()): the program runs on the new Python; the other side's, where
+# there is one ({other}), is not ended
+PROGRAM_SILENT = {"no": "已經用新的這一份在跑，還沒看到它收完一輪信；{other}等一下再按一次",
+                  "failing": "已經用新的這一份在跑，但它這一輪讀不到 Discord（網路不通，或機器人進不了頻道）；{other}等一下再按一次",
+                  "held": "已經用新的這一份在跑，但有頻道或串這一刻連不上，它怕漏掉你在那裡說的「!停」，"
+                          "先把這一輪收到的信扣著不發（最多 5 分鐘）；{other}等一下再按一次",
+                  "token": "已經用新的這一份在跑，但這一邊的金鑰讀不出來，收不到信；{other}到{at}的第 4 步重新貼金鑰，再按一次",
+                  "old": "已經用新的這一份在跑，但這一支收件程式是舊版，不會回報它收到什麼，沒辦法確認；{other}"
+                         "重開 App 讓外掛把討論室的程式更新好，再按一次",
+                  "entry": "已經用新的這一份在跑，但名冊上有登記的資料不完整（多半是加入時對話編號多帶了空白），"
+                           "看不出是哪一邊的對話；{other}請 AI 用名冊檔裡一模一樣的編號執行 leave-room 把它移掉、"
+                           "再讓那個對話重新加入，然後再按一次"}
+PROGRAM_COLLECTS = {"none": "（這一邊沒有登記的對話，現在沒有信要收）"}
+
+
+def entries_said(labels):
+    """Which registry entries are not what a registration writes, said after PROGRAM_SILENT's
+    "entry": by their tags, those that have one. The registry is not changed from here."""
+    if not labels:
+        return ""
+    named = [f"[{x}]" for x in labels if x][:5]
+    bare = len([x for x in labels if not x])
+    return f"（是名冊上的 {'、'.join(named + ([f'沒有名牌的 {bare} 筆'] if bare else []))}）"
+
+
+def unread_said(channels, held=False):
+    """Which channels the round could not read, said after PROGRAM_SILENT's "failing": the main
+    channel by that name, a thread by its number (setup does not know thread names). Nobody is taken
+    out of a thread for it: once the Bot may read it again the next round does, and the ask goes on.
+    `held` (after "held"): only which; it reads again by itself, or the round goes on without it."""
+    if not channels:
+        return ""
+    try:
+        main = str(core().config()["main"])
+    except Exception:  # noqa: BLE001
+        main = ""
+    names = ["主頻道" if ch == main else f"編號 {ch} 的串" for ch in channels[:5]]
+    if held:
+        return f"（連不上的是{'、'.join(names)}{'等' if len(channels) > 5 else ''}）"
+    return (f"（讀不到的是{'、'.join(names)}{'等' if len(channels) > 5 else ''}"
+            "；是機器人被擋在外面的話，把它的權限加回去之後再按一次，不用讓對話退出那個串）")
+REPOINT_OK = {"shortcut": ("moved", "same", "not_ours", "edited"), "task": ("ours", "moved", "none", "absent", "disabled", "changed"),
+              "program": ("not_running", "same", "moved")}
+REPOINT_BUDGET = 200.0  # seconds `do repoint` gives itself (a panel waits 240 for it, then ends the process)
+REPOINT_SIDE = 130.0  # the most one side's program takes: its lock 10, a pass 15, its end 20, its start 26, coming up 20, a round 30, and the scheduler's own answers
+
+
+def do_repoint(side):
+    """`do repoint`: THE SWITCH of Python, after python.txt was pointed at another Python. The sides
+    that were started under the plugin, in one order whoever asks (two panels pressed at once never
+    end both sides: the second finds the first side's start lock taken, moves nothing of that side
+    and ends no side after it): each side's own shortcut (under its start lock), the task once, then
+    each side's program, one after the other (one that did not come back keeps the next from being
+    ended). A running program is ended only when what starts it
+    again was moved (its shortcut, the task) and there is time left to see it up; one that setup ended
+    before and that does not run is brought back whatever else. The answer lists every place, as it
+    was left; how each program was started again is told as `do start` tells it (start_facts), and
+    what it has for the owner (one started under the App that runs this ends with that App) is in the
+    answer's own sentence too: the one line every panel and the guide show, whether or not they know
+    of started_say. `stay`: the answer is a result to read (a panel does not walk on past it)."""
+    before = len(STARTED)
+    got = start_facts(side, _do_repoint(side), STARTED[before:])
+    if got["facts"].get("started_say"):
+        got["say"] += got["facts"]["started_say"]
+    return got
+
+
+def _do_repoint(side):
+    began = time.monotonic()
+    facts = {"side": side, "rows": [], "stay": True}
+    if not WINDOWS:
+        return answer(None, "stuck", "開機自動啟動和自動重新啟動目前只支援 Windows，沒有東西要換。", facts)
+    noted = pl.noted_python()
+    if noted is None or pl.noted_usable():
+        return answer(None, "stuck", "掛勾要用的 Python 現在不能用，捷徑、排程和收件程式都沒有動。先到第 1 步把它修好。", facts)
+    started = started_sides(pl.record())
+    sides = [s for s in pl.SIDES if s in started]
+    rows, argvs, links, busy, again = [["掛勾用的 Python", str(noted)]], {}, {}, set(), False
+    for s in sides:  # 1. each side's own shortcut
+        argvs[s], manager = side_argv(s)
+        if not argvs[s][0]:
+            got = "failed"
+        else:
+            try:
+                with own_lock(f"start-{s}.lock", WINDOW_LOCK_WAIT, "busy"):
+                    got = repoint_shortcut(s, argvs[s], manager)
+            except TimeoutError:
+                got = "busy"
+        links[s] = got in REPOINT_OK["shortcut"]
+        if got == "busy":
+            busy.add(s)  # another start or switch has this side now: its program may be down this moment
+        again = again or not links[s]
+        rows.append([f"{pl.APP_NAME[s]} 的開機捷徑", SHORTCUT_SAID[got]])
+    exe, task_ok = next((argvs[s][0] for s in sides if argvs[s][0]), None), True
+    if sides:  # 2. the task, once
+        task = pl.repoint_keep_task(exe) if exe else {"state": "error"}
+        said = "moved" if task.get("moved") else task.get("state")
+        task_ok = said in REPOINT_OK["task"]
+        again = again or not task_ok
+        rows.append(["自動重新啟動的排程", TASK_SAID.get(said, TASK_SAID["error"])])
+        facts["task"] = task
+    now = helper_now()
+    apart = now["side"] if helper_apart(now) and now["side"] in sides else None
+    helper_old = bool(apart) and not helper_behind(now) and runs_other_python(helper_note()) is True
+    held, with_helper, follows = False, False, False
+    for s in sides:  # 3. the programs, one side after the other
+        name = f"{pl.APP_NAME[s]} 的收件程式"
+        if not argvs[s][0]:
+            rows.append([name, "沒動：現在沒有能用的 Python 可以啟動它"])
+            # as any side left as it is: one that runs and is not seen collecting, or that this
+            # switch took down, keeps the next from being ended; one the owner keeps off does not
+            again, held = True, held or bool(switch_owes(s)) or (
+                lock_held(f"receiver-{s}.lock", unknown=True) and collected(s) not in TAKEN)
+            continue
+        if lock_held(f"receiver-{s}.lock", unknown=True):  # a running one is ended only when it can be seen back on the new one
+            why = "前一邊還沒換好，先不停這一邊" if held else \
+                "它的開機捷徑還沒換成，先不重新啟動它（不然它可能又用回原本的 Python）" if not links[s] else \
+                "排程還沒換成，先不重新啟動它（不然它可能又用回原本的 Python）" if not task_ok else \
+                "這一次的時間快用完了，再按一次接著換" if REPOINT_BUDGET - (time.monotonic() - began) < REPOINT_SIDE else ""
+            if why:
+                rows.append([name, f"還沒動：{why}"])
+                # left running as it is: the next is ended only when this one is seen collecting
+                again, held = True, held or s in busy or collected(s) not in TAKEN
+                continue
+        for_helper = helper_old and apart == s
+        if for_helper:  # its collector, on python.txt's already and begun a moment ago, brings it back by itself: not ended again for it
+            note = receiver_note(s)
+            try:
+                young = time.time() - float(note.get("started") or 0) < HELPER_FOLLOWS
+            except (TypeError, ValueError):
+                young = False
+            if note_alive(note) and runs_other_python(note) is False and young:
+                for_helper, follows = False, True
+        got = repoint_program(s, argvs[s], helper=for_helper)
+        if got["state"] == "waiting":
+            said = PROGRAM_WAITS[got["why"]]
+        elif got["state"] == "silent":
+            said = PROGRAM_SILENT[got["why"]].format(at=RESTART_AT[s], other="另一邊先不動，" if len(sides) > 1 else "") \
+                + unread_said(got.get("unread"), got["why"] == "held") + entries_said(got.get("entries"))
+        elif got["state"] == "unknown" and got.get("why") == "unsaid":
+            said = PROGRAM_UNSAID
+        elif got["state"] == "unknown" and got.get("why") == "held":
+            said = PROGRAM_HELD
+        else:
+            said = PROGRAM_SAID[got["state"]] \
+                + (f"（{got['why']}）" if got["state"] in ("failed", "blocked", "down", "not_running") and got.get("why") else "") \
+                + (PROGRAM_COLLECTS.get(got.get("collects"), "") if got["state"] == "moved" else "")
+        rows.append([name, said])
+        if got["state"] not in REPOINT_OK["program"]:
+            again = True
+            # asked to end, not seen back, not seen collecting, or no longer the program (the
+            # Python, the choice) this ask read at its start: the next is not ended. Nor after one
+            # left running as it was (a start would be refused now; which Python runs it cannot be
+            # told), unless that one is seen collecting: the next may be the only one that does.
+            held = held or got["state"] in ("waiting", "pending", "failed", "busy", "down", "silent", "changed") \
+                or collected(s) not in TAKEN
+        with_helper = with_helper or (apart == s and bool(got.get("started")))
+    if with_helper:
+        rows.append(["常駐小程式", f"跟著 {pl.APP_NAME[apart]} 的收件程式一起結束；那一支起來之後會再把它帶起來（最慢約 5 分鐘），到時候再看狀態"])
+    elif follows:
+        rows.append(["常駐小程式", f"還在用原本的 Python；{pl.APP_NAME[apart]} 的收件程式剛重新啟動過，最慢約 5 分鐘會把它帶起來，這次沒有再重新啟動收件程式"])
+    elif helper_old:  # it moves only with its side's collector, which was not started again this time
+        rows.append(["常駐小程式", f"還在用原本的 Python。它跟著 {pl.APP_NAME[apart]} 的收件程式重新啟動，這次那一支沒有重新啟動；等它在跑的時候再按一次"])
+        again = True
+    facts.update(rows=rows, left=[[what, line] for what, _, line in switch_left(pl.record(), helper_now(), side)])
+    if not sides:
+        return answer(None, "done", "這台還沒有用外掛啟動過收件程式，沒有東西要換；掛勾已經用新的 Python。", facts)
+    said = "；".join(f"{place}：{result}" for place, result in rows[1:])  # every place, in the one sentence a panel shows
+    if again:
+        return answer(None, "waiting", f"有幾處還沒換完，等一下再按一次。{said}。", facts, repoint_button(side))
+    if with_helper or follows:  # the helper is not seen on python.txt's yet: to be looked at again, with nothing to press that ends a program
+        return answer(None, "waiting", f"開機捷徑、排程和收件程式都看過了；常駐小程式還要等它跟著起來（最慢約 5 分鐘），到時候再看一次狀態。{said}。", facts)
+    return answer(None, "done", f"開機捷徑、排程和收件程式都看過了。{said}。", facts)
+
+
 def programs_behind(rec, now):
     """[(what it is called, its side, the line)] for each installed side's collector and the helper."""
     out = [(f"{pl.APP_NAME[s]} 的收件程式", s, receiver_behind(s)) for s in pl.SIDES if pl.mine_of(rec, s)]
@@ -6498,10 +7765,18 @@ HOOK_WORDS = {"trusted": "已信任", "untrusted": "尚未信任", "modified": "
 
 
 def codex_hook_query(exe, home, cwd, timeout):
-    """One bounded stdio app-server session. Only initialize and hooks/list, never a trust change."""
-    process = subprocess.Popen([str(exe), "app-server", "--stdio"], cwd=cwd, env=pl.codex_env(home),
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               creationflags=pl.NO_WINDOW)
+    """One bounded stdio app-server session. Only initialize and hooks/list, never a trust change.
+    Started in the folder asked about, as it always was; in a folder Windows will not start a program
+    in (a path of 259 characters or more, though it is a folder), started where this command runs: the
+    request names the folder either way, and Codex answers for it from anywhere."""
+    def start(**where):
+        return subprocess.Popen([str(exe), "app-server", "--stdio"], env=pl.codex_env(home), stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=pl.NO_WINDOW, **where)
+
+    try:
+        process = start(cwd=cwd)
+    except OSError:
+        process = start()
     received = queue.Queue()
     deadline = time.monotonic() + timeout
 
@@ -6555,8 +7830,13 @@ def codex_hook_query(exe, home, cwd, timeout):
             process.stdout.close()
 
 
-def hook_states(reply, cwd, plugin_id, source):
-    """Only an unambiguous entry in this project's plugin counts. A failed read never means absent."""
+HOOK_UNKNOWN = {"enabled": "unknown", "trust": "unknown"}
+HOOK_TRUST = ("trusted", "untrusted", "modified")
+
+
+def plugin_hooks(reply, cwd, plugin_id):
+    """The rows a hooks/list reply has of this plugin for the folder `cwd` (maybe none), or None when
+    the reply cannot be read: not the one unambiguous answer for that folder, or one with errors."""
     data = reply.get("data") if isinstance(reply, dict) else None
     if not isinstance(data, list):
         return None
@@ -6567,38 +7847,120 @@ def hook_states(reply, cwd, plugin_id, source):
     hooks = matching[0].get("hooks")
     if not isinstance(hooks, list) or not all(isinstance(h, dict) for h in hooks):
         return None
-    ours = [h for h in hooks if h.get("pluginId") == plugin_id and h.get("source") == "plugin"]
-    states = {}
+    return [h for h in hooks if h.get("pluginId") == plugin_id and h.get("source") == "plugin"]
+
+
+def loaded_source(reply, cwd, plugin_id, cache):
+    """The hooks.json the Codex app itself says this plugin's hooks are loaded from, for the folder
+    `cwd`: (the file, "") when every row it has of the plugin names the same file, and that file is
+    there now and is this plugin's own in Codex's plugin cache
+    (<cache>/<market>/<name>/<version>/hooks/hooks.json). (None, "") when the reply cannot be read or
+    lists none of the plugin's hooks; (None, why) when its rows name more than one file, or a file
+    that is not this plugin's: nothing is said of hooks whose place is not clear.
+
+    Why the app is asked and not only the plugins' record: the record names the folder the plugin was
+    last installed from, and it is written when one of the plugin's hooks first runs. After the app
+    replaces the plugin with another version, and until the new hooks are trusted and have run once,
+    the record still names the old folder (deleted, or still there beside the new one), while the
+    app already lists the new one's hooks. Their trust is what the app says of these very rows:
+    none is carried over from the old folder."""
+    ours = plugin_hooks(reply, cwd, plugin_id)
+    if not ours:
+        return None, ""
+    paths = [h.get("sourcePath") for h in ours]
+    if not all(isinstance(p, str) and p for p in paths):
+        return None, "Codex lists a hook of the plugin without the file it is from"
+    if not all(pl.same_place(p, paths[0]) for p in paths[1:]):
+        return None, "Codex lists the plugin's hooks from more than one place"
+    name, _, market = plugin_id.partition("@")
+    file = Path(paths[0])
+    try:
+        parts = file.resolve().relative_to(cache.resolve()).parts
+    except (OSError, ValueError):
+        parts = ()
+    if len(parts) != 5 or [x.lower() for x in parts[:2] + parts[3:]] != [market.lower(), name.lower(), "hooks", "hooks.json"] \
+            or not file.is_file():
+        return None, "Codex lists the plugin's hooks from a file that is not this plugin's in its plugin cache"
+    return file, ""
+
+
+def hook_details(reply, cwd, plugin_id, source):
+    """Only an unambiguous entry in this project's plugin counts. A failed read never means absent.
+    {event: {"enabled", "trust"}}, each on its own, or None when the reply cannot be read. enabled:
+    "yes", "no", "unknown" or "missing". A project that switches hooks (or the plugin) off for itself
+    is answered with none of the plugin's hooks at all: "missing", the same as a plugin that has no
+    such hook (seen on Codex 0.180, 12-25); "no" is the one switch of a single hook, which is the
+    user's own and shows in every project alike. trust: "trusted", "untrusted", "modified", "unknown"
+    or "missing". It is kept once for every project, but a reply says it only of the hooks it lists:
+    for a project that lists none, it is read from a folder that does (codex_hook_look)."""
+    ours = plugin_hooks(reply, cwd, plugin_id)
+    if ours is None:
+        return None
+    details = {}
     for event, label in CODEX_EVENTS.items():
         rows = [h for h in ours if h.get("eventName") == event]
         if not rows:
-            states[label] = "missing"
+            details[label] = {"enabled": "missing", "trust": "missing"}
             continue
         h = rows[0]
         origin = h.get("sourcePath")
         if len(rows) != 1 or not isinstance(origin, str) or not origin or not pl.same_place(origin, source):
-            states[label] = "unknown"
-        elif h.get("enabled") is False:
-            states[label] = "disabled"
-        elif (h.get("enabled") is True and isinstance(h.get("currentHash"), str) and h["currentHash"]
-              and h.get("trustStatus") in ("trusted", "untrusted", "modified")):
-            states[label] = h["trustStatus"]
-        else:
-            states[label] = "unknown"
-    return states
+            details[label] = dict(HOOK_UNKNOWN)
+            continue
+        known = isinstance(h.get("currentHash"), str) and h["currentHash"] and h.get("trustStatus") in HOOK_TRUST
+        details[label] = {"enabled": "yes" if h.get("enabled") is True else "no" if h.get("enabled") is False else "unknown",
+                          "trust": h["trustStatus"] if known else "unknown"}
+    return details
 
 
-def codex_hook_states(home, root, cwd):
-    unknown = dict.fromkeys(CODEX_EVENTS.values(), "unknown")
+def hook_word(detail):
+    """The one state the status has always said of a hook (HOOK_WORDS), from its two parts: missing;
+    disabled when it is switched off for this project (whatever its trust); its trust when it is
+    switched on and the trust is known; else unknown."""
+    if detail["enabled"] == "missing":
+        return "missing"
+    if detail["enabled"] == "no":
+        return "disabled"
+    return detail["trust"] if detail["enabled"] == "yes" and detail["trust"] in HOOK_TRUST else "unknown"
+
+
+def hook_states(reply, cwd, plugin_id, source):
+    """hook_details as one state for each event (hook_word), or None when the reply cannot be read."""
+    details = hook_details(reply, cwd, plugin_id, source)
+    return None if details is None else {label: hook_word(d) for label, d in details.items()}
+
+
+def codex_hook_look(home, root, cwd, shared_trust=False):
+    """(hook_details of the project folder `cwd`, asked of the Codex app; why it could not be read, ""
+    when it was). Every part is unknown when the app cannot be asked or its answer cannot be read,
+    and `why` is the raw cause. `shared_trust`: when the project's answer lists none of the plugin's
+    hooks (they are switched off there, or not there at all), the trust, which Codex keeps once for
+    every project, is asked once more of Codex's own settings folder (`home`), a folder no project
+    switches anything off for: listed there, each hook's trust is what that answer says, while
+    "enabled" stays what the project's own answer said (never taken from another folder); listed
+    there neither, both stay "missing"; that second answer not read, the trust is "unknown" and `why`
+    says so.
+
+    Which hooks.json the rows must be from: the one the app's own answer names (loaded_source: one
+    file, this plugin's, in the plugin cache), else the recorded folder's (`root`). So a plugin the
+    app has just replaced with another version is read as it is now (its new hooks, their own trust:
+    not trusted yet), not as unknown until the new hooks have run once. An answer whose rows name
+    more than one file, or a file that is not this plugin's, leaves every part unknown."""
+    unknown = {label: dict(HOOK_UNKNOWN) for label in CODEX_EVENTS.values()}
+    why = "no Codex program was found to ask"
     try:
         cache = home / "plugins" / "cache"
-        market, name, version = root.resolve().relative_to(cache.resolve()).parts
+        try:
+            market, name, version = root.resolve().relative_to(cache.resolve()).parts
+        except ValueError:
+            market = name = version = ""
         if name != pl.PLUGIN_NAME or not market or not version:
-            return unknown
+            return unknown, "the plugin is not in Codex's plugin cache"
         plugin_id = f"{name}@{market}"
         source = root / "hooks" / "hooks.json"
-        if not source.is_file() or not home.is_dir():
-            return unknown
+        gone = "" if source.is_file() else "the plugin's hooks/hooks.json is not there"  # until the app names another
+        if not home.is_dir():
+            return unknown, "Codex's settings folder is not there"
         deadline = time.monotonic() + 15
         candidates = pl.codex_desktop(timeout=5)
         for exe in candidates:
@@ -6607,27 +7969,98 @@ def codex_hook_states(home, root, cwd):
                 break
             try:
                 reply = codex_hook_query(exe, home, cwd, left)
-                result = hook_states(reply, cwd, plugin_id, source)
-                if result:
-                    return result
-            except (OSError, ValueError, queue.Empty, subprocess.SubprocessError):
+                seen, odd = loaded_source(reply, cwd, plugin_id, cache)
+                if odd:
+                    return unknown, odd
+                result = hook_details(reply, cwd, plugin_id, seen or source)
+                if not result:
+                    why = "Codex's answer about this folder could not be read"
+                    continue
+                if not (shared_trust and all(d["enabled"] == "missing" for d in result.values())) \
+                        or pl.same_place(cwd, home):
+                    return (unknown, gone) if gone and not seen else (result, "")
+                try:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError
+                    again = codex_hook_query(exe, home, home, left)
+                    seen, odd = loaded_source(again, home, plugin_id, cache)
+                    other = None if odd else hook_details(again, home, plugin_id, seen or source)
+                    cause = odd or ("" if other else "Codex's answer could not be read")
+                except (OSError, ValueError, queue.Empty, subprocess.SubprocessError) as exc:
+                    other, cause = None, f"{type(exc).__name__}: {exc}".rstrip(": ")
+                if gone and not seen and not cause:
+                    return unknown, gone  # listed nowhere, and the recorded folder is not there: as it always was
+                for label, d in result.items():
+                    d["trust"] = other[label]["trust"] if other else "unknown"
+                return result, cause and f"this folder lists none of the plugin's hooks, and their trust could not be asked: {cause}"
+            except (OSError, ValueError, queue.Empty, subprocess.SubprocessError) as exc:
+                why = "Codex could not be asked: " + f"{type(exc).__name__}: {exc}".rstrip(": ")
                 continue
-    except (OSError, ValueError, RuntimeError):
-        pass
-    return unknown
+    except (OSError, ValueError, RuntimeError) as exc:
+        why = f"{type(exc).__name__}: {exc}".rstrip(": ")
+    return unknown, why
 
 
-def with_codex_hooks(side, result):
-    """The existing step and wake history stay separate from the current hook observation."""
+def codex_hook_details(home, root, cwd):
+    """hook_details of the project folder `cwd`, asked of the Codex app; every part unknown when it
+    cannot be asked or its answer cannot be read (codex_hook_look, without its cause)."""
+    return codex_hook_look(home, root, cwd)[0]
+
+
+def codex_hook_states(home, root, cwd):
+    """codex_hook_details as one state for each event (hook_word)."""
+    return {label: hook_word(d) for label, d in codex_hook_details(home, root, cwd).items()}
+
+
+def project_folder(given):
+    """(the folder whose hooks are looked at, why it cannot be). `given` (--project-dir): the project
+    of the conversation, as the Codex panel knows it; it counts only as a full path on a drive of this
+    computer that is a folder now, and is never replaced by another folder: (it, why not). None: the
+    folder this command runs in, as the text guide runs it inside the project."""
+    if given is None:
+        return Path.cwd(), ""
+    path = Path(given)
+    if not (path.is_absolute() and re.fullmatch(r"[A-Za-z]:", path.drive)):
+        return path, "not a full path on a drive of this computer"
+    try:
+        return path, "" if path.is_dir() else "not a folder"
+    except (OSError, ValueError) as exc:
+        return path, f"{type(exc).__name__}: {exc}"
+
+
+def with_codex_hooks(side, result, project=None):
+    """The existing step and wake history stay separate from the current hook observation. Codex
+    switches hooks on and off for each project and keeps their trust once for all, so the observation
+    is of one project's folder (project_folder: `project`, else where this command runs). A folder
+    given that cannot be looked at leaves every part unknown: no other folder is asked about in its
+    place. facts: codex_hooks {event: state} and its rows as they always were (one word for both
+    parts: "disabled" hides the trust); codex_hooks_enabled {event: "yes" / "no" / "unknown" /
+    "missing"} and codex_hooks_trust {event: "trusted" / "untrusted" / "modified" / "unknown" /
+    "missing"}, the two parts apart (hook_details says what each word means); codex_hooks_project
+    {"path", "given": --project-dir named it, "found": the folder can be looked at (the folder alone:
+    not whether Codex answered), "why": the raw cause when the folder cannot be looked at, or when it
+    can and Codex could not be asked or its answer not read ("" when all was read)}. With a project
+    given whose own answer lists none of the plugin's hooks, the trust is asked once more where it is
+    kept for every project (codex_hook_look); without one, the one question as it always was."""
     if side != "codex" or not WINDOWS or result["state"] == "blocked":
         return result
     rec = pl.record()
     mine = pl.mine_of(rec, side)
     if not mine or not mine.get("root"):
         return result
-    states = codex_hook_states(pl.app_home_of(rec, side), Path(mine["root"]), Path.cwd())
+    cwd, why = project_folder(project)
+    found = not why
+    if found:
+        details, why = codex_hook_look(pl.app_home_of(rec, side), Path(mine["root"]), cwd, shared_trust=project is not None)
+    else:
+        details = {label: dict(HOOK_UNKNOWN) for label in CODEX_EVENTS.values()}
+    states = {label: hook_word(d) for label, d in details.items()}
     facts = result["facts"]
     facts["codex_hooks"] = states
+    facts["codex_hooks_enabled"] = {label: d["enabled"] for label, d in details.items()}
+    facts["codex_hooks_trust"] = {label: d["trust"] for label, d in details.items()}
+    facts["codex_hooks_project"] = {"path": str(cwd), "given": project is not None, "found": found, "why": why}
     rows = [[f"Codex 掛勾 {event}", HOOK_WORDS[state]] for event, state in states.items()]
     if "rows" in facts:
         facts["rows"].extend(rows)
@@ -6758,6 +8191,11 @@ def room_status(side):
              for what, at, line in behind if what == "常駐小程式"]
     if rec["sides"]:
         rows.append(keep_row(rec))
+    noted = pl.noted_python()
+    if rec["sides"] and noted is not None:  # THE SWITCH of Python: the one the hooks use, and each place still on another
+        rows.append(["掛勾用的 Python", f"{noted}（{'這台原本的' if pl.noted_copy() is None else '討論室自己的'}）"])
+        rows += [[what, f"{line}。到 {RESTART_AT[side]}按「把這幾處也換過去」（那裡先出現「再啟動一次」就先按它）"]
+                 for what, _, line in switch_left(rec, now, side)]
     for s in pl.SIDES:
         snap = pl.app_snapshot(s, pl.app_home_of(rec, s))
         rows.append([f"{pl.APP_NAME[s]} App 裡的外掛", "讀不到" if snap["state"] == "unknown" else
@@ -6780,7 +8218,7 @@ def status_from(side, progress, mine):
     marks = [
         (1, bool(mine) and not mine.get("blocked") and pl.PYTHON_NOTE.is_file() and not pl.noted_usable()),
         (2, not first or bool(progress.get("guild"))),
-        (4, record_matches(side)),  # local only: a missing or other record is step 4 again
+        (4, token_reads(side)),  # local only: a missing or other record, or a token this Windows user cannot open, is step 4 again
         (5, not first or bool(progress.get("channel") and progress.get("roster") and progress.get("notice"))),
         (6, bool(progress.get("config_written")) if first else bool(progress.get("joined"))),
         (7, bool(progress.get("session") and progress.get("label"))),
@@ -6810,6 +8248,9 @@ def status(side, sid=None):
     checks = [] if at is None else [check_args(side, s, sid, first) for s in order if s >= at]
     facts = {"side": side, "finished": at is None, "step": at, "flow": "first" if first else "second",
              "checks": [c for c in checks if c], "token_files": [str(p) for p in pl.token_paths(side)]}
+    left = removal_left(side) if at is not None else None
+    if left:  # a removal whose App part never ended (the App was closed first): not a computer never set up
+        facts["removal_left"] = left
     asked = ask_answer(side, facts)
     if asked:
         return asked
@@ -6824,11 +8265,20 @@ def status(side, sid=None):
         facts["legacy_left"] = old
         said = "DC 平台設定好了。" + (f"{old[0]}：{old[1]}。" if old else "")
         behind = programs_behind(pl.record(), now)  # A RESIDENT PROGRAM STILL ON THE OLD BUILD
+        noted = pl.noted_python()
+        if noted is not None and pl.noted_copy() is None:  # the owner's own Python (not a copy of ours), usable now
+            pin = pl.python_pin()
+            facts["python_own"] = {"path": str(noted), "pin": pin["version"] if pin else None}
+        left = switch_left(pl.record(), now, side)  # THE SWITCH of Python: what still uses the one before
+        if left:
+            facts["python_left"] = [[what, line] for what, _, line in left]
+            said += left_said(left)
         if not behind:
             uncovered = WINDOWS and pl.scheduler() is not None and side in keep_uncovered(pl.record(), pl.keep_ledger())
-            return answer(None, "done", said, facts, keep_button(side) if uncovered else None)
+            return answer(None, "done", said, facts,
+                          repoint_button(side) if left else keep_button(side) if uncovered else None)
         if not any(s == side for _, s, _ in behind):  # the other side's only: said, started again from there
-            return answer(None, "done", said + behind_said(side, behind), facts)
+            return answer(None, "done", said + behind_said(side, behind), facts, repoint_button(side) if left else None)
         # Step 8's own button; and what the panel's choice 「兼跑常駐小程式」 starts at, as step 8 says
         # it (as last started, else config.json): the panel adds --with-manager by it, so the helper
         # that collects on this side is started again as the helper, not as a plain collector.
@@ -6866,7 +8316,7 @@ def parser():
     c.add_argument("--watching", action="store_true", help=argparse.SUPPRESS)  # that background check itself
     d = sub.add_parser("do")
     d.add_argument("what", choices=("begin", "token-window", "guild", "channel", "confirm-owner", "start", "switch-bot",
-                                    "relay-ask", "relay-check", "keep"))
+                                    "relay-ask", "relay-check", "keep", "repoint"))
     d.add_argument("--id", help="the relay_bots id the owner decides on (do relay-ask)")
     how = d.add_mutually_exclusive_group()
     for flag, text in (("--keep", "keep it"), ("--drop", "take it out of config.json")):
@@ -6900,6 +8350,8 @@ def parser():
     s = sub.add_parser("status", help="finished or not, and the checks to run from here (files only)")
     s.add_argument("--side", choices=pl.SIDES)
     s.add_argument("--session", help="this conversation's ID (for the step 7 check)")
+    s.add_argument("--project-dir", help="the conversation's project folder: the Codex hooks are looked at for it, "
+                                         "not for the folder this runs in (the Codex panel runs it elsewhere)")
     w = sub.add_parser("token-prompt", help="the token window itself (started by do token-window)")
     w.add_argument("--side", choices=pl.SIDES)
     trial = w.add_mutually_exclusive_group()
@@ -6926,6 +8378,7 @@ def parser():
     m.add_argument("--mark", help="what the look showed (its confirm button carries it)")
     rs = sub.add_parser("room-status", help="this computer's DC platform: setup, collecting, the helper, the apps (reads only)")
     rs.add_argument("--side", choices=pl.SIDES)
+    rs.add_argument("--project-dir", help="the conversation's project folder (as for status)")
     o = sub.add_parser("plugin-out", help="started by removal --confirm: this side's plugin out of its app")
     o.add_argument("--side", choices=pl.SIDES)
     o.add_argument("--home", required=True, help="the app's settings folder, as written down before removal")
@@ -6995,7 +8448,7 @@ def run(argv):
     if a.cmd == "status":
         if a.session is not None and not pl.SESSION_ID.fullmatch(a.session):
             raise Usage("--session 要是這個對話的編號。")
-        return with_codex_hooks(side, status(side, a.session))
+        return with_codex_hooks(side, status(side, a.session), a.project_dir)
     if a.cmd == "removal":
         if a.confirm and not a.mark:
             raise Usage("--confirm 要帶預覽給的 --mark：先看一次再按確定。")
@@ -7009,7 +8462,7 @@ def run(argv):
             raise Usage("--confirm 要帶 --to 和預覽給的 --mark：先看一次再按確定。")
         return do_helper(side, a.to, a.confirm, a.mark)
     if a.cmd == "room-status":
-        return with_codex_hooks(side, room_status(side))
+        return with_codex_hooks(side, room_status(side), a.project_dir)
     if a.cmd == "plugin-out":
         return plugin_out(side, a.home, a.after, a.app_mark, a.run, removal_round(a.round))
     if a.cmd == "finish":
@@ -7044,6 +8497,8 @@ def run(argv):
         return do_start(side, a.with_manager)
     if a.what == "keep":  # KEEP: enrol a side handed over from an older install (nothing is started)
         return do_keep(side)
+    if a.what == "repoint":  # THE SWITCH of Python: the shortcut, the task and the programs follow python.txt
+        return do_repoint(side)
     if a.what == "switch-bot":
         if not re.fullmatch(r"[0-9a-f]{16}", a.from_bot or ""):
             raise Usage("--from 要是按鈕上的那個記號（config.json 裡這一邊原本的設定）。")

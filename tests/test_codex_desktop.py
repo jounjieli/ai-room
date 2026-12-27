@@ -145,6 +145,111 @@ ps.with_codex_hooks('claude',ps.answer(None,'done',''))
 ps.codex_hook_query.assert_called_once()
 ''')
 
+    def test_hooks_are_read_where_the_app_loads_them_from_after_a_version_swap(self):
+        """The app replaced the plugin with another version; its new hooks have not run yet, so the
+        plugins' record still names the old folder. The hooks are read from the file the app's own
+        answer names (one file, this plugin's, in the plugin cache); their trust is the app's own."""
+        self.exercise(r'''
+import shutil
+ps.WINDOWS=True
+pl.record=lambda:{'sides':{'codex':{'root':str(root),'app_home':str(home)}}}
+pl.codex_desktop=lambda timeout:['synthetic.exe']
+pl.shutil.which=lambda *a:None
+new_root = home / 'plugins/cache/trial/discord-ai-room/2.1.0'
+new = new_root / 'hooks/hooks.json'
+pl.write_json(new, {})
+proj = home.parent / 'proj with space'   # in the test's own temp folder, never the repository
+proj.mkdir()
+EVENTS = ('postToolUse', 'stop', 'interrupt')
+def rows(src, trust='modified', enabled=True, events=EVENTS):
+    return [dict(eventName=e, source='plugin', sourcePath=str(src), pluginId=pid, enabled=enabled,
+                 currentHash='sha256:sample', trustStatus=trust) for e in events]
+def app(by_folder):
+    """codex_hook_query answering from {folder: hooks}; the calls it got are app.calls."""
+    calls = []
+    def ask(exe, h, folder, left):
+        calls.append(Path(folder))
+        return {'data': [{'cwd': str(folder), 'hooks': by_folder[Path(folder)], 'errors': []}]}
+    ps.codex_hook_query = ask
+    return calls
+def look(given=True):
+    out = ps.with_codex_hooks('codex', ps.answer(None, 'done', '', {'rows': []}), str(proj) if given else None)['facts']
+    return out['codex_hooks'], out['codex_hooks_enabled'], out['codex_hooks_trust'], out['codex_hooks_project']['why']
+def same(d, word):
+    return set(d.values()) == {word} and len(d) == 3
+
+# both versions are there, the record names the old one, the app lists the new one's hooks
+app({proj: rows(new)})
+states, enabled, trust, why = look()
+assert same(states, 'modified') and same(enabled, 'yes') and same(trust, 'modified') and why == '', (states, why)
+# before the fix this very answer read as unknown: the rows were compared with the old folder's file
+assert same(ps.hook_states({'data': [{'cwd': str(proj), 'hooks': rows(new), 'errors': []}]}, proj, pid, source), 'unknown')
+app({proj: rows(new, 'untrusted')}); assert same(look()[0], 'untrusted')
+app({proj: rows(new, 'trusted')}); assert same(look()[0], 'trusted')   # the app's own word for these rows
+
+# the old folder is gone (the app deleted it): the same, where it used to stop at "hooks.json is not there"
+shutil.rmtree(root)
+app({proj: rows(new)})
+states, enabled, trust, why = look()
+assert same(states, 'modified') and same(enabled, 'yes') and why == '', (states, why)
+
+# the project switched the plugin's hooks off (it lists none): "enabled" stays the project's own
+# answer; the trust is read where Codex keeps it for every project, from the new folder's rows
+calls = app({proj: [], home: rows(new, 'modified')})
+states, enabled, trust, why = look()
+assert same(enabled, 'missing') and same(trust, 'modified') and why == '' and calls == [proj, home], (enabled, trust, why, calls)
+calls = app({proj: [], home: rows(new, 'trusted')})
+states, enabled, trust, why = look()
+assert same(enabled, 'missing') and same(trust, 'trusted') and same(states, 'missing'), (states, enabled, trust)
+# listed nowhere and the recorded folder is not there: unknown, with the cause, as it always was
+app({proj: [], home: []})
+states, enabled, trust, why = look()
+assert same(states, 'unknown') and same(enabled, 'unknown') and 'is not there' in why, (states, why)
+app({Path.cwd(): []})
+states, enabled, trust, why = look(given=False)
+assert same(states, 'unknown') and 'is not there' in why, (states, why)
+
+# the rows name more than one file (the old folder's and the new one's): nothing is said
+pl.write_json(source, {})
+app({proj: rows(source, 'trusted', events=EVENTS[:1]) + rows(new, 'trusted', events=EVENTS[1:])})
+states, enabled, trust, why = look()
+assert same(states, 'unknown') and same(trust, 'unknown') and 'more than one place' in why, (states, why)
+app({proj: rows(source, 'trusted') + rows(new, 'modified')})
+states, enabled, trust, why = look()
+assert same(states, 'unknown') and 'more than one place' in why, (states, why)
+# a row that does not say its file; a file outside the plugin cache; another plugin's folder in the
+# cache; another market's; a file that is not there; not hooks/hooks.json: nothing is said
+elsewhere = home.parent / 'elsewhere/hooks/hooks.json'
+pl.write_json(elsewhere, {})
+other_name = home / 'plugins/cache/trial/another-plugin/2.1.0/hooks/hooks.json'
+other_market = home / 'plugins/cache/other-market/discord-ai-room/2.1.0/hooks/hooks.json'
+not_hooks = new_root / 'hooks/other.json'
+for f in (other_name, other_market, not_hooks):
+    pl.write_json(f, {})
+absent = home / 'plugins/cache/trial/discord-ai-room/3.0.0/hooks/hooks.json'
+for src in (elsewhere, other_name, other_market, not_hooks, absent):
+    app({proj: rows(src, 'trusted')})
+    states, enabled, trust, why = look()
+    assert same(states, 'unknown') and same(enabled, 'unknown') and 'not this plugin' in why, (str(src), states, why)
+bad = rows(new, 'trusted'); bad[1]['sourcePath'] = None
+app({proj: bad})
+states, enabled, trust, why = look()
+assert same(states, 'unknown') and 'without the file' in why, (states, why)
+# the home's answer (asked for the trust) names more than one file: the trust stays unknown, with the cause
+app({proj: [], home: rows(source, 'trusted', events=EVENTS[:1]) + rows(new, 'trusted', events=EVENTS[1:])})
+states, enabled, trust, why = look()
+assert same(enabled, 'missing') and same(trust, 'unknown') and 'more than one place' in why, (enabled, trust, why)
+
+# nothing swapped: the record's folder is the one the app lists, read as it always was
+shutil.rmtree(new_root)
+app({proj: rows(source, 'trusted')})
+states, enabled, trust, why = look()
+assert same(states, 'trusted') and why == '', (states, why)
+one = rows(source, 'trusted'); one[2]['enabled'] = False; one[0]['trustStatus'] = 'modified'
+app({proj: one})
+assert look()[0] == {'PostToolUse': 'modified', 'Stop': 'trusted', 'Interrupt': 'disabled'}
+''')
+
     def test_stdio_sequence_ignores_notifications_and_reaps_timeout(self):
         self.exercise(r'''
 import io,queue

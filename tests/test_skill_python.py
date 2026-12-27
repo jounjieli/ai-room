@@ -32,6 +32,7 @@ class Text(unittest.TestCase):
             with self.subTest(path.parent.parent.parent.name):
                 text = path.read_text("utf-8")
                 self.assertNotRegex(text, r"(?m)^\s*python ~/\.ai-room", "a bare python")
+                self.assertNotRegex(text, r"`python ~/\.ai-room", "a bare python inside a sentence")
                 self.assertIn("python.txt", text)
                 self.assertIn("[Discord 喚醒]", text)
                 self.assertRegex(text, r"完整指令照抄")

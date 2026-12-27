@@ -34,6 +34,25 @@ GUILD, CHANNEL, ROSTER, NOTICE = ("100000000000000001", "100000000000000002", "1
 SESSION = {"claude": "0f6b7a52-1d2c-4e8f-9a3b-5c6d7e8f9a0b", "codex": "1a7c8b63-2e3d-4f90-8b4c-6d7e8f9a0b1c"}
 GONE = 4_000_000_000  # no process has this id
 DONE = "DC 平台設定好了。"
+BOT = {"claude": "140000000000000001", "codex": "140000000000000002"}
+# made up for the tests, in a Bot token's shape: the first part is the Bot's ID in base64
+TOKEN = {"claude": "MTQwMDAwMDAwMDAwMDAwMDAx" + ".GhT3xQ." + "q8Vd0bLmZr4TnWy7KpXe2sJcAo9uHf1iNg6DvBtE",
+         "codex": "MTQwMDAwMDAwMDAwMDAwMDAy" + ".Hk4ZyR." + "w3Nc7pLdQx2VbTm9KsYe5rJgAf8uHo1iZn6DtCvE"}
+# The token kept as setup's window keeps it (encrypted for this Windows user), and its record.
+KEEP = """
+side = sys.argv[2]
+ps.core().write_token(ps.token_path(side), sys.argv[4])
+blob, sealed = ps.snapshot(side)
+ps.result_path(side).write_text(json.dumps({"ok": True, "sealed": sealed, "bot_id": sys.argv[3]}), "utf-8")
+"""
+# The same file made one this Windows user cannot open, its record written for those very bytes.
+SPOIL = """
+side = sys.argv[2]
+ps.token_path(side).write_bytes(b"not for this Windows user")
+blob, sealed = ps.snapshot(side)
+ps.result_path(side).write_text(json.dumps({"ok": True, "sealed": sealed, "bot_id": sys.argv[3]}), "utf-8")
+print(json.dumps([ps.record_matches(side), ps.token_in(blob)]))
+"""
 AT_CLAUDE = "Claude 那一邊的，到 Claude 的設定面板（/dcroom-setup）按「再啟動一次」"
 START = {"claude": {"id": "start", "label": "再啟動一次", "args": ["do", "start", "--side", "claude"]},
          "codex": {"id": "start", "label": "再啟動一次", "args": ["do", "start", "--side", "codex"]}}
@@ -93,9 +112,7 @@ class StatusAfterAnUpdate(unittest.TestCase):
         self.button = {}
         for side in ("claude", "codex"):  # both installed here, and setup finished on both
             self.assertEqual(self.setup(side, "do", "begin", "--side", side)["state"], "done")
-            (self.room / f"{side}-bot.dpapi").write_bytes(b"sealed")
-            (self.state / f"setup-token-{side}.json").write_text(json.dumps(
-                {"ok": True, "sealed": hashlib.sha256(b"sealed").hexdigest()}), "utf-8")
+            self.code(side, KEEP, side, BOT[side], TOKEN[side])
             got = json.loads(self.code(side, FINISH, side, SESSION[side], GUILD, CHANNEL, ROSTER, NOTICE))
             self.shared, self.button[side] = {"version": got["version"], "build": got["build"]}, got["button"]
         self.config()
@@ -280,7 +297,7 @@ class StatusAfterAnUpdate(unittest.TestCase):
                          + "。按「再啟動一次」換這一邊的；" + AT_CLAUDE + "。")
         self.assertEqual(out["action"], START["codex"])
         rows = self.rows("claude")
-        self.assertEqual(rows["Codex 的收件程式"], self.line(self.shared["build"] - 1) + "。到 Codex（打 $dcroom-setup）按「再啟動一次」")
+        self.assertEqual(rows["Codex 的收件程式"], self.line(self.shared["build"] - 1) + "。到 Codex 的設定面板（或打 $dcroom-setup）按「再啟動一次」")
         self.assertEqual(list(rows).index("Codex 的收件程式"), list(rows).index("Codex 收件") + 1, "under its own row")
 
     def test_a_helper_running_apart_is_judged_on_its_own_note(self):
@@ -297,7 +314,7 @@ class StatusAfterAnUpdate(unittest.TestCase):
         self.assertEqual(rows["常駐小程式：版本"], self.line(self.shared["build"] - 2), "not said to be the collector")
         self.assertNotIn("Codex 的收件程式", rows)
         self.assertEqual(self.status("claude")["say"], DONE + "常駐小程式" + self.line(self.shared["build"] - 2) + "。"
-                         + "Codex 那一邊的，到 Codex（打 $dcroom-setup）按「再啟動一次」。")
+                         + "Codex 那一邊的，到 Codex 的設定面板（或打 $dcroom-setup）按「再啟動一次」。")
         # Its own file replaced by an update, the core the same build: old, without numbers.
         self.helper("codex", pid=self.other_process())
         note = json.loads((self.state / "manager.json").read_text("utf-8"))
@@ -370,6 +387,27 @@ class StatusAfterAnUpdate(unittest.TestCase):
         self.collector("claude", behind=2, running=False)
         rows = self.nothing_new("claude", "not running: nothing runs the old programs")
         self.assertTrue(rows["Claude 收件"].startswith("沒在收"))
+
+    def test_a_kept_token_this_windows_user_cannot_open_is_step_4_again_and_its_check_says_why(self):
+        """A10: the token file's bytes are as recorded, but this Windows user cannot open them (the
+        password reset by an administrator, the folder brought from another computer). The status
+        went on with 「設定好了」 while the collector, with no token, collected nothing."""
+        self.status("claude")  # finished, as set up
+        self.assertEqual(json.loads(self.code("claude", SPOIL, "claude", BOT["claude"])), [True, ""],
+                         "the record is for these bytes, and they do not open")
+        out = self.setup("claude", "status", "--side", "claude", "--session", SESSION["claude"])
+        self.assertEqual((out["facts"]["finished"], out["facts"]["step"]), (False, 4), out)
+        self.assertEqual(out["facts"]["checks"][0], ["check", "--step", "4", "--side", "claude"])
+        r = subprocess.run([PY, "-I", "-B", str(self.built / "claude" / "lib" / "plugin_setup.py"), "check", "--step", "4",
+                            "--side", "claude"], capture_output=True, text=True, encoding="utf-8", env=self.env, timeout=120)
+        self.assertEqual((r.returncode, r.stderr), (1, ""), r.stdout + r.stderr)  # a step that is stuck ends with 1
+        check = json.loads(r.stdout.splitlines()[-1])
+        self.assertEqual((check["step"], check["state"]), (4, "stuck"), check)
+        self.assertIn("存好的金鑰讀不出來", check["say"])
+        self.assertIn("不是這個 Windows 使用者存的", check["say"])
+        self.assertTrue(check["action"], "the token window is offered again")
+        self.assertEqual(self.rows("claude")["Claude 設定"], "做到第 4 步", "dcroom-status says it too")
+        self.status("codex")  # the other side's token is its own: still finished
 
     def test_the_numbers_are_those_known(self):
         self.collector("codex", pid=self.other_process())

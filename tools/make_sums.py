@@ -14,7 +14,8 @@ def main():
         for f in sorted((REPO / part).rglob("*")):
             if f.is_file() and "__pycache__" not in f.parts:
                 lines.append(hashlib.sha256(f.read_bytes()).hexdigest().upper() + "  " + f.relative_to(REPO).as_posix())
-    lines.append(hashlib.sha256((REPO / "VERSION").read_bytes()).hexdigest().upper() + "  VERSION")
+    for name in ("VERSION", "manage.cmd"):
+        lines.append(hashlib.sha256((REPO / name).read_bytes()).hexdigest().upper() + "  " + name)
     (REPO / "SHA256SUMS").write_text("\n".join(lines) + "\n", "utf-8", newline="\n")
     print(f"{len(lines)} files")
     return 0

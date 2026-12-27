@@ -12,6 +12,10 @@ rem plugin_life.py does not remove a plugin, or the other side, from inside a ho
 set "AI_ROOM_HOOK=1"
 set "room=%AI_ROOM_HOME%"
 if not defined room set "room=%USERPROFILE%\.ai-room"
+rem findstr is Windows' own, named by its place: a findstr earlier on PATH (another program's, or a
+rem script by that name in the folder a hook starts in) is never run. Without SystemRoot, by its name as before.
+set "find=%SystemRoot%\System32\findstr.exe"
+if not exist "%find%" set "find=findstr"
 rem Seen: the time of this file says that some hook of this side's plugin ran then, and its
 rem text which one. Nothing more: it does not say that every hook of the plugin is trusted
 rem (Codex stops running them after an update until they are trusted again), and no program
@@ -19,7 +23,7 @@ rem decides anything by it. The Codex setup guide has the conversation look at i
 rem step 1; the last tidy of a removal deletes it. Only while
 rem this side is set up (plugins.json lists the side as an entry of its own): a hook of a side removed, or never
 rem set up, writes nothing, so the last tidy of a removal stays done. The other side's stays.
-if exist "%room%\state\" (findstr /r /c:"\"%~1\": *{" "%room%\plugins.json" >nul 2>nul && (echo %~2>"%room%\state\hook-seen-%~1.txt") 2>nul)
+if exist "%room%\state\" ("%find%" /r /c:"\"%~1\": *{" "%room%\plugins.json" >nul 2>nul && (echo %~2>"%room%\state\hook-seen-%~1.txt") 2>nul)
 if not exist "%room%\python.txt" exit /b 0
 set "py="
 set /p py=<"%room%\python.txt"
@@ -40,7 +44,7 @@ rem python.txt themselves (the note holds only the side that saw it). Setup take
 rem names a Python checked again; the last removal takes it with the rest. Only while this side is
 rem set up, as hook-seen above (plugins.json lists the side as an entry of its own): a hook of a
 rem side removed (python.txt may still wait for a program then) writes nothing.
-if exist "%room%\state\" (findstr /r /c:"\"%~1\": *{" "%room%\plugins.json" >nul 2>nul && (echo %~1>"%room%\state\python-missing.txt") 2>nul)
+if exist "%room%\state\" ("%find%" /r /c:"\"%~1\": *{" "%room%\plugins.json" >nul 2>nul && (echo %~1>"%room%\state\python-missing.txt") 2>nul)
 exit /b 0
 
 :claude_wait

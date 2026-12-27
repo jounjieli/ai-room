@@ -272,6 +272,59 @@ class GuidePowerShell(unittest.TestCase):
         rc, out, err = self.run_ps(block(self.text, "find-python"))
         self.assertEqual(self.found(out), str(py))
 
+    def noted(self, out):
+        lines = [x for x in out.splitlines() if x.startswith("NOTED=")]
+        self.assertLessEqual(len(lines), 1, out)
+        return lines[0][len("NOTED="):] if lines else None
+
+    def test_the_python_python_txt_names_is_used_as_it_is_without_a_download(self):
+        """A computer already set up with its own Python (the Claude side first, or the old way):
+        python.txt names it, there is no copy of the room's own. It is used; nothing is downloaded,
+        python.txt stays as it is. Only python.txt is read: no other Python of this computer."""
+        own = tpp.embedded(self.tmp / "own py 1")  # a folder with a space in its name
+        self.room.mkdir()
+        note = self.room / "python.txt"
+        note.write_bytes((str(own) + "\r\n").encode("ascii"))
+        find = block(self.text, "find-python")
+        rc, out, err = self.run_ps(find)
+        self.assertEqual((rc, self.found(out), self.noted(out)), (0, str(own), "used"), out + err)
+        self.assertEqual(note.read_bytes(), (str(own) + "\r\n").encode("ascii"))
+        self.assertFalse((self.room / "python").exists(), "nothing downloaded, nothing made")
+        # two lines: only the first counts, as hook.cmd reads it
+        note.write_text(f"{own}\r\nC:\\nowhere\\python.exe\r\n", "ascii")
+        rc, out, err = self.run_ps(find)
+        self.assertEqual((self.found(out), self.noted(out)), (str(own), "used"), out + err)
+        # not usable: the file is gone; a Microsoft Store path (never run); it answers for another file
+        for line in (str(self.tmp / "gone" / "python.exe"),
+                     r"C:\Users\someone\AppData\Local\Microsoft\WindowsApps\python.exe"):
+            note.write_text(line + "\n", "ascii")
+            rc, out, err = self.run_ps(find)
+            self.assertEqual((rc, self.found(out), self.noted(out)), (0, "", "broken " + line), out + err)
+        # not a full path, empty, no python.txt: not this computer's own Python; as a computer never set up
+        for line in ("python.exe", r"..\own py 1\python.exe", ""):
+            note.write_text(line + "\n", "ascii")
+            rc, out, err = self.run_ps(find)
+            self.assertEqual((rc, self.found(out), self.noted(out)), (0, "", None), out + err)
+        note.unlink()
+        rc, out, err = self.run_ps(find)
+        self.assertEqual((rc, self.found(out), self.noted(out)), (0, "", None), out + err)
+
+    def test_python_txt_broken_falls_back_to_the_rooms_own_copy_and_says_so(self):
+        rc, out, err = self.get_python(self.zip)
+        py = Path(self.found(out))
+        find = block(self.text, "find-python")
+        rc, out, err = self.run_ps(find)  # python.txt names the room's own copy (or is not written yet): no NOTED line
+        self.assertEqual((self.found(out), self.noted(out)), (str(py), None), out + err)
+        gone = str(self.tmp / "gone" / "python.exe")
+        (self.room / "python.txt").write_text(gone + "\n", "ascii")
+        rc, out, err = self.run_ps(find)
+        self.assertEqual((self.found(out), self.noted(out)), (str(py), "broken " + gone), out + err)
+        # both there and python.txt names the computer's own: that one (what the hooks run)
+        own = tpp.embedded(self.tmp / "own py 2")
+        (self.room / "python.txt").write_text(str(own) + "\n", "ascii")
+        rc, out, err = self.run_ps(find)
+        self.assertEqual((self.found(out), self.noted(out)), (str(own), "used"), out + err)
+
     def test_a_finished_copy_of_another_pin_is_not_taken(self):
         rc, out, err = self.get_python(self.zip)
         py = Path(self.found(out))

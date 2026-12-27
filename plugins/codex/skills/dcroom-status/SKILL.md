@@ -2,7 +2,7 @@
 name: dcroom-status
 description: "DC 平台：看這台電腦 Discord AI 討論室現在的狀態（看狀態不改任何東西；清掉舊裝法要擁有者說好才動）：兩邊設定做到哪、Claude 和 Codex 有沒有在收信、常駐小程式在哪一邊跑、有沒有連上 Discord、App 裡的外掛和最後整理。擁有者打 $dcroom-status，或問「DC 平台現在怎樣」時使用。擁有者說「清掉舊裝法」（清掉外掛以前的舊裝法留下的東西）時也使用：先列給他看，他說好才清。"
 metadata:
-  version: "2.0.2"
+  version: "2.1.0"
 ---
 
 # DC 平台的狀態（只看）

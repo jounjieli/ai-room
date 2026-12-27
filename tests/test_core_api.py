@@ -522,14 +522,20 @@ class InboxGate(unittest.TestCase):
         self.core.poll_once("claude")
         self.assertEqual(self.taken(), [m], "B works as usual")
 
-    def test_switching_threads_by_register_while_paused_drops_what_named_it(self):
+    def test_switching_threads_by_register_while_paused_hands_back_what_named_it(self):
+        # THE DIRECT NAME (the owner's decision of 12-26; before it this got nothing): what named it
+        # is for it in a thread it no longer follows as well, and only that; what named nobody there
+        # is dropped as before (the test above).
         self.join(T1)
         self.switch("!停")
-        self.to(T1, "Claude-甲", "for you, said in A while paused")
+        self.ai(T1, "said in A while paused, naming nobody")
+        named = self.to(T1, "Claude-甲", "for you, said in A while paused")
         self.core.poll_once("claude")
         self.register("Claude-甲", f"main,{T2}")
         self.switch("!繼續")
-        self.assertEqual(self.queued(), [], "neither the Agent message nor a wake to read it")
+        items = self.core.take_inbox(TALK)
+        self.assertEqual(self.pointers(items), [(T1, [named])], "the one that named it, and only that one")
+        self.assertEqual(len(items), 2, "and JJ's !繼續, which wakes it")
 
     def test_older_held_addresses_do_not_override_the_subscription(self):
         entry = self.join(T1)
@@ -546,13 +552,22 @@ class InboxGate(unittest.TestCase):
 
     def test_already_queued_agent_mail_is_rechecked_when_the_threads_change(self):
         self.join(T1)
-        agent_mid = self.to(T1, "Claude-甲", "for you before you moved")
+        unnamed = self.ai(T1, "said in A before you moved, naming nobody")
+        named = self.to(T1, "Claude-甲", "for you before you moved")
         self.core.poll_once("claude")
-        self.assertEqual([row["id"] for row in self.queued()], [agent_mid])
+        self.assertEqual([row["id"] for row in self.queued()], [unnamed, named])
         self.register("Claude-甲", f"main,{T2}")
         owner_mid = self.say(T1, "@Claude-甲 a message from the owner")
         self.core.poll_once("claude")
-        self.assertEqual(self.taken(), [owner_mid])
+        self.assertEqual(self.taken(), [named, owner_mid],
+                         "what named nobody is dropped; what named it is still for it (THE DIRECT NAME)")
+
+    def test_already_queued_agent_mail_that_named_a_tag_given_up_since_is_dropped(self):
+        self.join(T1)
+        self.to(T1, "Claude-甲", "for the tag it had")
+        self.core.poll_once("claude")
+        self.register("Claude-丙", f"main,{T2}")  # the same registration, another tag, off that thread
+        self.assertEqual(self.taken(), [], "it no longer goes by the name that message wrote")
 
     def test_one_held_batch_comes_whole_while_it_still_follows_the_thread(self):
         self.join(T1)

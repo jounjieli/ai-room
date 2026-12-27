@@ -1,0 +1,580 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DC 平台設定</title>
+<style>
+:root { color-scheme: light dark; --line: color-mix(in srgb, CanvasText 16%, transparent); --soft: color-mix(in srgb, CanvasText 62%, transparent);
+  --good: light-dark(#1a7f4b, #4cc38a); --bad: light-dark(#b3261e, #ff8a80); --care: light-dark(#8a5a00, #e3b341); --blue: light-dark(#2563eb, #7aa7ff);
+  --fill: color-mix(in srgb, CanvasText 6%, Canvas) }
+* { box-sizing: border-box }
+body { margin: 0; background: Canvas; color: CanvasText; font: 14px/1.6 system-ui, "Segoe UI", "Microsoft JhengHei", sans-serif }
+main { max-width: 720px; margin: 0 auto; padding: 16px 18px 40px }
+header { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; justify-content: space-between }
+h1 { font-size: 19px; margin: 0 }
+h2 { font-size: 15px; margin: 0 0 6px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline }
+h3 { font-size: 13px; margin: 0 0 2px }
+p { margin: 6px 0 }
+.soft, .none { color: var(--soft) }
+.small { font-size: 12.5px }
+.good { color: var(--good) }
+.bad { color: var(--bad) }
+.care { color: var(--care) }
+.card { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin: 12px 0 }
+.warn { border-color: var(--care); background: var(--fill) }
+.tally { font-size: 12.5px; font-weight: 400 }
+.chip { font-size: 12px; font-weight: 400; padding: 0 9px; border-radius: 10px; border: 1px solid currentColor }
+.chip.done { color: var(--good) } .chip.todo { color: var(--blue) } .chip.waiting { color: var(--soft) } .chip.stuck { color: var(--bad) } .chip.blocked { color: var(--care) }
+dl.rows { display: grid; grid-template-columns: fit-content(46%) 1fr; gap: 2px 12px; margin: 8px 0 }
+dt { color: var(--soft) }
+dd { margin: 0; overflow-wrap: anywhere }
+.steps ol { list-style: none; margin: 0; padding: 0; columns: 2 200px; column-gap: 16px }
+.steps li { break-inside: avoid; color: var(--soft) }
+.steps li.now { color: CanvasText; font-weight: 600 }
+.steps .mark { display: inline-block; width: 18px }
+.steps li.done .mark { color: var(--good) }
+.steps.locked ol { opacity: .5 }
+.notes { border-left: 3px solid var(--care); background: var(--fill); border-radius: 0 8px 8px 0; padding: 6px 10px; margin: 10px 0 }
+.notes ul, .confirm ul, .job ol { margin: 2px 0; padding-left: 20px }
+.group { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin: 8px 0 }
+.group dl.rows { margin: 2px 0 }
+.acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 4px }
+.ask { margin: 10px 0 4px }
+.ask label { display: block; margin-bottom: 4px }
+.ask div { display: flex; flex-wrap: wrap; gap: 8px }
+input[type=text] { font: inherit; flex: 1 1 220px; min-width: 0; max-width: 460px; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--line); background: Canvas; color: CanvasText }
+button { font: inherit; padding: 5px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--fill); color: inherit; cursor: pointer }
+button.main { background: #2563eb; border-color: transparent; color: #fff }
+button.danger { background: #b3261e; border-color: transparent; color: #fff }
+button.on { border-color: var(--blue); box-shadow: inset 0 0 0 1px var(--blue) }
+button.tiny { padding: 1px 8px; font-size: 12px }
+button:disabled { opacity: .5; cursor: default }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px }
+.link { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; margin: 6px 0 }
+.link p { flex-basis: 100%; margin: 0 }
+code { font: 12px/1.5 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; user-select: all }
+.confirm, .job, .result { margin: 10px 0 4px; padding: 8px 12px; border-radius: 8px; background: var(--fill) }
+details { margin: 4px 0 }
+summary { cursor: pointer; color: var(--soft); font-size: 12.5px }
+.raw { font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--soft); overflow-wrap: anywhere; white-space: pre-wrap }
+footer { margin-top: 20px; padding-top: 10px; border-top: 1px solid var(--line) }
+</style>
+</head>
+<body>
+<main id="app"><p class="soft">連線中…</p></main>
+<script>
+'use strict'
+// DC 平台設定面板（Codex 這一邊）的頁面。合約：tests/codex_panel/CONTRACT.md。
+// 幾條不能破的規矩：只用 textContent；畫面上的字是伺服器給的，原樣顯示；會改東西的按鈕先列出要做什麼，按「確定」才送；
+// 這一頁沒有金鑰欄位，像金鑰的字不送出去；自動檢查有上限、這一頁沒在顯示就停。
+const PAGE = '__VERSION__'
+const TITLE = 'DC 平台設定'
+const PASTE = '$dcroom-setup 面板卡住了，請在對話裡帶我做' // 伺服器沒給時用的（一開始就連不上）：跟伺服器的那一句一樣，帶著原因
+const SLOTS = ['setup', 'status', 'manager', 'removal']
+const READ_TOOLS = new Set(['dcroom_check', 'dcroom_read']) // 「只看」的按鈕和自動檢查只准叫這兩個
+const TOKEN_LIKE = /[\w-]{20,}\.[\w-]{4,}\.[\w-]{20,}/ // Discord 機器人金鑰的三段（跟伺服器同一條）
+const TOKEN_TEXT = '這看起來像機器人的金鑰，面板沒有用它，也沒有送出去。金鑰只貼進金鑰視窗；貼錯地方的金鑰，請到 Developer Portal 的 Bot 頁按 Reset Token 作廢。'
+const POLL_MAX = 900000, POLL_TIMES = 400 // 自動檢查：最久 15 分鐘、最多 400 次
+const JOB_MAX = 750000, JOB_GAP = 2000 // 追一件工作：追多久照伺服器說的（它整件的時限加一點餘裕，job.followMs）；它沒說才用這個數字，跟伺服器預設的一樣。兩次之間至少隔 2 秒
+const WAIT = { long: 310000, short: 60000 } // Codex 的工具最多等 300 秒
+
+// ── 跟 Codex App 講話（照試驗外掛的做法）──
+let next = 1
+const waiting = new Map()
+const post = m => parent.postMessage({ jsonrpc: '2.0', ...m }, '*')
+const SLOW = '等太久沒有回應'
+const plain = text => Object.assign(new Error(text), { plain: true }) // 這一頁自己寫的白話：原樣顯示
+/** 出錯時給人看的：一句白話，加上收起來的原始訊息（主機或程式給的字多半是英文，不放進主要那一句）。 */
+function failOf(e, lead = '') {
+  const raw = String(e?.message ?? e).slice(0, 300)
+  if (e?.plain) return { text: `${lead}${raw}。`, raw: null }
+  return { text: `${lead}${raw === SLOW ? '等太久沒有回答' : '這一次沒有查成'}。`, raw: raw === SLOW ? null : raw }
+}
+const ask = (method, params, limit = WAIT.short) => new Promise((ok, no) => {
+  const id = next++
+  const timer = setTimeout(() => { waiting.delete(id); no(new Error(SLOW)) }, limit)
+  waiting.set(id, { ok: v => { clearTimeout(timer); ok(v) }, no: e => { clearTimeout(timer); no(e) } })
+  post({ id, method, params })
+})
+async function tool(name, args = {}, limit = WAIT.long) {
+  const r = await ask('tools/call', { name, arguments: args }, limit)
+  if (!r || r.isError || !isObj(r.structuredContent)) throw isStr(r?.content?.[0]?.text) && r.content[0].text ? new Error(r.content[0].text) : plain('面板的程式沒有給資料')
+  return r.structuredContent
+}
+function dress(c = {}) {
+  const root = document.documentElement
+  if (c.theme === 'light' || c.theme === 'dark') root.style.colorScheme = c.theme
+  for (const [k, v] of Object.entries(c.styles?.variables ?? {})) if (k.startsWith('--') && typeof v === 'string') root.style.setProperty(k, v)
+  if (Array.isArray(c['openai/occludingRects'])) { // 輸入框浮在分頁上時，下面留空間
+    const cover = Math.max(0, ...c['openai/occludingRects'].map(r => innerHeight - r.y))
+    document.body.style.paddingBottom = `${Math.min(cover, innerHeight / 2) + 40}px`
+  }
+}
+addEventListener('message', e => {
+  if (e.source !== parent) return
+  const m = e.data
+  if (!m || m.jsonrpc !== '2.0') return
+  if (m.method) {
+    if (m.method === 'ui/notifications/host-context-changed') dress(m.params)
+    // 'ui/notifications/tool-result' 不看：App 重新載入分頁時會把第一次的舊結果再送一次，所以每次載入都自己重新讀
+    if (m.id !== undefined) post(m.method === 'ping' || m.method === 'ui/resource-teardown' ? { id: m.id, result: {} } : { id: m.id, error: { code: -32601, message: 'Method not found' } })
+    return
+  }
+  const w = waiting.get(m.id)
+  if (!w) return
+  waiting.delete(m.id)
+  m.error ? w.no(new Error(m.error.message || '沒有說明')) : w.ok(m.result)
+})
+
+// ── 小工具 ──
+const $ = id => document.getElementById(id)
+const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v)
+const isStr = v => typeof v === 'string'
+const list = v => (Array.isArray(v) ? v : [])
+const pairs = v => list(v).filter(r => Array.isArray(r) && r.length === 2 && r.every(isStr))
+const num = (v, or) => (Number.isFinite(v) && v > 0 ? v : or)
+const hms = t => { const d = new Date(t); return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString('zh-TW', { hour12: false }) }
+const span = ms => (ms >= 60000 ? `${Math.round(ms / 60000)} 分鐘` : `${Math.max(1, Math.round(ms / 1000))} 秒`)
+const pause = ms => new Promise(r => setTimeout(r, ms))
+const hidden = () => document.visibilityState === 'hidden'
+function el(tag, props = {}, ...kids) { // 內容一律當文字放進去
+  const n = document.createElement(tag)
+  for (const [k, v] of Object.entries(props)) {
+    if (v == null || v === false) continue
+    if (k === 'on') n.onclick = v
+    else if (k === 'class') n.className = v
+    else n.setAttribute(k, v === true ? '' : v)
+  }
+  n.append(...kids.flat(5).filter(x => x != null && x !== false && x !== ''))
+  return n
+}
+
+// ── 這一頁記得的事 ──
+const S = { info: null, screens: {}, view: 'setup', busy: null, pending: null, job: null, jobSince: 0, jobStop: null, following: false, act: {}, fail: null, opened: {}, copied: null, checked: 0 }
+const seen = new Set(), fields = new Map(), used = new Set(), opens = new Set()
+let poll = null, renew = false, chain = Promise.resolve(), composing = false, redraw = false, ready = false
+const serial = fn => (chain = chain.then(() => fn(), () => fn())) // 一次只叫一件：使用者按的排在正在跑的自動檢查後面
+function run(what, fn) { // 使用者按的每一件事
+  if (S.busy) return
+  S.busy = what; S.fail = null; draw()
+  serial(async () => {
+    try { await fn() } catch (e) { S.fail = failOf(e) }
+    S.busy = null; draw()
+  })
+}
+const locked = () => !!S.busy || !!S.pending || !!S.job
+const say = (slot, what) => { S.act[slot] = what }
+/** 一個結果是跟著哪一張卡報的。之後那一格的卡換了，結果還留著，但它後面那句舊卡的話不再接上去。 */
+const pin = slot => { const a = S.act[slot]; if (a?.result && a.rev === undefined) a.rev = S.screens[slot]?.card?.rev ?? null }
+
+// ── 畫面：小零件 ──
+function fold(key, title, ...kids) { // 收起來的細節；重畫時記得開著還是關著
+  const d = el('details', { open: opens.has(key) }, el('summary', {}, title), kids)
+  d.addEventListener('toggle', () => { d.open ? opens.add(key) : opens.delete(key) })
+  return d
+}
+const rawBox = (key, raw) => (isStr(raw) && raw ? fold(key, '詳細（原始訊息）', el('div', { class: 'raw' }, raw)) : null)
+/** 三種結果分開畫：是（綠）、不是（紅，寫原因）、沒查到（灰，寫原因）。沒查到不畫成不是。 */
+function tri(key, t, yes, bare = '沒查到') {
+  const why = isStr(t?.why) ? t.why : ''
+  if (t?.ok === true) return el('span', { class: 'good' }, yes)
+  if (isBad(t)) return [el('span', { class: 'bad' }, why || '不是'), rawBox(key, t.raw)]
+  return [el('span', { class: 'none' }, !why ? bare : /^(沒查到|本專案未確認)/.test(why) ? why : `沒查到：${why}`), rawBox(key, t?.raw)]
+}
+const isBad = t => t?.ok === false || (t?.ok !== true && t?.broken === true) // 查到了、是壞的（例如 Python 在但跑不起來）：跟「沒查到」不一樣
+const triName = t => (t?.ok === true ? 'yes' : isBad(t) ? 'no' : 'none')
+const direct = (label, value) => label.includes('這次的啟動方式') && value.includes('直接啟動') // 在 Codex 底下直接啟動：這一列標成提醒
+const rowsView = (rows, cls = 'rows') => (rows.length ? el('dl', { class: cls }, rows.map(([l, v]) => [el('dt', {}, l), el('dd', direct(l, v) ? { class: 'care', 'data-direct': '1' } : {}, direct(l, v) ? '！' : '', v)])) : null)
+function copyBtn(text, key) {
+  const c = S.copied?.key === key ? S.copied : null
+  return [el('button', { type: 'button', class: 'tiny', 'data-key': `copy:${key}`, on: () => copy(text, key) }, '複製'), c && el('span', { class: c.ok ? 'good small' : 'care small' }, c.ok ? '複製了' : '複製不了，請自己選取這段字')]
+}
+
+// ── 畫面：環境和掛勾 ──
+function envCard() {
+  const i = S.info
+  if (!i) return null
+  const e = isObj(i.env) ? i.env : {}, h = isObj(i.hooks) ? i.hooks : {}
+  const later = isStr(h.later) && h.later ? h.later : null // 第 1 步做完之前掛勾還查不到：收成一句，小計不算它
+  // noted：面板用的是討論室自己的那一份，但 python.txt（掛勾讀的）記的是另一份、現在不能用：另外一列、算進「要處理」
+  const noted = e.python?.ok === true && isObj(e.python.noted) && isStr(e.python.noted.path) ? { ok: null, broken: true, why: '現在不能用', raw: e.python.noted.raw } : null
+  const items = [i.thread, e.python, ...(noted ? [noted] : []), ...(later ? [] : [h.trusted, h.enabled])]
+  const no = items.filter(isBad).length, none = items.filter(t => t?.ok !== true && !isBad(t)).length
+  const tally = !no && !none ? el('span', { class: 'good' }, '都準備好了') : el('span', { class: no ? 'bad' : 'none' }, [no && `要處理 ${no} 項`, none && `沒查到 ${none} 項`].filter(Boolean).join('・'))
+  const row = (label, name, t, value) => [el('dt', {}, label), el('dd', { 'data-row': name, 'data-tri': triName(t) }, value)]
+  const from = { path: '這台另外裝的', app: 'Codex 自帶的', store: 'Codex 自帶的（商店版套件裡）' }[e.node?.from] ?? '來源不明'
+  const events = list(h.events).filter(x => isObj(x) && isStr(x.name) && isStr(x.word))
+  return el('section', { class: 'card', 'data-k': 'env' },
+    el('h2', {}, '環境和掛勾', el('span', { class: 'tally', 'data-k': 'tally' }, tally)),
+    el('dl', { class: 'rows' },
+      row('這個對話', 'thread', i.thread, tri('thread', i.thread, '認得')),
+      // own：用的是 python.txt 記的、這台原本的 Python（不是討論室自己下載的那一份）：照實寫出來
+      row('討論室的 Python', 'python', e.python, e.python?.ok === true && e.python.own === true ? `用這台原本的 Python${isStr(e.python.version) ? `（${e.python.version}）` : ''}` : tri('python', e.python, noted ? '有（面板先用討論室自己的這一份）' : '有')),
+      noted && row('掛勾用的 Python', 'python-noted', noted, [tri('python-noted', noted, ''), el('div', { class: 'soft small' }, el('code', {}, e.python.noted.path), '：掛勾還指著它，所以現在不會跑。到第 1 步換掉；按「重新檢查」不會改它。')]),
+      later ? row('掛勾', 'hooks-later', null, el('span', { class: 'soft' }, later))
+        : [row('掛勾已信任', 'trusted', h.trusted, tri('trusted', h.trusted, '是')), row('本專案有啟用掛勾', 'enabled', h.enabled, tri('enabled', h.enabled, '是', '本專案未確認'))],
+      row('專案資料夾', 'project', h.project, h.project?.ok === true && isStr(h.project.dir) ? h.project.dir : tri('project', h.project, '有'))),
+    !later && isStr(h.note) && h.note && el('p', { class: 'soft small', 'data-k': 'hooknote' }, h.note),
+    e.test === true && el('p', { class: 'care small', 'data-k': 'test' }, '測試用的替身在跑：這一頁的結果不是真的（正式環境不會出現這一句）。'),
+    fold('env', '詳細', el('dl', { class: 'rows small' },
+      isStr(e.python?.version) && row('討論室的 Python 版本', 'python-version', null, e.python.version),
+      e.python?.own === true && isStr(e.python.path) && row('這台原本的 Python 在哪', 'python-path', null, el('code', {}, e.python.path)),
+      row('各個掛勾', 'events', null, events.length ? events.map(x => `${x.name}：${x.word}`).join('、') : el('span', { class: 'none' }, h.enabled?.ok === null ? '本專案未確認，所以沒有列' : '沒有資料')),
+      row('執行面板的程式', 'node', null, `Node ${isStr(e.node?.version) ? e.node.version : ''}（${from}）`),
+      row('Codex 的設定資料夾', 'codexHome', e.codexHome, tri('codexHome', e.codexHome, '找得到')),
+      row('紀錄檔', 'log', e.log, [tri('log', e.log, '有在寫'), isStr(e.log?.path) && el('div', {}, el('code', {}, e.log.path))]),
+      row('面板替 Python 補上的系統設定', 'filled', null, list(e.filled).filter(isStr).join('、') || '沒有'),
+      row('要用的 Python', 'pin', null, isObj(e.pin) ? `${e.pin.version}，約 ${e.pin.size}，來自 ${e.pin.source}` : el('span', { class: 'none' }, '沒查到')))))
+}
+
+// ── 畫面：步驟列 ──
+const MARK = { done: '✓', now: '▶', todo: '·' }
+function stepList(sc) {
+  const steps = list(sc.steps).filter(s => isObj(s) && isStr(s.title))
+  if (!steps.length) return null
+  return el('section', { class: `card steps${sc.locked ? ' locked' : ''}`, 'data-k': 'steps' },
+    el('ol', {}, steps.map(s => el('li', { class: MARK[s.mark] ? s.mark : 'todo', 'data-mark': s.mark }, el('span', { class: 'mark' }, MARK[s.mark] ?? MARK.todo), `${s.n} ${s.title}`))),
+    sc.locked && el('p', { class: 'soft small' }, '這台還沒有能用的 Python：先做下面這一件，其他步驟才能做。'))
+}
+
+// ── 畫面：一張卡（目前步驟、狀態、常駐小程式、移除都用它）──
+function field(slot, b) { // 輸入框留在原地，重畫時不換新的（打到一半的字不會不見）
+  const key = `${slot}|${b.name}`
+  let f = fields.get(key)
+  if (!f) {
+    f = el('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', maxlength: '400', 'data-key': `f:${key}` })
+    f.addEventListener('input', () => { if (TOKEN_LIKE.test(f.value)) { f.value = ''; say(slot, { refused: TOKEN_TEXT }); draw() } }) // 像金鑰的字：馬上清掉，不留在畫面上
+    f.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && f.owner) press(slot, f.owner) })
+    f.addEventListener('compositionstart', () => { composing = true })
+    for (const name of ['compositionend', 'blur']) f.addEventListener(name, () => { composing = false; if (redraw) { redraw = false; draw() } })
+    fields.set(key, f)
+  }
+  f.owner = b
+  f.placeholder = isStr(b.ask.placeholder) ? b.ask.placeholder : ''
+  f.readOnly = locked()
+  used.add(key)
+  return f
+}
+const asks = b => isObj(b.ask) && (b.ask.field === 'text' || b.ask.field === 'label')
+const kindOf = b => (b.name.startsWith('remove-helper-') ? 'remove-helper' : b.name.split('-')[0]) // 「常駐小程式怎麼辦」跟「刪哪一邊」是兩種選擇，各排一列
+function button(slot, b) {
+  const dead = b.kind === 'do' ? S.info?.thread?.ok !== true : !(isObj(b.call) && READ_TOOLS.has(b.call.tool))
+  const cls = b.name === 'remove-confirm' ? 'danger' : b.kind === 'view' && slot !== 'setup' && b.primary ? 'on' : b.primary ? 'main' : null
+  return el('button', { type: 'button', class: cls, disabled: locked() || dead, 'data-key': `${slot}|${b.name}`, 'aria-pressed': cls === 'on' ? 'true' : null, on: () => press(slot, b) },
+    S.busy === `b:${b.id}` ? '處理中…' : b.label)
+}
+function resultBox(slot, card) {
+  const a = S.act[slot]
+  if (!a) return null
+  if (a.refused) return el('p', { class: 'result bad', 'data-k': 'result', 'data-ok': 'refused' }, `沒有做：${a.refused}`)
+  if (a.failed) return el('div', { class: 'result', 'data-k': 'result', 'data-ok': 'error' }, el('p', { class: 'bad' }, a.failed), rawBox(`fail:${slot}`, a.raw))
+  const r = a.result, wait = r.pending === true // 開始了、後面那一段還在做（移除：外掛還在從 Codex 拿掉）
+  const word = wait ? '開始了，還沒做完' : r.ok === true ? '做好了' : r.ok === false ? '沒有做成' : '不知道有沒有做成'
+  const back = isObj(r.rollback) ? [['登記有沒有收回', `${r.rollback.done === true ? '已收回' : r.rollback.done === false ? '沒有收回' : '不知道'}${isStr(r.rollback.why) && r.rollback.why ? `（${r.rollback.why}）` : ''}`]] : []
+  const own = a.rev == null || a.rev === card.rev // 卡已經換成新的了：那一句是舊卡的話，不再接在後面
+  return el('div', { class: 'result', 'data-k': 'result', 'data-ok': wait ? 'pending' : String(r.ok) },
+    el('p', {}, el('b', { class: r.ok === true ? 'good' : r.ok === false ? 'bad' : 'care' }, `${a.label ? `「${a.label}」` : ''}${word}`), own && isStr(r.say) && r.say && r.say !== card.say && `：${r.say}`),
+    rowsView(back), rawBox(`result:${slot}`, r.raw))
+}
+function confirmBox(slot) {
+  const p = S.pending
+  if (S.busy === 'do') return el('p', { class: 'soft' }, '開始做了…')
+  if (!p || p.slot !== slot) return null
+  return el('div', { class: 'confirm', 'data-k': 'confirm' },
+    el('b', {}, `「${p.label}」會做這些事：`), el('ul', {}, p.lines.map(t => el('li', {}, t))),
+    el('p', { class: 'soft small' }, `按「確定」才會做${p.good >= 60 ? `；${span(p.good * 1000)}內有效` : ''}。`),
+    el('div', { class: 'acts' }, el('button', { type: 'button', class: 'main', 'data-key': 'yes', on: confirm }, '確定'), el('button', { type: 'button', 'data-key': 'no', on: () => { S.pending = null; draw() } }, '取消')))
+}
+function jobBox() {
+  const j = S.job
+  if (!j) return null
+  const tail = S.jobStop === 'hidden' ? '這一頁現在沒有在顯示，先不追進度；這件事還在做。回到這一頁會接著看。'
+    : S.jobStop === 'time' ? '等了很久還沒做完，先不追了。按「重新檢查」看現況。'
+      : S.jobStop === 'error' ? '問不到進度。按「重新檢查」看現況。' : '做完會自己更新。關掉這一頁，這件事還是會做完。'
+  return el('div', { class: 'job', 'data-k': 'job', 'data-stop': S.jobStop ?? '' }, el('b', {}, `正在做：${isStr(j.label) ? j.label : ''}`),
+    el('ol', {}, list(j.lines).filter(isStr).map(t => el('li', {}, t))), el('p', { class: 'soft small' }, tail))
+}
+function pollLine(slot) {
+  const p = poll
+  if (!p || p.slot !== slot) return null
+  const text = !p.stop ? `自動檢查：每 ${Math.round(p.every / 1000)} 秒一次，最多 ${span(p.max)}。`
+    : p.stop === 'hidden' ? '自動檢查暫停了：這一頁現在沒有在顯示。回到這一頁會接著檢查。'
+      : p.stop === 'time' ? `自動檢查停了：已經查了 ${span(p.max)}。要再看就按「重新檢查」。`
+        : `自動檢查停了：${p.why || '剛才那一次沒有查成'}。要再看就按「重新檢查」。`
+  return el('p', { class: 'soft small', 'data-k': 'poll', 'data-stop': p.stop ?? '' }, text)
+}
+function linkRow(slot, l) {
+  const o = S.opened[l.id]
+  return el('div', { class: 'link', 'data-k': 'link' }, el('button', { type: 'button', disabled: !!S.busy, 'data-key': `l:${l.which}`, on: () => openLink(slot, l) }, l.label),
+    el('code', {}, l.url), copyBtn(l.url, l.id), o && el('p', { class: o.bad ? 'bad small' : 'soft small' }, o.bad || o.soft))
+}
+function cardView(sc) {
+  const c = sc.card, slot = sc.slot
+  const buttons = list(c.buttons).filter(b => isObj(b) && isStr(b.id) && isStr(b.name) && isStr(b.label))
+  const links = list(c.links).filter(l => isObj(l) && isStr(l.id) && isStr(l.label) && isStr(l.url))
+  const groups = list(c.groups).filter(g => isObj(g) && isStr(g.title)), notes = list(c.notes).filter(isStr)
+  const helper = b => slot === 'setup' && groups.length > 0 && (b.name === 'open-manager' || b.name.startsWith('helper-')) // 完成後：常駐小程式那一格自己的按鈕
+  const picks = buttons.filter(b => slot !== 'setup' && b.kind === 'view'), plain = buttons.filter(b => !picks.includes(b) && !asks(b) && !helper(b))
+  return el('section', { class: 'card', 'data-k': 'card', 'data-slot': slot, 'data-state': c.state, 'data-step': c.step ?? '' },
+    el('h2', {}, isStr(c.title) ? c.title : TITLE, isStr(c.stateWord) && el('span', { class: `chip ${c.state}`, 'data-k': 'chip' }, c.stateWord)),
+    isStr(c.todo) && c.todo && el('p', { 'data-k': 'todo' }, el('span', { class: 'soft' }, '要做的事：'), c.todo),
+    isStr(c.say) && c.say && el('p', { 'data-k': 'say' }, el('span', { class: 'soft' }, '面板說：'), c.say),
+    rawBox(`card:${slot}`, c.raw),
+    rowsView(pairs(c.rows)),
+    isObj(c.copy) && isStr(c.copy.text) && c.copy.text && el('div', { class: 'link', 'data-k': 'copy' }, el('span', { class: 'soft' }, `${isStr(c.copy.label) ? c.copy.label : '這句話'}：`), el('code', {}, c.copy.text), copyBtn(c.copy.text, `card:${slot}`)),
+    groups.map((g, n) => el('div', { class: 'group', 'data-k': 'group' }, el('h3', {}, g.title), rowsView(pairs(g.rows)),
+      n === 0 && buttons.some(helper) && el('div', { class: 'acts' }, buttons.filter(helper).map(b => button(slot, b))))),
+    notes.length > 0 && el('div', { class: 'notes', 'data-k': 'notes' }, el('b', {}, '提醒'), el('ul', {}, notes.map(t => el('li', {}, t)))),
+    [...new Set(picks.map(kindOf))].map(k => el('div', { class: 'acts', 'data-k': 'picks' }, picks.filter(b => kindOf(b) === k).map(b => button(slot, b)))), // 同一種選擇排一列
+    buttons.filter(asks).map(b => el('div', { class: 'ask' }, el('label', { for: `in-${slot}-${b.name}` }, isStr(b.ask.label) ? b.ask.label : ''),
+      el('div', {}, Object.assign(field(slot, b), { id: `in-${slot}-${b.name}` }), button(slot, b)))),
+    plain.length > 0 && el('div', { class: 'acts' }, plain.map(b => button(slot, b))),
+    links.map(l => linkRow(slot, l)),
+    confirmBox(slot), jobBox(), resultBox(slot, c), pollLine(slot))
+}
+
+// ── 畫面：整頁 ──
+function navRow() {
+  const off = locked(), go = (view, label) => el('button', { type: 'button', disabled: off, 'data-key': `go:${view}`, on: () => open(view) }, label)
+  if (S.view === 'setup') return el('div', { class: 'acts', 'data-k': 'nav' }, go('removal', '移除…'))
+  return el('div', { class: 'acts', 'data-k': 'nav' }, S.view === 'status' && go('manager', '常駐小程式…'), go('setup', '回設定'))
+}
+function footer() {
+  const text = isStr(S.info?.paste) && S.info.paste ? S.info.paste : PASTE
+  return el('footer', { 'data-k': 'foot' }, el('p', {}, '面板一直過不去時，把這句貼給 Codex，由它在對話裡一步一步帶你做：'),
+    el('p', {}, el('code', {}, text), ' ', copyBtn(text, 'paste')), el('p', { class: 'soft small' }, `版本 ${isStr(S.info?.version) ? S.info.version : PAGE}`))
+}
+function page() {
+  const sc = S.screens[S.view] ?? S.screens.setup, flow = S.screens.setup?.flow
+  const head = el('header', {}, el('h1', {}, TITLE, flow === 'second' && el('span', { class: 'soft small' }, '（沿用這台已經設定好的）')),
+    el('div', { class: 'acts' }, S.checked > 0 && el('span', { class: 'soft small', 'data-k': 'checked', 'data-at': String(S.checked) }, `${hms(S.checked)} 檢查的`), // 這一頁最後一次收到畫面的時間：哪一格重讀都會更新
+      el('button', { type: 'button', disabled: !!S.busy, 'data-key': 'recheck', on: recheck }, S.busy === 'read' ? '檢查中…' : '重新檢查')))
+  const failed = S.fail && el('section', { class: 'card warn', 'data-k': 'warn' }, el('p', {}, `${S.fail.text}${ready ? '畫面上可能還是上一次的，按「重新檢查」看現況。' : '按「重新檢查」再連一次。'}`), rawBox('fail', S.fail.raw))
+  if (!sc) return [head, failed, !S.fail && el('p', { class: 'soft' }, S.busy ? '檢查中…（第一次可能要一下子）' : '按「重新檢查」看設定做到哪一步。'), footer()]
+  const t = S.info?.thread
+  return [head, failed,
+    S.info && t?.ok !== true && el('section', { class: 'card warn', 'data-k': 'warn' }, `這一頁現在只能看，按鈕不會做事：${isStr(t?.why) && t.why ? t.why : '沒有收到這個對話的代號'}。請關掉這一頁，從對話的「開新分頁」再打開一次。`),
+    ['setup', 'status'].includes(sc.slot) && envCard(), sc.slot === 'setup' && stepList(sc), cardView(sc), navRow(), footer()]
+}
+function draw() {
+  if (composing) { redraw = true; return } // 中文打到一半：等打完再重畫
+  const app = $('app'), a = document.activeElement, key = a?.dataset?.key
+  const caret = a?.tagName === 'INPUT' ? [a.selectionStart, a.selectionEnd] : null
+  used.clear()
+  app.replaceChildren(...page().flat(3).filter(Boolean))
+  app.setAttribute('aria-busy', S.busy || (S.job && !S.jobStop) ? 'true' : 'false')
+  for (const k of [...fields.keys()]) if (!used.has(k)) fields.delete(k)
+  if (!key) return
+  const again = [...app.querySelectorAll('[data-key]')].find(n => n.dataset.key === key) // 鍵盤的位置放回去
+  if (!again || again.disabled) return
+  again.focus({ preventScroll: true })
+  if (caret && again.tagName === 'INPUT') { try { again.setSelectionRange(caret[0], caret[1]) } catch {} }
+}
+
+// ── 讀 ──
+function put(sc, show) {
+  if (!isObj(sc) || !SLOTS.includes(sc.slot) || !isObj(sc.card)) return
+  S.screens[sc.slot] = sc
+  if (show) S.view = sc.slot
+  arm(sc)
+}
+/** 伺服器的回答：refused 就顯示原因；有畫面就換上去（同一格只留最新的）。 */
+function take(slot, r, show = true) {
+  if (isStr(r.refused)) return say(slot, { refused: r.refused })
+  let kept = false
+  if (r.view === 'setup' && isObj(r.env)) { S.info = r; kept = attach(r.job) === true } // 剛做完的工作有自己的畫面（移除、常駐小程式）：留在那一格，不跳回設定
+  else if (isObj(r.hooks) && S.info) S.info = { ...S.info, hooks: r.hooks }
+  if (isObj(r.screen)) S.checked = Date.now()
+  put(r.screen, show && !kept)
+  pin(r.screen?.slot) // 這次讀取順便報的結果：算在剛讀到的這張卡上
+}
+async function load(view, show = true, at = view) { // 「重新檢查」：什麼都不改
+  take(at, await tool('dcroom_read', view === 'setup' ? {} : { view }), show)
+}
+function recheck() {
+  if (S.busy) return
+  if (!ready) return start() // 一開始沒連上：先再連一次
+  S.pending = null; S.jobSince = S.job ? Date.now() : 0; S.jobStop = null; stopPoll() // 有工作在追：上限從現在重新算，不是歸零（歸零會被當成「等了很久」）
+  const view = S.screens[S.view] ? S.view : 'setup'
+  say(view, null) // 上一個動作的結果是舊卡的：重新檢查就收掉
+  // 工作做完了沒、環境那一格（Python、對話），只有設定那一格的讀取會說
+  run('read', async () => { await load(view); if (view !== 'setup' && (S.job || view === 'status')) await load('setup', false) })
+}
+function open(view) {
+  if (locked()) return
+  stopPoll(); say(view, null); say(S.view, null)
+  run(`go:${view}`, () => load(view, true, S.view))
+}
+
+// ── 按鈕 ──
+const live = (slot, b) => { const all = list(S.screens[slot]?.card?.buttons); return all.find(x => x?.id === b.id) ?? all.find(x => x?.name === b.name && x.label === b.label && x.kind === b.kind) }
+function press(slot, b) {
+  if (locked()) return
+  say(slot, null); renew = true // 使用者自己按的：自動檢查的上限重新算
+  if (b.kind !== 'do') { // 只看、只查：照伺服器帶好的呼叫
+    if (!isObj(b.call) || !READ_TOOLS.has(b.call.tool)) return
+    return run(`b:${b.id}`, async () => { const now = live(slot, b); if (now?.call) take(slot, await tool(now.call.tool, isObj(now.call.args) ? now.call.args : {})) })
+  }
+  const args = {}
+  if (asks(b)) {
+    const f = fields.get(`${slot}|${b.name}`), text = f ? f.value : ''
+    if (TOKEN_LIKE.test(text)) { f.value = ''; say(slot, { refused: TOKEN_TEXT }); return draw() }
+    if (text.trim() || b.ask.required) args[b.ask.field] = text.trim()
+  }
+  run(`b:${b.id}`, async () => { // 會改東西的：先問「會做什麼」，不做事
+    const now = live(slot, b)
+    if (!now) return
+    const p = await tool('dcroom_plan', { action: now.id, ...args }, WAIT.short)
+    if (isStr(p.refused)) return say(slot, { refused: p.refused })
+    if (!isStr(p.code) || !list(p.lines).some(isStr)) throw plain('面板的程式沒有說會做什麼，所以沒有做')
+    S.pending = { slot, code: p.code, label: isStr(p.label) ? p.label : b.label, lines: p.lines.filter(isStr), good: num(p.goodForSeconds, 0) }
+  })
+}
+function confirm() { // 使用者按了「確定」：這是唯一一道關卡
+  const p = S.pending
+  if (!p || S.busy) return
+  S.pending = null
+  run('do', async () => {
+    let r
+    try { r = await tool('dcroom_do', { code: p.code }) } catch (e) { // 沒收到回答：不重送，改看現況（做了的話，工作會在裡面）
+      say(p.slot, { failed: '沒有收到「確定」的回答。面板沒有重送，改成重新查現況。', raw: String(e?.message ?? e) })
+      return load('setup', S.view === 'setup')
+    }
+    if (isStr(r.refused)) return say(p.slot, { refused: r.refused })
+    if (!isObj(r.job)) throw plain('面板的程式沒有說這件事做得怎麼樣')
+    S.job = r.job; S.jobSince = Date.now(); S.jobStop = null
+    if (r.job.state === 'done') await finish(); else void follow()
+  })
+}
+function openLink(slot, l) {
+  run(`l:${l.id}`, async () => {
+    const all = list(S.screens[slot]?.card?.links), now = all.find(x => x?.id === l.id) ?? all.find(x => x?.which === l.which && x.url === l.url)
+    if (!now) return
+    const r = await tool('dcroom_open_url', { which: now.id }, WAIT.short)
+    S.opened[now.id] = isStr(r.refused) ? { bad: r.refused } : r.opened?.ok === false ? { bad: r.opened.why || '沒辦法打開，請把網址複製到瀏覽器。' } : { soft: r.opened?.why || '已經請 Windows 打開。' }
+  })
+}
+async function copy(text, key) {
+  let ok = false
+  try { await navigator.clipboard.writeText(text); ok = true } catch {
+    const t = el('textarea', { readonly: true }); t.value = text; document.body.append(t); t.select()
+    try { ok = document.execCommand('copy') } catch {}
+    t.remove()
+  }
+  S.copied = { key, ok }; draw()
+}
+
+// ── 工作：按了確定的事，用工作編號追到做完（有上限；這一頁沒在顯示就先不追）──
+function attach(job) { // 重新檢查時伺服器說的：這個對話正在跑、或跑完還沒交代的工作
+  if (!isObj(job) || !isStr(job.id)) { if (!S.following && S.job?.state !== 'done') S.job = null; return } // 做完、正等著交代的那一件不能在這裡丟掉
+  if (job.state === 'running') { S.job = job; if (!S.jobSince) S.jobSince = Date.now(); S.jobStop = null; void follow(); return }
+  S.job = null
+  if (seen.has(job.id)) return shown(job.id) // 這一頁顯示過了，伺服器還帶著它（上一次的「顯示過了」沒送到）：再說一次，不重畫
+  seen.add(job.id)
+  const res = isObj(job.result) ? job.result : { ok: null, say: '' }, slot = SLOTS.includes(res.screen?.slot) ? res.screen.slot : 'setup'
+  say(slot, { result: res, label: job.label })
+  if (slot !== 'setup') { put(res.screen, true); pin(slot) } // 設定那一格剛重讀過，比它新；其他格用它的
+  shown(job.id)
+  return slot !== 'setup'
+}
+/** 告訴伺服器：這個工作編號的結果已經放上畫面了。伺服器收到之前，每次重新檢查都會再帶著那個結果（分頁中途關掉也不會漏）。 */
+function shown(id) { tool('dcroom_job', { job: id, ack: true }, WAIT.short).catch(() => {}) }
+async function follow() {
+  if (S.following) return
+  S.following = true
+  let errors = 0
+  try {
+    while (S.job?.state === 'running') {
+      if (hidden()) { S.jobStop = 'hidden'; break }
+      if (Date.now() - S.jobSince > num(S.job.followMs, JOB_MAX)) { S.jobStop = 'time'; break }
+      const id = S.job.id, t0 = Date.now()
+      let r
+      try { r = await tool('dcroom_job', { job: id }, WAIT.short) } catch { if (++errors >= 3) { S.jobStop = 'error'; break } await pause(JOB_GAP); continue }
+      if (S.job?.id !== id) break
+      if (isStr(r.refused)) { // 伺服器不認得這件工作了（例如面板的程式重開過）：是「不知道有沒有做完」，不是「沒有做」
+        S.job = null; S.jobStop = null
+        say(S.view, { failed: '問不到這件事的進度，不知道有沒有做完。面板改成重新查現況。', raw: r.refused })
+        await serial(async () => { try { await load('setup', S.view === 'setup') } catch (e) { S.fail = failOf(e) } })
+        break
+      }
+      errors = 0
+      if (isObj(r.job)) S.job = r.job
+      draw()
+      if (S.job.state === 'running') await pause(Math.max(0, JOB_GAP - (Date.now() - t0)))
+    }
+  } finally { S.following = false }
+  if (S.job?.state === 'done') await serial(finish)
+  draw()
+}
+async function finish() {
+  const job = S.job
+  if (!job || job.state !== 'done') return
+  S.job = null; S.jobSince = 0; S.jobStop = null; seen.add(job.id)
+  const res = isObj(job.result) ? job.result : { ok: null, say: '' }, sc = res.screen
+  const slot = SLOTS.includes(sc?.slot) ? sc.slot : S.view
+  say(slot, { result: res, label: job.label })
+  const stale = sc?.slot === 'setup' && isStr(S.info?.now) && isStr(job.endedAt) && S.info.now > job.endedAt // 做完之後又重新檢查過：畫面上的比較新
+  if (!stale) put(sc, true)
+  if (!stale && isObj(res.hooks) && S.info) S.info = { ...S.info, hooks: res.hooks } // 這件事做完時查到的掛勾：最上面那一格跟著換（第 1 步做完才查得到），不另外再讀一次
+  shown(job.id)
+  if (job.name === 'get-python' || job.name === 'switch-python') { try { await load('setup') } catch (e) { S.fail = failOf(e) } } // Python 有沒有了、換成哪一份了：最上面環境那一格也要更新（這件事的結果和卡上的按鈕照留）
+  pin(slot)
+}
+
+// ── 自動檢查：照卡上交代的做，有上限；這一頁沒在顯示、有確認框、有工作在跑時都不查 ──
+function stopPoll() { if (poll) clearTimeout(poll.timer); poll = null }
+function arm(sc) {
+  const p = sc.card.poll
+  if (!isObj(p) || !READ_TOOLS.has(p.tool) || !isObj(p.args)) { if (poll?.slot === sc.slot) stopPoll(); return }
+  const key = `${sc.slot}|${p.tool}|${JSON.stringify(p.args)}`
+  if (!poll || poll.key !== key || renew) { // 同一件事的上限從第一次開始算，不因為每次回來一張新卡就重算
+    stopPoll()
+    const max = Math.min(num(p.maxMs, POLL_MAX), POLL_MAX)
+    poll = { slot: sc.slot, key, tool: p.tool, args: p.args, every: Math.min(60000, Math.max(2000, num(p.everyMs, 5000))), max, until: Date.now() + max, n: 0, stop: null, why: '', timer: null }
+  }
+  renew = false
+  if (hidden()) poll.stop = 'hidden'
+  else if (!poll.stop) plan()
+}
+function plan() { clearTimeout(poll.timer); poll.timer = setTimeout(tick, poll.every) }
+async function tick() {
+  const p = poll
+  if (!p || p.stop) return
+  if (hidden()) { p.stop = 'hidden'; return draw() }
+  if (Date.now() >= p.until || p.n >= POLL_TIMES) { p.stop = 'time'; return draw() }
+  if (locked() || S.view !== p.slot) return plan()
+  p.n++
+  await serial(async () => {
+    if (poll !== p || locked()) return
+    try {
+      const r = await tool(p.tool, p.args), was = S.screens[p.slot]?.card
+      if (isStr(r.refused)) { p.stop = 'refused'; p.why = r.refused; return }
+      take(p.slot, r, false)
+      const now = S.screens[p.slot]?.card
+      if (now?.title !== was?.title || now?.state !== was?.state || now?.step !== was?.step) say(p.slot, null) // 步驟或狀態變了：上一個動作的結果是舊的，收掉
+    } catch { p.stop = 'error' }
+  })
+  if (poll === p && !p.stop) plan()
+  draw()
+}
+document.addEventListener('visibilitychange', () => {
+  if (hidden()) { if (poll && !poll.stop) { clearTimeout(poll.timer); poll.stop = 'hidden' } return draw() }
+  if (poll?.stop === 'hidden') { poll.stop = null; void tick() }
+  if (S.job?.state === 'running' && !S.following) { S.jobStop = null; void follow() }
+  draw()
+})
+addEventListener('pagehide', stopPoll)
+
+/** 跟 Codex App 打招呼，成功就讀設定。沒連上時畫面照常有「重新檢查」（再連一次）和頁尾那句「貼給 Codex」。 */
+function start() {
+  if (S.busy) return
+  S.busy = 'read'; S.fail = null; draw()
+  ask('ui/initialize', { appInfo: { name: 'dcroom-setup', version: PAGE }, appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] }, protocolVersion: '2026-01-26' })
+    .then(r => { ready = true; dress(r?.hostContext); post({ method: 'ui/notifications/initialized', params: {} }); S.busy = null; run('read', () => load('setup')) },
+      e => { S.busy = null; S.fail = failOf(e, '連不上 Codex App：'); draw() })
+}
+start()
+</script>
+</body>
+</html>

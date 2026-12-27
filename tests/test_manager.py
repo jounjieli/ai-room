@@ -494,5 +494,27 @@ check("and the hashes of its own file and of the core file it loaded, its proces
       note.get("files") == {Path(mgr.__file__).name: sha(mgr.__file__), Path(a.__file__).name: sha(a.__file__)}
       and note.get("pid") == os.getpid() and note.get("side") == "claude"
       and isinstance(note.get("started"), (int, float)) and note["started"] >= before - 1)
+
+# --help says how the helper is run and starts nothing. It used to be taken for a plain start: the
+# helper started, or (config.json naming no side for it) a plain collector was started and stayed.
+import contextlib, io
+
+started, said = [], io.StringIO()
+saved = (mgr.hand_back, mgr.take_lock, mgr.session)
+mgr.hand_back = lambda: started.append("hand_back")
+mgr.take_lock = lambda: started.append("take_lock")
+mgr.session = lambda *a_, **k_: started.append("session")
+for words, name in ((["--help"], "--help"), (["--side", "claude", "-h"], "-h after --side")):
+    del started[:]
+    said.seek(0)
+    said.truncate()
+    try:
+        with contextlib.redirect_stdout(said):
+            code = mgr.main(words)
+    except BaseException as exc:  # noqa: BLE001  (a start that got as far as ending the process)
+        code = f"{type(exc).__name__}"
+    check(f"{name} prints how the helper is run and starts nothing (no lock, no collector, no connection)",
+          code == 0 and "--check" in said.getvalue() and "--side" in said.getvalue() and started == [])
+mgr.hand_back, mgr.take_lock, mgr.session = saved
 print("ALL OK" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)  # a failed check fails the run, also for a caller that reads only the exit code

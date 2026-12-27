@@ -288,7 +288,19 @@ function newEnough(version: string): boolean {
 // SHA-256, or a copy that failed its check, stops there: never a reason to run another Python.
 // While the integrity stop is set (THE STOP, below) the Python kept for the session is not trusted
 // (it may be an owner's Python kept before the stop) and no owner's Python is looked for: only the
-// room's own finished copy is used.
+// room's own finished copy is used, and the one python.txt names (THE NOTED PYTHON), asked afresh.
+//
+// THE NOTED PYTHON (build 93): a computer that was set up before with the owner's own Python
+// (python.txt, the one line the hooks read, names it: notedOwn) goes on with that one, before any
+// offer: the panel shows where setup stands as the hooks run it. Offering the download first there
+// hid the finished setup behind step 1, and pressing it moved the hooks alone (the shortcut, the
+// task and the running programs stayed on his: THE SWITCH). It is asked like any Python of his
+// (ownersPython: THE GATE, the present check, THE POINTER CHECK), under THE STOP too, afresh each
+// time: the stop keeps a refused download from becoming a reason to look for another Python, and
+// this one is not another (the hooks run it every turn, stop or no stop). Without it a refused
+// download during THE SWITCH left the finished setup shown as step 1 for the rest of the session.
+// One that does not pass is not used: the offer, saying which one cannot be used (pythonOffer's
+// `broken`), or under the stop the stop's own words.
 export async function findPython($: any): Promise<SetupPython | null> {
   const stop = await read($, fetchStop)
   const known = await read($, python)
@@ -298,6 +310,12 @@ export async function findPython($: any): Promise<SetupPython | null> {
   if (own) {
     await update($, python, () => own)
     return own
+  }
+  const noted = isWindows ? await notedOwn($) : null
+  const his = noted === null ? null : (await ownersPython($, isWindows, [noted])).found
+  if (his) {
+    await update($, python, () => his)
+    return his
   }
   if (stop) return null
   if (await canFetch($) && !(await fallbackAllowed($))) return null // the offer first
@@ -358,7 +376,9 @@ type Search = { found: SetupPython | null; store: boolean; refused: string[]; un
 // gives of itself passes the gate too and must be the same file; then THE POINTER CHECK, asked in
 // the same run (NOTED_PROBE: plugin_life.note_problem, python.txt can name it in a form both sides'
 // hooks read). Only then is it found, as the checked real path, never the name it was listed by.
-async function ownersPython($: any, isWindows: boolean): Promise<Search> {
+// The one python.txt names (notedOwn) is looked at first: the hooks run with it already. `only`:
+// these and no others (THE NOTED PYTHON asks that one alone, nothing is searched for).
+async function ownersPython($: any, isWindows: boolean, only?: string[]): Promise<Search> {
   const seen: Search = { found: null, store: false, refused: [], unsure: [], unfit: [] }
   const needs = (await readPin($))?.needs ?? []
   const lib = `${bare($.plugin.root)}${isWindows ? '\\' : '/'}lib`
@@ -371,7 +391,8 @@ async function ownersPython($: any, isWindows: boolean): Promise<Search> {
   }
   const project = await projectPlaces($)
   const tried: string[] = []
-  for (const exe of [...await registered($), ...await managed($), ...await onPath($)]) {
+  const noted = only ? null : await notedOwn($)
+  for (const exe of only ?? [...(noted === null ? [] : [noted]), ...await registered($), ...await managed($), ...await onPath($)]) {
     const real = await gate($, exe, project, seen)
     if (!real || tried.some(t => samePlace(t, real))) continue
     tried.push(real)
@@ -390,6 +411,26 @@ async function ownersPython($: any, isWindows: boolean): Promise<Search> {
 
 function isStore(path: string): boolean {
   return segments(path).some(s => sameName(s, 'WindowsApps') || /^PythonSoftwareFoundation\.Python/i.test(s))
+}
+
+// The Python this computer was set up with before, when it is the owner's own: python.txt's first
+// line (hook.cmd reads no other) as a full path on a local drive that is no copy of the room's own.
+// null: no python.txt, a line inside the shared folder (python\<tag>\python.exe), or a path into
+// the room's python folder, short 8.3 names read as long ones (those are bundledPython's). Read
+// only: nothing is run here, and nothing but this line is looked at (no registry, no PATH).
+async function notedOwn($: any): Promise<string | null> {
+  const room = await roomDir($)
+  if (!room) return null
+  let line = ''
+  try {
+    line = String(await $.fs.read(`${room}\\python.txt`)).split(/\r?\n/)[0]!.trim()
+  } catch {
+    return null
+  }
+  if (!isLocal(line) || below(line, `${room}\\python`) !== null) return null
+  if (!line.includes('~')) return line
+  const long = await longPath($, line) // an 8.3 short name may hide the room's python folder
+  return long !== null && below(long, `${room}\\python`) !== null ? null : line
 }
 
 // The session's project folder, as named and where it really lands; empty when not a local folder.
@@ -551,8 +592,12 @@ const FETCH_FAILED: Record<string, string> = {
   unconfirmed: '沒能確認新下載的 Python 裝好了：查不到它的完成記錄、看不出它在磁碟上的實際位置，或它沒有好好回答',
 }
 
-function pythonOffer(pin: Pin, gone = false): SetupAnswer {
+// broken: the Python this computer was set up with (python.txt's, the owner's own) is there but did
+// not pass now, so it runs nothing here; the download is the way on, and it says what follows it.
+function pythonOffer(pin: Pin, gone = false, broken: string | null = null): SetupAnswer {
   const what = gone ? '討論室用的 Python 不見了，訊息不會叫醒對話。按「修好」重新下載：'
+    : broken !== null ? `這台原本用的 Python（${broken}）現在不能用，或不能用它跑設定。要下載一份討論室自己的 Python 嗎？` +
+      '下載好之後，Claude 和 Codex 兩邊的掛勾都會改用新的這一份。'
     : '討論室在每台電腦都用一份自己的 Python，這台還沒有。要幫你下載嗎？'
   return {
     step: 1, state: 'todo',
@@ -967,8 +1012,11 @@ async function runTool($: any, argv: string[], init: Record<string, unknown>): P
 // 'ok', 'net' (neither could fetch it) or 'lost' (the folder was gone or not this try's before a
 // tool ran: nothing was written there). Neither tool makes a folder: they write into the try's own.
 async function download($: any, sys32: string, pin: Pin, at: Fetch): Promise<'ok' | 'net' | 'lost'> {
-  const curl = [`${sys32}\\curl.exe`, '--fail', '--location', '--proto', '=https', '--proto-redir', '=https',
-    '--tlsv1.2', '--ssl-revoke-best-effort', '--retry', '3', '--retry-delay', '2', '--connect-timeout', '20',
+  // -q first: the owner's own curl settings (.curlrc, _curlrc: a proxy, an output place, no certificate
+  // check) are not read. --retry-max-time: the retries end inside FETCH_MS, as in the Codex panel.
+  const curl = [`${sys32}\\curl.exe`, '-q', '--fail', '--location', '--proto', '=https', '--proto-redir', '=https',
+    '--tlsv1.2', '--ssl-revoke-best-effort', '--retry', '3', '--retry-delay', '2', '--retry-max-time', '270',
+    '--connect-timeout', '20',
     '--max-time', '280', '--max-filesize', String(pin.max_bytes), '--silent', '--show-error',
     '--output', at.arg(at.zip), pin.url]
   if (!(await stillOurs($, at))) return 'lost'
@@ -1221,7 +1269,7 @@ async function noPython($: any): Promise<SetupAnswer> {
   if (pin && stop) return fetchFailed(pin, stop) // THE STOP holds for every entry, 「重新檢查」 too
   const gone = await pythonMissing($)
   await update($, pythonGone, () => gone)
-  return pin ? pythonOffer(pin, gone) : said('stuck', NO_PYTHON, { python: null })
+  return pin ? pythonOffer(pin, gone, gone ? null : await notedOwn($)) : said('stuck', NO_PYTHON, { python: null })
 }
 
 const LOST_ACTION = '這一步可能已經做完了，所以沒有再跑一次；下面是重新查到的現況：'
@@ -1300,8 +1348,8 @@ async function runsManager($: any): Promise<boolean> {
 
 // Every step command goes through here, so the manager choice reaches each one that needs it. The
 // kept Python is checked in runSetup (THE ENTRY), as for every run.
-async function runStep($: any, args: readonly string[]): Promise<SetupAnswer> {
-  return runSetup($, withManager(args, await runsManager($)))
+async function runStep($: any, args: readonly string[], timeoutMs = RUN_MS): Promise<SetupAnswer> {
+  return runSetup($, withManager(args, await runsManager($)), timeoutMs)
 }
 
 async function askStatus($: any): Promise<SetupAnswer> {
@@ -1352,10 +1400,10 @@ export async function recheck($: any): Promise<void> {
 
 // Runs one step command; when its step is done, walks on to the next one (not past an answer that
 // is only a result to read, `stay`: what 「從 config.json 拿掉」 did).
-async function runThenWalk($: any, args: readonly string[]): Promise<void> {
+async function runThenWalk($: any, args: readonly string[], timeoutMs = RUN_MS): Promise<void> {
   let isDone = false
   await whileBusy($, async () => {
-    const got = await runStep($, args)
+    const got = await runStep($, args, timeoutMs)
     isDone = got.state === 'done' && got.facts.stay !== true
     return got
   })
@@ -1382,7 +1430,10 @@ async function pressAction($: any, id: string): Promise<void> {
   if (!action) return
   if (id === 'join-room') return join($, shown as SetupAnswer, action)
   if (id === 'get-python') return fetchPython($) // do begin's kept Python is asked again in runStep
-  await runThenWalk($, action.args)
+  if (id === 'switch-go') return switchPython($)
+  if (id === 'switch-cancel') return refresh($)
+  // THE SWITCH of Python (do repoint): both sides, one after the other, each waited for to end and to come up again
+  await runThenWalk($, action.args, id === 'repoint' ? HELPER_MS : RUN_MS)
 }
 
 // The answer is the panel's own offer of the room's Python (there is none to run setup with).
@@ -1400,6 +1451,121 @@ async function fetchPython($: any): Promise<void> {
       if (got.facts.private && (got.facts.private as any).ok === true) await askStatus($)
       await lookForGone($) // 修好: the band goes once python.txt names a Python that is there
       return got
+    })
+  } finally {
+    await update($, fetching, () => false)
+  }
+}
+
+// THE SWITCH's button (build 93), as the Codex panel has it. Once setup is finished and python.txt
+// names the owner's own Python (status's python_own), the finished card says so and offers
+// 「改用討論室自己的 Python」. It asks first (askSwitch: what it will do, 「確定」 and 「取消」; nothing
+// runs for the asking), then (switchPython):
+//   1. a finished copy of the room's own already here (bundledPython: its marker, answering as
+//      itself) is handed to private-python as it is; with none, one is downloaded and finished like
+//      any (getPrivatePython). private-python, under the install lock, chooses the copy both sides
+//      use and points python.txt at it.
+//   2. python.txt is read back (notedCopy): only when its line names a finished copy of the room's
+//      own that answers as itself now are the other places moved. Held open (note_busy), not
+//      switched, the download failed, an answer lost: nothing else is touched, and it says so.
+//   3. `do repoint` moves both sides' shortcuts, the task and the running programs (THE SWITCH in
+//      plugin_setup.py); its answer, every place by itself, stays on the card.
+const SWITCH_LABEL = '改用討論室自己的 Python'
+const SWITCH_UNTOUCHED = '開機捷徑、排程和收件程式都沒有動'
+const ownNote = (path: string) => `討論室現在用的是這台原本的 Python（${path}）。那一份被更新、搬走或移除時，掛勾和收件程式會跟著不能用。` +
+  `按「${SWITCH_LABEL}」，掛勾、開機捷徑、排程和兩邊的收件程式會一起換過去；你原本的 Python 不會被動到。`
+const switchLines = (pin: Pin, room: string) => [
+  `這台已經有下載好、檢查過的討論室 Python 就直接用；沒有才從 python.org 下載 Python ${pin.version}（約 ${pin.size}），放進 ${room}\\python`,
+  '不用管理員權限，不動你自己裝的 Python',
+  '掛勾改用這一份（只改 python.txt 這一個檔；Claude 和 Codex 兩邊的掛勾都讀它）',
+  '設定自己放的開機捷徑和自動重新啟動的排程，改指到這一份；你改過、關掉或刪掉的不會動，也不會新建',
+  '正在跑、還在用原本那一份 Python 的收件程式會重新啟動一次（Claude 和 Codex 兩邊，一邊起來了才換下一邊），每一邊中間大約十幾秒收不到訊息',
+  '哪一處沒換成會逐項列出來，可以再按一次',
+]
+const SWITCH_BUSY = `討論室自己的 Python 已經準備好了，但 python.txt 正在被使用，掛勾還沒換過去；${SWITCH_UNTOUCHED}。等一下再按一次「${SWITCH_LABEL}」。`
+const SWITCH_UNREAD = `討論室自己的 Python 準備好了，但讀回 python.txt，掛勾還不是用它；${SWITCH_UNTOUCHED}。再按一次「${SWITCH_LABEL}」。` +
+  '還是一樣的話，可能是另一邊的外掛版本太舊、讀不懂新的寫法：先把那一邊更新，再按。'
+const SWITCH_LOST = `討論室自己的 Python 收尾時沒有回答，或沒能確認它裝好了：不知道掛勾換過去了沒有，所以沒有再跑一次；${SWITCH_UNTOUCHED}。按「重新檢查」看現況：` +
+  '掛勾已經換了的話，卡上會列出還沒跟著換的地方和「把這幾處也換過去」。'
+
+// The owner's own Python the finished setup runs on, as status says it (python_own.path); else null.
+function ownOf(shown: SetupAnswer | null): string | null {
+  const own = shown?.facts.python_own
+  return isObject(own) && typeof own.path === 'string' && own.path ? own.path.slice(0, 300) : null
+}
+
+// One of the switch's own answers: the card keeps the finished setup's look around it.
+function switchSaid(state: SetupAnswer['state'], say: string, action: SetupAction | null = null, more: Record<string, unknown> = {}): SetupAnswer {
+  return { step: null, state, say, facts: { ...more, stay: true, switch: true }, action }
+}
+
+const SWITCH_AGAIN: SetupAction = { id: 'switch-go', label: '再試一次', args: [] }
+
+async function askSwitch($: any): Promise<void> {
+  await whileBusy($, async () => {
+    const [pin, room] = [await readPin($), await roomDir($)]
+    if (!pin || !room || ownOf(await read($, answer)) === null) return null // nothing to offer: the card as it was
+    return switchSaid('todo', `按「確定」會做這些事：${switchLines(pin, room).map((l, i) => `（${i + 1}）${l}`).join('；')}。`,
+      { id: 'switch-go', label: '確定', args: [] }, { also: { id: 'switch-cancel', label: '取消', args: [] } })
+  })
+}
+
+// python.txt's line names a finished copy of the room's own that answers as itself now.
+async function notedCopy($: any, room: string, pin: Pin): Promise<boolean> {
+  let line = ''
+  try {
+    line = String(await $.fs.read(`${room}\\python.txt`)).split(/\r?\n/)[0]!.trim()
+  } catch {
+    return false
+  }
+  const tag = await tagNamed($, room, line)
+  return tag !== null && (await ownCopy($, room, tag, pin)) !== null
+}
+
+// Why the room's own Python was not put in place, in the download's or the finish's own words.
+function switchWhy(got: SetupAnswer): string {
+  const [done, fell]: any[] = [got.facts.private, got.facts.fallback]
+  const why = isObject(fell) && typeof fell.why === 'string' ? fell.why : isObject(done) && typeof done.failed === 'string' ? done.failed : null
+  const stop = why !== null && STOP_WHY.has(why) ? '；檔案可能在網路上被換過，換個網路（例如手機熱點）再試' : ''
+  const head = /^下載 Python 沒有成功：([^。]+)。/.exec(got.say) // fetchFailed's own first sentence: this attempt's words
+  if (head) return head[1]! + stop
+  if (why !== null && FETCH_FAILED[why]) return FETCH_FAILED[why] + stop
+  return got.say.trim().replace(/按「再試一次」。$/, '').replace(/[。，]+$/, '')
+}
+
+// The finish may have switched python.txt and its answer did not say so for certain: lost (no
+// answer, here or in getPrivatePython's lostFinish) or one short of a confirmed finish.
+function switchUnsure(got: SetupAnswer): boolean {
+  const done = got.facts.private
+  return got.facts.lost === true || Array.isArray(got.facts.lost_action) ||
+    (isObject(done) && done.failed === 'unconfirmed') || got.say.includes(FETCH_FAILED.finish!)
+}
+
+async function switchPython($: any): Promise<void> {
+  await update($, fetching, () => true)
+  try {
+    await whileBusy($, async () => {
+      const [pin, room] = [await readPin($), await roomDir($)]
+      if (!pin || !room) return switchSaid('stuck', `沒有換成討論室自己的 Python：${NO_PYTHON}`)
+      const have = await bundledPython($)
+      const tag = have ? /^([^\\]+)\\python\.exe$/i.exec(below(have.path, `${room}\\python`) ?? '')?.[1] : undefined
+      const got = have && tag ? await runWith($, have, ['private-python', '--tag', tag, '--side', SIDE], RUN_MS) : await getPrivatePython($)
+      await lookForGone($)
+      const done = isObject(got.facts.private) ? got.facts.private : null
+      if (done?.why === 'note_busy') return switchSaid('waiting', SWITCH_BUSY, SWITCH_AGAIN)
+      // An answer that was lost may have switched python.txt before it went: nothing is said of the
+      // hooks, nothing is run again, and 「重新檢查」 shows what is true now (status lists what is left).
+      if (switchUnsure(got)) return switchSaid('stuck', SWITCH_LOST)
+      if (done?.ok !== true) {
+        // python.txt read back: still the owner's own, so the hooks did not move either
+        const rest = (await notedOwn($)) !== null ? `掛勾、${SWITCH_UNTOUCHED}` : `${SWITCH_UNTOUCHED}；掛勾現在用哪一份，按「重新檢查」看`
+        return switchSaid('stuck', `沒有換成討論室自己的 Python：${switchWhy(got)}。${rest}。`, SWITCH_AGAIN)
+      }
+      if (!(await notedCopy($, room, pin))) return switchSaid('stuck', SWITCH_UNREAD, SWITCH_AGAIN)
+      await update($, python, () => null) // found afresh: the copy python.txt names now
+      await update($, fetching, () => false) // the download is over: what follows is setup's own step
+      const moved = await runStep($, ['do', 'repoint', '--side', SIDE], HELPER_MS) // a result to read: it stays on the card
+      return { ...moved, say: `掛勾已經改用討論室自己的 Python。${moved.say}`, facts: { ...moved.facts, switch: true } }
     })
   } finally {
     await update($, fetching, () => false)
@@ -2122,7 +2288,8 @@ export const register: Register = on => {
       return extraView($, $.ui.resolve(e), kind, await read($, extra), busy)
     }
     const step = shownStep(shown, await read($, botMade), way)
-    const isAllDone = (await read($, finished)) === 'yes' && shown?.step === null && shown.state === 'done'
+    const isFinished = (await read($, finished)) === 'yes'
+    const isAllDone = isFinished && shown?.step === null && shown.state === 'done'
     const current = step ?? (await read($, standing)) ?? 1
     const facts = shown?.facts ?? {}
     const action = step === 3 ? null : shown?.action
@@ -2131,14 +2298,18 @@ export const register: Register = on => {
     const managerOn = asksManager ? ((await read($, manager)) ?? managerSaid(shown)) : false
     const doing = offersPython(shown) ? PYTHON_TO_DO : toDo(way, step)
     const tidySetup = isAllDone && !busy ? tidyOf(shown) : null
+    // THE SWITCH's button: the finished setup runs on the owner's own Python, and a download can be had here
+    const ownPython = isAllDone && shown?.facts.switch !== true ? ownOf(shown) : null
+    const canSwitch = ownPython !== null && !busy && (await canFetch($))
+    const switching = isFinished && shown?.facts.switch === true // its own answers: asked, held, failed
     return (
       <Box flexDirection="column" gap={1}>
         <Box flexDirection="column">
           <Text bold>{way === 'second' ? `${TITLE}（這台已經設定過，這一邊只要三步）` : TITLE}</Text>
-          {stepList(way, current, isAllDone).map(line => <Text>{line}</Text>)}
+          {stepList(way, current, isAllDone || switching).map(line => <Text>{line}</Text>)}
         </Box>
         <Box flexDirection="column" borderStyle="round" paddingX={1}>
-          <Text bold>{isAllDone ? '設定完成' : cardTitle(way, step)}</Text>
+          <Text bold>{isAllDone ? '設定完成' : switching ? SWITCH_LABEL : cardTitle(way, step)}</Text>
           {doing && !isAllDone && <Text>{`要做的事：${doing}`}</Text>}
           {step === 2 && !busy && (
             <Input key="guild-link" label="伺服器連結：" placeholder="https://discord.com/channels/…" submitLabel="送出"
@@ -2168,8 +2339,10 @@ export const register: Register = on => {
             {asksManager && !busy && (
               <Button key="manager" label={managerOn ? '改成不兼跑' : '改成兼跑'} onPress={() => chooseManager($, !managerOn)} />
             )}
+            {canSwitch && <Button key="switch-python" label={SWITCH_LABEL} onPress={() => askSwitch($)} />}
             <Button key="recheck" label="重新檢查" onPress={() => recheck($)} />
           </Box>
+          {ownPython !== null && !busy && <Text>{ownNote(ownPython)}</Text>}
           {busy && <Text>{(await read($, fetching)) ? FETCHING : '正在檢查…'}</Text>}
           {shown && !busy && <Text>{`狀態：${STATE_WORDS[shown.state]}`}</Text>}
           {shown && !busy && <Text>{`面板說：${shown.say}`}</Text>}

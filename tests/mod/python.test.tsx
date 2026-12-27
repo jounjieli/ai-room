@@ -49,6 +49,8 @@ type World = {
   refuse?: (exe: string) => boolean // Windows will not start this python.exe (AppLocker): its probes' start rejects
   start?: (exe: string, argv: string[]) => Start | undefined // how this Python's start goes (default: it runs)
   record?: (record: any) => string | undefined // the finish's choice record as written (undefined: not written)
+  status?: (exe: string) => unknown // what status answers when run by exe (default: step 1 to do)
+  repoint?: unknown // what `do repoint` answers (default: REPOINTED)
 }
 
 // How a Python's start goes when a test says so. At the start call itself: refused (the system will
@@ -83,6 +85,8 @@ function ok(stdout: string, exitCode = 0) {
 
 const said = (step: number | null, state: string, say: string, facts: Record<string, unknown> = {}, action: unknown = null) =>
   ({ step, state, say, facts, action })
+const REPOINTED = said(null, 'done', 'Claude 的開機捷徑：換好了；自動重新啟動的排程：換好了；Claude 的收件程式：重新啟動好了，用新的這一份。',
+  { stay: true, rows: [['Claude 的開機捷徑', '換好了'], ['自動重新啟動的排程', '換好了'], ['Claude 的收件程式', '重新啟動好了，用新的這一份']] })
 const STEP1 = said(1, 'todo', '找到 Python 3.14.10。按「開始設定」。', { python: { version: '3.14.10', private: true } },
   { id: 'begin', label: '開始設定', args: ['do', 'begin', '--side', 'claude'] })
 
@@ -194,9 +198,10 @@ function engine(on: any, more: Partial<World> = {}): World {
       return ok(JSON.stringify(shown) + '\n')
     }
     if (args[0] === 'status') {
-      return ok(JSON.stringify(said(1, 'todo', '做到第 1 步。', { finished: false, step: 1, checks: [], token_files: [] },
+      return ok(JSON.stringify(w.status?.(exe) ?? said(1, 'todo', '做到第 1 步。', { finished: false, step: 1, checks: [], token_files: [] },
         w.begin ? STEP1.action : null)) + '\n')
     }
+    if (args.join(' ') === 'do repoint --side claude') return ok(JSON.stringify(w.repoint ?? REPOINTED) + '\n')
     if (args[0] === 'removal') return ok(JSON.stringify(said(null, 'todo', '要移除：只刪這邊（Claude）。', { confirmed: false })) + '\n')
     if (args.join(' ') === 'check --step 1 --side claude') return ok(JSON.stringify(w.step1?.(exe) ?? STEP1) + '\n')
     return ok('', 2)
@@ -392,7 +397,8 @@ test('the download: curl, certutil, tar and a try, each by its full path; then t
   expect(tag).toBeDefined() // below the home folder, from there: plain letters whatever the user name
   expect(curl!.cwd).toBe(HOME)
   expect(curl!.argv.slice(-1)).toEqual([PIN.url])
-  for (const flag of ['--fail', '--proto', '=https', '--tlsv1.2', '--max-filesize']) expect(curl!.argv).toContain(flag)
+  for (const flag of ['--fail', '--proto', '=https', '--tlsv1.2', '--max-filesize', '--retry-max-time']) expect(curl!.argv).toContain(flag)
+  expect(curl!.argv[1]).toBe('-q') // first: the owner's own curl settings are not read
   expect(curl!.argv).not.toContain('--create-dirs') // it writes into the try's own folder, made before
   expect(w.writes).toEqual([{ path: `${ROOM}\\python\\${tag}\\.ai-room-fetch`, text: w.writes[0]!.text, ifVersion: 0 }])
   expect(tool(w, 'certutil.exe')[0]!.argv).toEqual([`${SYS}\\certutil.exe`, '-hashfile', zip, 'SHA256'])
@@ -1676,4 +1682,224 @@ test('B3F5: the finish\'s answer lost after its choice record was written: one r
   expect(await sayOf(pane)).toContain('沒有再跑一次')
   await stopHolds(w, pane, mark)
   expect(adopts(w).length).toBe(1)
+})
+
+// ---------------------------------------------------------------- THE NOTED PYTHON and THE SWITCH's button (build 93)
+
+// A computer set up before with the owner's own Python: python.txt names it, setup is finished.
+const DONE_OWN = said(null, 'done', 'DC 平台設定好了。', { finished: true, step: null, checks: [], token_files: [], flow: 'first',
+  python_own: { path: MINE, pin: '3.14.10' } })
+const DONE_OURS = said(null, 'done', 'DC 平台設定好了。', { finished: true, step: null, checks: [], token_files: [], flow: 'first' })
+const NOTE = `${ROOM}\\python.txt`
+const searched = (w: World) => w.runs.filter(r => r.argv[0] === `${SYS}\\where.exe` || String(r.argv[4]).includes('PSChildName'))
+const repoints = (w: World) => setupRuns(w).filter(r => r.argv.slice(4).join(' ') === 'do repoint --side claude')
+
+// The world of such a computer; `switched`: private-python points python.txt at the copy it chose, as setup does.
+function ownWorld(on: any, more: Partial<World> = {}, switched = true): World {
+  const w: World = engine(on, { exes: { [MINE]: MINE },
+    answer: (exe: string) => ({ path: exe, version: exe === MINE ? '3.12.1' : '3.14.10' }),
+    // python.txt names his until it is switched; then the room's own copy answers, and nothing is left on his
+    status: () => (String(w.files[NOTE]).startsWith(`${ROOM}\\`) ? DONE_OURS : DONE_OWN),
+    finish: (answer: any, tag: string) => {
+      const used = answer?.facts?.private?.used
+      if (switched && answer?.facts?.private?.ok === true) w.files[NOTE] = `${ROOM}\\python\\${used ?? tag}\\python.exe`
+      return answer
+    }, ...more })
+  w.files[NOTE] = `${MINE}\r\n`
+  return w
+}
+
+async function openOwn($: any, on: any, more: Partial<World> = {}, switched = true) {
+  mock.clock(on)
+  const w = ownWorld(on, more, switched)
+  await open($)
+  const pane = await $.ui.mount(PANE)
+  return { w, pane }
+}
+
+test('set up before with the owner\'s own Python: the panel goes on with the one python.txt names, no download is offered, nothing is searched for', async ($, on) => {
+  const { w, pane } = await openOwn($, on)
+  expect(await pane.find({ type: 'Button', key: 'act-get-python' })).toBeUndefined()
+  expect(setupRuns(w).length).toBeGreaterThan(0)
+  expect(setupRuns(w).every(r => r.argv[0] === MINE && r.argv[4] === 'status')).toBe(true) // his, as python.txt names it; read-only
+  expect(searched(w)).toEqual([]) // only python.txt's line: no registry, no PATH
+  expect(tool(w, 'curl.exe')).toEqual([])
+  const shown = await texts(pane)
+  expect(shown).toContain('設定完成')
+  expect(shown.some((t: string) => t.includes(`討論室現在用的是這台原本的 Python（${MINE}）`) && t.includes('你原本的 Python 不會被動到'))).toBe(true)
+  expect((await pane.find({ type: 'Button', key: 'switch-python' }))?.props.label).toBe('改用討論室自己的 Python')
+  expect(w.files[NOTE]).toBe(`${MINE}\r\n`) // not a letter of it changed
+})
+
+for (const [what, more, said] of [
+  ['is too old', { answer: (exe: string) => ({ path: exe, version: '3.8.10' }) }, `這台原本用的 Python（${MINE}）現在不能用`],
+  ['answers as another file', { answer: () => ({ path: 'C:\\Other\\python.exe', version: '3.12.1' }), exes: { [MINE]: MINE, 'C:\\Other\\python.exe': 'C:\\Other\\python.exe' } },
+    `這台原本用的 Python（${MINE}）現在不能用`],
+  ['is inside this session\'s project folder', { project: 'C:\\Python312' }, `這台原本用的 Python（${MINE}）現在不能用`],
+] as const) {
+  test(`python.txt's Python ${what}: it runs no setup, and the offer says which one cannot be used`, async ($, on) => {
+    const { w, pane } = await openOwn($, on, more as Partial<World>)
+    expect(setupRuns(w)).toEqual([])
+    expect(searched(w)).toEqual([]) // no other Python of his is looked for: the offer first, as on any computer
+    expect((await pane.find({ type: 'Button', key: 'act-get-python' }))?.props.label).toBe('下載 Python（12.0 MB）')
+    const say = await sayOf(pane)
+    expect(say).toContain(said)
+    expect(say).toContain('Claude 和 Codex 兩邊的掛勾都會改用新的這一份')
+    expect(await pane.find({ type: 'Button', key: 'switch-python' })).toBeUndefined()
+  })
+}
+
+test('python.txt naming a copy of the room\'s own by its full path is not taken for the owner\'s: the copy is asked as a copy', async ($, on) => {
+  mock.clock(on)
+  const w = engine(on)
+  w.files[NOTE] = `${ROOM}\\python\\${OTHER}\\python.exe`
+  await open($)
+  const pane = await $.ui.mount(PANE)
+  expect(owners(w)).toEqual([]) // no Python outside the room ran; the copy has no marker, so it is not used either
+  expect((await pane.find({ type: 'Button', key: 'act-get-python' }))?.props.label).toBe('下載 Python（12.0 MB）')
+  expect(await sayOf(pane)).not.toContain('這台原本用的 Python')
+})
+
+test('the switch asks first: nothing is downloaded or run for the asking, and 「取消」 puts the card back', async ($, on) => {
+  const { w, pane } = await openOwn($, on)
+  const before = w.runs.length
+  await pane.press({ key: 'switch-python' })
+  expect(w.runs.slice(before).filter(r => r.argv[0] === `${SYS}\\curl.exe` || r.argv[3]?.endsWith('plugin_setup.py'))).toEqual([])
+  const say = await sayOf(pane)
+  for (const part of ['按「確定」會做這些事', 'python.org 下載 Python 3.14.10（約 12.0 MB）', `${ROOM}\\python`, '只改 python.txt 這一個檔',
+    '你改過、關掉或刪掉的不會動', '收件程式會重新啟動一次', '哪一處沒換成會逐項列出來']) expect(say).toContain(part)
+  expect((await pane.find({ type: 'Button', key: 'act-switch-go' }))?.props.label).toBe('確定')
+  expect((await pane.find({ type: 'Button', key: 'act-switch-cancel' }))?.props.label).toBe('取消')
+  expect(await texts(pane)).toContain('改用討論室自己的 Python') // the card's title; the step list stays all done
+  await pane.press({ key: 'act-switch-cancel' })
+  expect(await sayOf(pane)).toBe('面板說：DC 平台設定好了。')
+  expect(tool(w, 'curl.exe')).toEqual([])
+  expect(adopts(w)).toEqual([])
+  expect(repoints(w)).toEqual([])
+  expect(w.files[NOTE]).toBe(`${MINE}\r\n`)
+})
+
+async function switchNow($: any, on: any, more: Partial<World> = {}, switched = true) {
+  const { w, pane } = await openOwn($, on, more, switched)
+  await pane.press({ key: 'switch-python' })
+  await pane.press({ key: 'act-switch-go' })
+  return { w, pane }
+}
+
+test('the switch: downloaded and finished like any, python.txt read back, then the other places moved by the new Python; its answer stays', async ($, on) => {
+  const { w, pane } = await switchNow($, on)
+  const copy = claims(w).map(c => folderOf(c.path))[0]!
+  expect(tool(w, 'curl.exe').length).toBe(1)
+  expect(adopts(w).map(r => r.argv[0])).toEqual([`${copy}\\python.exe`])
+  expect(w.files[NOTE]).toBe(`${copy}\\python.exe`)
+  expect(repoints(w).map(r => r.argv[0])).toEqual([`${copy}\\python.exe`]) // once, and not by his Python
+  const order = w.runs.map(r => (r.argv[0] === `${SYS}\\curl.exe` ? 'curl' : r.argv[4] === 'private-python' ? 'finish' : r.argv.slice(4, 6).join(' ') === 'do repoint' ? 'repoint' : ''))
+    .filter(Boolean)
+  expect(order).toEqual(['curl', 'finish', 'repoint'])
+  const say = await sayOf(pane)
+  expect(say).toContain('掛勾已經改用討論室自己的 Python。Claude 的開機捷徑：換好了')
+  expect(say).toContain('Claude 的收件程式：重新啟動好了，用新的這一份')
+  expect(await pane.find({ type: 'Button', key: 'switch-python' })).toBeUndefined() // nothing left to offer
+  await pane.press({ key: 'recheck' })
+  expect(await sayOf(pane)).toBe('面板說：DC 平台設定好了。')
+  expect(await pane.find({ type: 'Button', key: 'switch-python' })).toBeUndefined()
+  expect((await texts(pane)).some((t: string) => t.includes('這台原本的 Python'))).toBe(false)
+})
+
+test('the switch with a finished copy already here: no download, that copy handed to private-python as it is', async ($, on) => {
+  mock.clock(on)
+  const w = ownWorld(on)
+  w.files[`${ROOM}\\python\\${OTHER}\\.ai-room-python.json`] = markOf(OTHER)
+  w.dirs[`${ROOM}\\python`] = [OTHER]
+  await open($)
+  const pane = await $.ui.mount(PANE)
+  await pane.press({ key: 'switch-python' })
+  await pane.press({ key: 'act-switch-go' })
+  const exe = `${ROOM}\\python\\${OTHER}\\python.exe`
+  expect(tool(w, 'curl.exe')).toEqual([])
+  expect(adopts(w).map(r => [r.argv[0], ...r.argv.slice(4)])).toEqual([[exe, 'private-python', '--tag', OTHER, '--side', 'claude']])
+  expect(w.files[NOTE]).toBe(exe)
+  expect(repoints(w).map(r => r.argv[0])).toEqual([exe])
+  expect(await sayOf(pane)).toContain('掛勾已經改用討論室自己的 Python。')
+})
+
+test('the switch, python.txt held open: the copy is ready, nothing else is moved, and it says to press again', async ($, on) => {
+  const { w, pane } = await switchNow($, on, { adopt: { ok: false, why: 'note_busy', tag: '', used: null } })
+  expect(adopts(w).length).toBe(1)
+  expect(repoints(w)).toEqual([])
+  expect(w.files[NOTE]).toBe(`${MINE}\r\n`)
+  const say = await sayOf(pane)
+  expect(say).toContain('python.txt 正在被使用，掛勾還沒換過去；開機捷徑、排程和收件程式都沒有動')
+  expect((await pane.find({ type: 'Button', key: 'act-switch-go' }))?.props.label).toBe('再試一次')
+  expect(await texts(pane)).toContain('狀態：等一下') // not 做好了
+})
+
+test('the switch, no connection: nothing is moved, and python.txt read back says the hooks did not move either', async ($, on) => {
+  const { w, pane } = await switchNow($, on, { fail: new Set(['curl', 'powershell']) })
+  expect(adopts(w)).toEqual([])
+  expect(repoints(w)).toEqual([])
+  expect(w.files[NOTE]).toBe(`${MINE}\r\n`)
+  expect(await sayOf(pane)).toBe('面板說：沒有換成討論室自己的 Python：連不上 python.org。掛勾、開機捷徑、排程和收件程式都沒有動。')
+  expect((await pane.find({ type: 'Button', key: 'act-switch-go' }))?.props.label).toBe('再試一次')
+  expect(setupRuns(w).every(r => r.argv[0] === MINE)).toBe(true) // the fallback's own look found python.txt's first: no other Python ran setup
+  await pane.press({ key: 'recheck' })
+  expect(await sayOf(pane)).toBe('面板說：DC 平台設定好了。') // the finished setup is still there, on his Python
+  expect((await pane.find({ type: 'Button', key: 'switch-python' }))?.props.label).toBe('改用討論室自己的 Python')
+})
+
+test('the switch, the file is not the official one: nothing is moved, and no finish is run', async ($, on) => {
+  const { w, pane } = await switchNow($, on, { hash: 'cd'.repeat(32) })
+  expect(tool(w, 'tar.exe')).toEqual([])
+  expect(adopts(w)).toEqual([])
+  expect(repoints(w)).toEqual([])
+  expect(w.files[NOTE]).toBe(`${MINE}\r\n`)
+  const say = await sayOf(pane)
+  expect(say).toContain('沒有換成討論室自己的 Python：下載的檔案和官方的不一樣，沒有用它；檔案可能在網路上被換過')
+  expect(say).toContain('掛勾、開機捷徑、排程和收件程式都沒有動')
+  // THE STOP is set for the session, and the finished setup is still shown: python.txt's own Python
+  // (the hooks run it) is asked afresh; no other Python of his is looked for, nothing is offered as step 1
+  const mark = w.runs.length
+  await pane.press({ key: 'recheck' })
+  expect(await sayOf(pane)).toBe('面板說：DC 平台設定好了。')
+  expect(await texts(pane)).toContain('設定完成')
+  expect(await pane.find({ type: 'Button', key: 'act-get-python' })).toBeUndefined()
+  expect(searched(w)).toEqual([])
+  expect(w.runs.slice(mark).filter(r => r.argv[3]?.endsWith('plugin_setup.py')).every(r => r.argv[0] === MINE && r.argv[4] === 'status')).toBe(true)
+  expect((await pane.find({ type: 'Button', key: 'switch-python' }))?.props.label).toBe('改用討論室自己的 Python')
+  // the look again takes nothing of the refused download, asks for no other, changes no letter of
+  // python.txt and switches nothing
+  expect(w.runs.slice(mark).filter(r => r.argv[0].startsWith(`${SYS}\\`))).toEqual([]) // no curl, no tar, no search
+  expect(w.runs.slice(mark).some(r => r.argv[0].startsWith(`${ROOM}\\`))).toBe(false) // nothing below the room's folder is run
+  expect(adopts(w)).toEqual([])
+  expect(repoints(w)).toEqual([])
+  expect(w.files[NOTE]).toBe(`${MINE}\r\n`)
+})
+
+test('the switch, the finish says done but python.txt still names his: nothing else is moved', async ($, on) => {
+  const { w, pane } = await switchNow($, on, {}, false)
+  expect(adopts(w).length).toBe(1)
+  expect(repoints(w)).toEqual([])
+  expect(await sayOf(pane)).toContain('讀回 python.txt，掛勾還不是用它；開機捷徑、排程和收件程式都沒有動')
+  expect((await pane.find({ type: 'Button', key: 'act-switch-go' }))?.props.label).toBe('再試一次')
+})
+
+test('the switch, the finish\'s answer lost: nothing is said of the hooks, nothing is run again, no other place is moved', async ($, on) => {
+  const { w, pane } = await switchNow($, on, { lose: (_exe: string, args: string[]) => args[0] === 'private-python' })
+  expect(adopts(w).length).toBe(1)
+  expect(repoints(w)).toEqual([])
+  const say = await sayOf(pane)
+  expect(say).toContain('不知道掛勾換過去了沒有，所以沒有再跑一次；開機捷徑、排程和收件程式都沒有動')
+  expect(say).not.toContain('掛勾、開機捷徑')
+  expect(await pane.find({ type: 'Button', key: 'act-switch-go' })).toBeUndefined()
+})
+
+test('the switch, some places not moved yet: the answer is 等一下 with every place, and the card keeps the finished look', async ($, on) => {
+  const waiting = said(null, 'waiting', 'Claude 的開機捷徑：換好了；Claude 的收件程式：還沒換成，再按一次。', { stay: true, rows: [] },
+    { id: 'repoint', label: '把這幾處也換過去', args: ['do', 'repoint', '--side', 'claude'] })
+  const { pane } = await switchNow($, on, { repoint: waiting })
+  const shown = await texts(pane)
+  expect(shown).toContain('狀態：等一下')
+  expect(shown).toContain('改用討論室自己的 Python')
+  expect(await sayOf(pane)).toContain('掛勾已經改用討論室自己的 Python。Claude 的開機捷徑：換好了；Claude 的收件程式：還沒換成')
+  expect((await pane.find({ type: 'Button', key: 'act-repoint' }))?.props.label).toBe('把這幾處也換過去')
 })

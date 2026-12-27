@@ -84,7 +84,7 @@ LEGACY_OWN = {"claude": ("ai_room_manager.py",), "codex": ("ai_room_codex.py", "
 LEGACY_NEEDS = [0, 1]  # programs of 1.9.x work with the core they came with and with core API 1
 CONSTANT = re.compile(r'^(CORE_VERSION|CORE_BUILD|CORE_API|DATA_FORMAT)\s*=\s*("?)([0-9.]+)\2', re.M)
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-REMOVAL = 20  # what `uninstall` here does: 2 = also the startup shortcut, the removal note, Discord and
+REMOVAL = 22  # what `uninstall` here does: 2 = also the startup shortcut, the removal note, Discord and
 # the conversations (none written = 1, the first build); 3 = also checks the look confirmed
 # (`--expect`); 4 = every record that decides what is whose read by its shape (THE SHAPES), "cannot
 # read now" stops it; 5 = the nested field table and its checker (misfit), and THE ONE SOURCE: a path
@@ -135,7 +135,13 @@ REMOVAL = 20  # what `uninstall` here does: 2 = also the startup shortcut, the r
 # task that starts the always-on programs again (keep_removal): while the other side stays enrolled only
 # this side leaves its ledger; the last side deletes it only while it is ours, says it deleted only once a
 # look finds it gone, and keeps one the owner switched off or changed, or one it cannot tell about; THE
-# LAST TIDY takes KEEP's state files and locks too. RAISE IT
+# LAST TIDY takes KEEP's state files and locks too; 21 = THE NOTICE BEFORE: the background cleaner (a
+# plugin that left its App) says so to the owner in the room's main channel before it takes anything,
+# once its round can no longer be called off and never earlier; a notice that cannot be sent never
+# holds the removal back (the report's `notice` says why); a removal by hand says nothing. And the
+# task is asked through Windows' own schtasks.exe, by its place (windows_tool); 22 = the report's
+# `notice` also says how many owners were @-ed (a line posted that rang nobody's phone is told
+# apart). RAISE IT
 # whenever the removal gains or changes a safety check: tools/build_plugins.py keeps a fingerprint
 # of all the code a removal reaches (from its entry points, REMOVAL_CODE there) next to this number
 # (tools/builds.json) and will not build while that code changed and this did not.
@@ -2130,6 +2136,63 @@ def cleanup(side, after=None, wait=120.0, retry_for=600.0):
     return report
 
 
+# THE NOTICE BEFORE (the owner, 12-26:「甲：拆前先通知」). The cleaner takes a side away because its
+# plugin looked removed from its App, and nobody was told: when that look was wrong (the App moved
+# where it keeps plugins, the owner cleared that folder) he found out days later that the side no
+# longer received anything. So right before the cleaner takes anything it says so once in the room's
+# main channel, by this side's own Bot while its token is still here, with a real @ of the owner:
+# which side of which computer, why, what goes, and how to bring it back. The removal itself is as it
+# was: a notice that cannot be sent (no main channel, no token, Discord refuses) never holds it back,
+# and the cleaner's report says whether it was sent (`notice`). It is said where the round can no
+# longer be called off (uninstall's `tell`: in the install lock, after the cleaner's own look agreed,
+# every record was read and the round's first record was written, right before its Discord part), so
+# a removal that stops before anything is taken says nothing, and one that goes on says it once.
+SETUP_AGAIN = {"claude": "在 Claude 打 `/dcroom-setup`",
+               "codex": "在 Codex 對話旁邊開「DC 平台設定」（或在對話打 `$dcroom-setup`）"}
+DISCORD_ID = re.compile(r"\d{15,22}")
+
+
+def shown(path):
+    """A path as Discord shows it whole: forward slashes, in backticks."""
+    return "`" + str(path).replace("\\", "/").replace("`", "'") + "`"
+
+
+def removal_said(side, home):
+    """THE NOTICE BEFORE's line: which side, why, what goes, how to bring it back."""
+    app = APP_NAME[side]
+    return (f"這台的 {app} 外掛看起來被移除了：{app} 放外掛的資料夾（{shown(home)}）裡，"
+            f"相隔 {int(GONE_AFTER // 60)} 分鐘以上連兩次都找不到它。現在開始把這台 {app} 這一邊的討論室拆掉："
+            f"收訊息的程式、開機自動啟動、名冊串裡這一邊的那一則都會拿掉，機器人金鑰搬到 {shown(TRASH)}（救得回來）。"
+            f"你沒有移除外掛的話：先看 {app} 裡外掛還在不在（不在就裝回來），再{SETUP_AGAIN[side]}重跑一次設定，"
+            "這一邊就會回來。")
+
+
+def tell_owner(side, text, ping=True):
+    """One line to the owner in the room's main channel, by this side's Bot (`ping`: with a real @).
+    {"sent": True, "pinged": how many owners config.json names were @-ed (0: the line is in the
+    channel and nobody's phone rang)}, or {"sent": False, "why": ...}: it never raises; whoever asks
+    goes on either way."""
+    try:
+        cfg = read_json(ROOM / "config.json", {})
+        cfg = cfg if isinstance(cfg, dict) else {}
+        channel = str(cfg.get("main") or "")  # not named `main`: the removal's fingerprint follows names
+        if not DISCORD_ID.fullmatch(channel):
+            return {"sent": False, "why": "config.json 沒有寫主頻道"}
+        token = side_token(side)
+        if not token:
+            return {"sent": False, "why": "讀不到這一邊的金鑰"}
+        humans = cfg.get("humans") if ping and isinstance(cfg.get("humans"), list) else []
+        humans = [str(h) for h in humans if DISCORD_ID.fullmatch(str(h))]
+        said = f"[{cfg.get('machine') or '本機'}-系統]→[JJ]：{text}" + "".join(f" <@{h}>" for h in humans)
+        answer, why = _discord_once(side, token, "POST", f"/channels/{channel}/messages",
+                                    {"content": said[:1990], "allowed_mentions": {"parse": [], "users": humans}})
+        if why or answer is GONE:
+            return {"sent": False, "why": why or "主頻道不在了（Discord 404）"}
+        return {"sent": True, "pinged": len(humans)}
+    except Exception as exc:  # whatever it was: the removal goes on
+        return {"sent": False, "why": f"{type(exc).__name__}: {str(exc)[:120]}"}
+
+
 def _cleanup(side, claim, retry_for):
     home = Path(claim.get("app_home") or mine_of(record(), side).get("app_home") or APP_HOME[side])
     gen = claim.get("gen")
@@ -2152,7 +2215,8 @@ def _cleanup(side, claim, retry_for):
     while True:
         try:  # its note goes with this side's state: read for certain, or nothing is taken
             ours = our_shortcut(side, strict=True) or held_shortcut(side, strict=True)
-            report = uninstall(side, still=judged, later_tries=False)  # Discord first, while the token is there
+            report = uninstall(side, still=judged, later_tries=False,  # Discord first, while the token is there
+                               tell=lambda: tell_owner(side, removal_said(side, home)))  # THE NOTICE BEFORE
         except RecordUnreadable as exc:
             report = unreadable_report(side, False, exc)
         if not report.get("record_unreadable") or time.monotonic() >= stop_at:
@@ -4651,7 +4715,7 @@ def clear_leftovers(wait=LOCK_WAIT):
     return done + gone
 
 
-def uninstall(side, dry_run=False, still=None, expect=None, alone=False, later_tries=True, watch=True):
+def uninstall(side, dry_run=False, still=None, expect=None, alone=False, later_tries=True, watch=True, tell=None):
     """Take away this side's programs, state and record; when no side is left, the shared core
     too. What people put in the shared folder (settings, notes, attachments, backups) is listed,
     never removed. `still(record)`, asked in the install lock before anything is touched, can call
@@ -4662,14 +4726,16 @@ def uninstall(side, dry_run=False, still=None, expect=None, alone=False, later_t
     that cannot be read now: nothing is done (record_unreadable). The last side, its removal not
     stopped: THE LAST TIDY at the end (the cleaner's once its claim is let go); when an App part of
     either side still waits then, THE FINISH, confirming only (`watch`: the caller does not start one
-    of its own). Returns a report."""
+    of its own). `tell` (the cleaner's, THE NOTICE BEFORE): asked once, when the round can no longer be
+    called off and before anything of this side is taken; what it answers is the report's `notice`.
+    Returns a report."""
     with install_lock():
         try:
             if still is not None and not still(record(strict=True)):
                 return dict(_report(side, dry_run), abandoned=True)
             if expect is not None and side_mark(_uninstall_locked(side, True, alone)) != expect:
                 return dict(_report(side, dry_run), abandoned=True, look_changed=True)
-            report = _uninstall_locked(side, dry_run, alone)  # reads all its records before any act
+            report = _uninstall_locked(side, dry_run, alone, tell)  # reads all its records before any act
         except RecordUnreadable as exc:
             return unreadable_report(side, dry_run, exc)
     if later_tries and report.get("later_note") and not round_stopped(report):  # THE STOP GATE
@@ -4688,7 +4754,7 @@ def uninstall(side, dry_run=False, still=None, expect=None, alone=False, later_t
     return report
 
 
-def _uninstall_locked(side, dry_run, alone):
+def _uninstall_locked(side, dry_run, alone, tell=None):
     """uninstall's work, in the install lock (a dry run changes nothing)."""
     report = _report(side, dry_run)
     decided = set()
@@ -4733,6 +4799,8 @@ def _uninstall_locked(side, dry_run, alone):
     except OSError as exc:  # THE STOP GATE: nothing done; Discord, the files, the registry, the records as they were
         return dict(report, record_unwritten=str(in_use_note(side)), stopped=f"{RECORD_UNWRITTEN}（{exc}）")
     # Discord first: it needs this side's token, and for Codex its program, both still here.
+    if tell is not None and not dry_run:  # THE NOTICE BEFORE: the round goes on from here, and says so first
+        report["notice"] = tell()
     report["discord"] = discord_cleanup(side, theirs is None, mine, dry_run)
     # THE FIRST LIST: after Discord (a program of this side still running rewrites its state meanwhile),
     # before the first delete; written into the round's record and confirmed, or nothing is deleted.
@@ -4929,14 +4997,22 @@ def _decode(raw):
         return raw.decode("mbcs" if os.name == "nt" else "latin-1", errors="replace")
 
 
+def windows_tool(name):
+    """A program that comes with Windows, by its place (System32): a program of that name next to this
+    Python, in the folder this one was started in or earlier on PATH is never the one run. By its
+    name alone only when it is not where Windows keeps it."""
+    path = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / name
+    return str(path) if path.is_file() else name
+
+
 class Schtasks:
     """Windows' own schtasks.exe. Each call: its answer by exit code only (and the XML read back)."""
 
     def _run(self, *args):
         import subprocess
         try:
-            r = subprocess.run(["schtasks", *args], capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
-                               creationflags=NO_WINDOW)
+            r = subprocess.run([windows_tool("schtasks.exe"), *args], capture_output=True, timeout=60,
+                               stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
         except (OSError, subprocess.SubprocessError):
             return None, b""
         return r.returncode, r.stdout
@@ -5120,20 +5196,43 @@ def ensure_keep_task(side, exe):
         return {"state": "error", "why": type(exc).__name__}
 
 
-def _ensure_keep(sched, side, exe):
+def repoint_keep_task(exe):
+    """THE SWITCH of Python, the task's part: the task is pointed at `exe` only while it is there,
+    switched on and still ours. Nobody is enrolled by it, and nothing is made anew: a task that is
+    absent (never made, or the owner deleted it), switched off, changed, or that the scheduler cannot
+    tell about stays exactly as it is. {"state": none | ours | absent | disabled | changed | unknown |
+    refused | busy | error, "moved": True when it was created again for `exe`}. Never raises."""
+    try:
+        sched = scheduler()
+        if sched is None or not exe:
+            return {"state": "none"}
+        with install_lock(10.0):
+            return _ensure_keep(sched, None, str(exe), enrol=False)
+    except TimeoutError:
+        return {"state": "busy"}
+    except Exception as exc:  # noqa: BLE001 - the switch goes on, and says so
+        return {"state": "error", "why": type(exc).__name__}
+
+
+def _ensure_keep(sched, side, exe, enrol=True):
     led, name, action = keep_ledger(), keep_name(), keep_action(exe)
     state, facts = keep_task(sched, led)
     if state == "unknown":  # a look that could not see enrols nobody: the sides stay as they were
         led["seen"] = state
         write_json(KEEP_LEDGER, led)
         return {"state": state}
-    entry = led["sides"].get(side) if isinstance(led["sides"].get(side), dict) else {}
-    led["sides"][side] = {"since": entry.get("since") or time.time(),
-                          "build": build_of(bundle_or_none() or {}) or entry.get("build")}
+    if enrol:
+        entry = led["sides"].get(side) if isinstance(led["sides"].get(side), dict) else {}
+        led["sides"][side] = {"since": entry.get("since") or time.time(),
+                              "build": build_of(bundle_or_none() or {}) or entry.get("build")}
     if state == "adopt":
         led.update(action=led["intent"]["action"], xml_sha=facts["sha"], intent=None, updated=now())
         state = "ours"
     if state in ("changed", "disabled") or (state == "ours" and led.get("action") == action):
+        led["seen"] = state
+        write_json(KEEP_LEDGER, led)
+        return {"state": state}
+    if not enrol and state != "ours":  # absent: a switch of Python makes no task the owner does not have
         led["seen"] = state
         write_json(KEEP_LEDGER, led)
         return {"state": state}
@@ -5153,7 +5252,7 @@ def _ensure_keep(sched, side, exe):
     led.update(action=action, xml_sha=facts["sha"], created=now() if state == "absent" else led.get("created") or now(),
                updated=now(), intent=None, refused=None, seen="ours")
     write_json(KEEP_LEDGER, led)
-    return {"state": "ours"}
+    return {"state": "ours", "moved": True}
 
 
 def keep_removal(side, theirs, dry_run):

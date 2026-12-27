@@ -831,10 +831,23 @@ def take_lock():
         time.sleep(1.0)
 
 
+USAGE = ("用法：ai_room_manager.py [--side claude|codex] [--check]\n"
+         "不加 --check：啟動常駐小程式（一台電腦只跑一個；平常由設定啟動，不用自己跑）。\n"
+         "--check：只印一次名冊檢查，不啟動任何程式。\n")
+
+
 def main(argv=None):
     global SIDE
     argv = list(sys.argv[1:] if argv is None else argv)
-    asked = argv[argv.index("--side") + 1] if "--side" in argv and argv.index("--side") + 1 < len(argv) else None
+    if "--help" in argv or "-h" in argv:
+        # Asked what it is: it says so and starts nothing. Without this, --help was taken for a plain
+        # start: it started the helper, or handed collecting back to a collector that then stayed.
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8")
+        sys.stdout.write(USAGE)
+        return 0
+    asked =argv[argv.index("--side") + 1] if "--side" in argv and argv.index("--side") + 1 < len(argv) else None
     named = named_side()
     SIDE = asked if asked in SIDES else (named or "claude")
     if "--check" in argv:
@@ -867,7 +880,8 @@ def main(argv=None):
     note(force=True, bot=str(app), started=time.time(), online=None, beat=None, registered=None,
          commands_ok=None, commands_tried=None, commands_tries=0, commands_error=None, commands_next=None,
          commands_in=None, commands_left=None, commands_saved=None,
-         core=room.loaded_core(), files=own_files())  # what it runs, as a collector notes it (setup compares)
+         core=room.loaded_core(), files=own_files(),  # what it runs, as a collector notes it (setup compares)
+         python=sys.executable)  # and the Python that runs it (setup's switch of Python compares)
     stop = threading.Event()
     if SIDE == "claude":
         # mail for this computer's Claude conversations, whether or not any of them is idle; if another

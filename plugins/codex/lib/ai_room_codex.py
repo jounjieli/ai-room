@@ -1274,8 +1274,8 @@ def send(args, token, channel):
     sender = label(entry["label"])
     recipients = [label(value) for value in room._list(args.to)]
     addressees = ",".join(recipients)
-    if not addressees or len(addressees) > 200:
-        raise ValueError("請填入收件者名牌，總長最多 200 字。")
+    if not addressees:
+        raise ValueError("請填入收件者名牌。")
     content = f"[{sender}]→[{addressees}]：{args.text}"
     allowed_mentions = {"parse": [], "replied_user": False}
     if args.ping:

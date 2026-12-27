@@ -84,7 +84,9 @@ check("alias in T1 delivered", str(base + 14) in ids)
 check("old T2 history not replayed on first sight", all(i["channel"] != T2 for i in items))
 check("command answered once (POST)", sum(1 for c in calls if c[0] == "POST" and c[1].endswith("/messages") and "200000000000000001" in c[1]) >= 1)
 
-# Agent addresses do not cross threads. The owner can still call a conversation outside its threads.
+# THE DIRECT NAME (the owner's decision of 12-26): an Agent's message that writes a conversation's
+# tag or alias reaches it outside its threads too; a role or the Bot named by an Agent does not. The
+# owner can call a conversation outside its threads as before.
 msgs[T2].append(msg(base + 20, CX, "[Codex]→[Claude]：new in T2"))
 a._guild_roles = lambda *_: {T2: {"name": "Claude", "tag": True, "bot": ""}}
 msgs[T2].extend([
@@ -94,7 +96,10 @@ msgs[T2].extend([
     msg(base + 24, CX, f"<@{CL}> bot with no subscribers"),
 ])
 a.poll_once("claude")
-check("Agent messages from an unsubscribed thread were never queued", not a.inbox_path("S1").exists())
+crossed = a.take_inbox("S1")
+check("an Agent's message naming it by tag or alias reaches it in a thread it has not joined; a role or the Bot does not",
+      [i["id"] for i in crossed] == [str(base + 20), str(base + 21), str(base + 22)])
+check("as an Agent's message, whoever its header says wrote it", all(i.get("human") is False for i in crossed))
 msgs[T2].append(msg(base + 25, JJ, "@Claude owner call in T2"))
 a.poll_once("claude")
 check("owner may name a conversation across threads", [i["id"] for i in a.take_inbox("S1")] == [str(base + 25)])

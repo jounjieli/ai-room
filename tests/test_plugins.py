@@ -23,6 +23,18 @@ import build_plugins  # noqa: E402
 
 VERSION = (REPO / "VERSION").read_text("utf-8").strip()
 
+
+def _above(version, part):
+    """A version above this one: its next minor (part 1) or its next patch (part 2). The tests that
+    make up "a newer plugin" use these, so a new VERSION never lands on a number a test made up
+    (2.1.0 did: eleven tests here took NEWER and NEXT_PATCH for newer than this one)."""
+    nums = [int(x) for x in version.split(".")]
+    nums[part] += 1
+    return ".".join(map(str, nums[:part + 1] + [0] * (len(nums) - part - 1)))
+
+
+NEWER, NEXT_PATCH = _above(VERSION, 1), _above(VERSION, 2)
+
 PY = sys.executable
 PYW = str(Path(PY).with_name("pythonw.exe")) if Path(PY).with_name("pythonw.exe").is_file() else PY
 NOTEPAD = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "notepad.exe")
@@ -182,7 +194,7 @@ class Plugins(unittest.TestCase):
         old_claude, codex = self.plugin("a", "claude"), self.plugin("a", "codex")
         self.setup_room(old_claude, "claude")
         self.assertEqual(self.life(codex, "ensure", "--side", "codex", "--create")[0], 0)
-        new_claude = self.plugin("b", "claude", version="2.1.0", core_version="2.1.0", core_api=2,
+        new_claude = self.plugin("b", "claude", version=NEWER, core_version=NEWER, core_api=2,
                                  needs={"claude": [2, 2]})
         rc, out = self.life(new_claude, "ensure", "--side", "claude")
         self.assertEqual(rc, 1, out)
@@ -193,26 +205,26 @@ class Plugins(unittest.TestCase):
         self.assertEqual(rc, 0, "a side that cannot use the core does not run it")
         self.assertEqual(self.life(codex, "ensure", "--side", "codex")[0], 0, "codex goes on as before")
         # codex updates to a version that can use API 2: now the swap goes through
-        new_codex = self.plugin("c", "codex", version="2.1.0", core_version="2.1.0", core_api=2,
+        new_codex = self.plugin("c", "codex", version=NEWER, core_version=NEWER, core_api=2,
                                 needs={"codex": [1, 2]})
         self.assertEqual(self.life(new_codex, "ensure", "--side", "codex")[0], 0)
-        self.assertEqual(self.core_version()[:2], ("2.1.0", 2))
+        self.assertEqual(self.core_version()[:2], (NEWER, 2))
         self.assertEqual(self.life(new_claude, "ensure", "--side", "claude")[0], 0)
 
     def test_old_plugin_never_goes_backwards(self):
         old = self.plugin("a", "claude")
-        new = self.plugin("b", "claude", version="2.1.0", core_version="2.1.0")
+        new = self.plugin("b", "claude", version=NEWER, core_version=NEWER)
         self.setup_room(old, "claude", "--with-manager")
         rc, out = self.life(new, "ensure", "--side", "claude")
         self.assertEqual(rc, 0, out)
-        self.assertEqual(self.core_version()[0], "2.1.0")
+        self.assertEqual(self.core_version()[0], NEWER)
         self.assertTrue(any((self.room / "backup").iterdir()), "the replaced core is backed up")
         # a conversation opened before the update ends a turn: its hook runs the old plugin
         rc, out = self.life(old, "run", "--side", "claude", "ai_room.py", "no-such-command")
         self.assertEqual(rc, self.direct_rc(), out)
-        self.assertEqual(self.core_version()[0], "2.1.0")
+        self.assertEqual(self.core_version()[0], NEWER)
         rec = self.rec()["sides"]["claude"]
-        self.assertEqual((rec["version"], rec["root"]), ("2.1.0", str(new)))
+        self.assertEqual((rec["version"], rec["root"]), (NEWER, str(new)))
 
     def early(self, tag, side):
         """A plugin as the early 2.0.0 builds were: the same version number as 2.0.0, other programs."""
@@ -256,7 +268,7 @@ class Plugins(unittest.TestCase):
         (self.room / "ai_room.py").write_text(legacy, "utf-8")
         (self.room / "ai_room_codex.py").write_text("# 1.9.10\n", "utf-8")
         (self.room / "installed.json").write_text(json.dumps({"sides": {"codex": {"version": "1.9.10"}}}), "utf-8")
-        api2 = self.plugin("b", "claude", version="2.1.0", core_version="2.1.0", core_api=2,
+        api2 = self.plugin("b", "claude", version=NEWER, core_version=NEWER, core_api=2,
                            needs={"claude": [2, 2]})
         self.setup_room_without_ensure()
         rc, out = self.life(api2, "ensure", "--side", "claude", "--create")
@@ -371,7 +383,7 @@ class Plugins(unittest.TestCase):
         self.setup_room(old, "claude")
         self.assertFalse((self.room / "format.json").exists(), "format 1 is the format of 1.9.x: no note")
         self.assertEqual(self.old_core_writes(old).returncode, 0)
-        new = self.plugin("b", "claude", version="2.1.0", core_version="2.1.0", data_format=2)
+        new = self.plugin("b", "claude", version=NEWER, core_version=NEWER, data_format=2)
         rc, out = self.life(new, "ensure", "--side", "claude")
         self.assertEqual(rc, 0, out)
         self.assertEqual(json.loads((self.room / "format.json").read_text("utf-8"))["format"], 2)
@@ -460,11 +472,11 @@ class Plugins(unittest.TestCase):
         self.assertEqual(self.resident("codex", 2000), "run")
         self.codex_app_version("2.0.0")
         self.assertEqual(self.resident("codex", 3000), "run")
-        self.codex_app_version("2.1.0")  # an update swaps the version folder
+        self.codex_app_version(NEWER)  # an update swaps the version folder
         self.assertEqual(self.resident("codex", 3600), "run")
         self.codex_app_version(None)  # a moment between taking the old one away and putting the new one in
         self.assertEqual(self.resident("codex", 4000), "run")
-        self.codex_app_version("2.1.0")
+        self.codex_app_version(NEWER)
         self.assertEqual(self.resident("codex", 4700), "run", "back again: the clock starts over")
         self.codex_app_version(None)
         self.assertEqual(self.resident("codex", 5000), "run")
@@ -528,12 +540,12 @@ class Plugins(unittest.TestCase):
                              text=True, env=self.env)
         try:
             self.assertEqual(p.stdout.readline().strip(), "started")
-            new = {side: self.plugin("b", side, version="2.0.3") for side in ("claude", "codex")}
+            new = {side: self.plugin("b", side, version=NEXT_PATCH) for side in ("claude", "codex")}
             self.change_program(new["claude"], "ai_room_manager.py")
             self.change_program(new["codex"], "ai_room_codex.py")
             (home / "plugins" / "installed_plugins.json").write_text(json.dumps(
-                {"version": 2, "plugins": {"discord-ai-room@ai-room": [{"version": "2.0.3"}]}}), "utf-8")
-            self.codex_app_version("2.0.3")
+                {"version": 2, "plugins": {"discord-ai-room@ai-room": [{"version": NEXT_PATCH}]}}), "utf-8")
+            self.codex_app_version(NEXT_PATCH)
             for side, root in new.items():  # the next hook of each side runs from the new plugin
                 rc, out = self.life(root, "ensure", "--side", side)
                 self.assertEqual(rc, 0, out)
@@ -545,7 +557,7 @@ class Plugins(unittest.TestCase):
             p.stdout.close()
         rec = self.rec()
         for side, name in (("claude", "ai_room_manager.py"), ("codex", "ai_room_codex.py")):
-            self.assertEqual(rec["sides"][side]["version"], "2.0.3", side)
+            self.assertEqual(rec["sides"][side]["version"], NEXT_PATCH, side)
             self.assertEqual(self.sha_of(self.room / name), self.sha_of(new[side] / "lib" / name))
             self.assertEqual(self.resident(side, 5000), "run", side)
             self.assertFalse((self.room / "state" / f"removed-{side}.json").exists())
@@ -1552,7 +1564,7 @@ class Plugins(unittest.TestCase):
         self.assertFalse(Path(manager).exists())
         self.assertNotIn("claude", self.rec().get("sides", {}) if (self.room / "plugins.json").exists() else {})
 
-    def test_an_app_list_that_cannot_be_read_is_never_taken_as_out(self):
+    def test_an_app_list_that_cannot_be_read_stops_a_removal_of_both_before_anything(self):
         claude, codex = self.both_set_up()
         env, log = self.apps_with_the_plugin()
         listing = self.tmp / "claude-home" / "plugins" / "installed_plugins.json"
@@ -3942,10 +3954,10 @@ class Plugins(unittest.TestCase):
         claude, codex = self.plugin("a", "claude"), self.plugin("a", "codex")
         self.setup_room(claude, "claude")
         self.assertEqual(self.life(codex, "ensure", "--side", "codex", "--create")[0], 0)
-        codex21 = self.plugin("b", "codex", version="2.1.0", needs={"codex": [2, 2]})
+        codex21 = self.plugin("b", "codex", version=NEWER, needs={"codex": [2, 2]})
         self.change_program(codex21, "ai_room_codex.py")
         self.assertEqual(self.life(codex21, "ensure", "--side", "codex")[0], 1, "core is API 1: blocked")
-        claude21 = self.plugin("c", "claude", version="2.1.0", core_version="2.1.0", core_api=2,
+        claude21 = self.plugin("c", "claude", version=NEWER, core_version=NEWER, core_api=2,
                                needs={"claude": [1, 2]})
         rc, out = self.life(claude21, "ensure", "--side", "claude")
         self.assertEqual((rc, self.core_version()[1]), (0, 2), out)
@@ -3977,13 +3989,13 @@ class Plugins(unittest.TestCase):
         claude, codex = self.plugin("a", "claude"), self.plugin("a", "codex")
         self.setup_room(claude, "claude")
         self.life(codex, "ensure", "--side", "codex", "--create")
-        claude21 = self.plugin("b", "claude", version="2.1.0", core_version="2.1.0", core_api=2,
+        claude21 = self.plugin("b", "claude", version=NEWER, core_version=NEWER, core_api=2,
                                needs={"claude": [1, 2]})
         self.assertEqual(self.life(claude21, "ensure", "--side", "claude")[0], 0)
         self.assertEqual(self.core_version()[0], VERSION, "held: codex 2.0 cannot use API 2")
         self.life(codex, "uninstall", "--side", "codex")
         self.assertEqual(self.life(claude21, "ensure", "--side", "claude")[0], 0)
-        self.assertEqual(self.core_version()[0], "2.1.0")
+        self.assertEqual(self.core_version()[0], NEWER)
 
     def test_removed_side_stays_removed_while_its_plugin_is_still_in_the_app(self):
         claude, codex = self.plugin("a", "claude"), self.plugin("a", "codex")
@@ -4006,7 +4018,7 @@ class Plugins(unittest.TestCase):
     # -------------------------------------------------------------- from Codex's review of 3b4f75e
 
     def test_missing_main_core_file_is_never_put_back_older(self):
-        claude21 = self.plugin("b", "claude", version="2.1.0", core_version="2.1.0", core_api=2,
+        claude21 = self.plugin("b", "claude", version=NEWER, core_version=NEWER, core_api=2,
                                needs={"claude": [2, 2]})
         codex = self.plugin("a", "codex", needs={"codex": [1, 2]})
         self.setup_room(claude21, "claude")
@@ -4020,7 +4032,7 @@ class Plugins(unittest.TestCase):
         self.assertEqual(self.sha_of(self.room / "ai_room_check.py"), check_before)
         rc, out = self.life(claude21, "ensure", "--side", "claude")
         self.assertEqual(rc, 0, out)
-        self.assertEqual(self.core_version()[:2], ("2.1.0", 2), "the plugin that carries 2.1 puts it back")
+        self.assertEqual(self.core_version()[:2], (NEWER, 2), "the plugin that carries 2.1 puts it back")
 
     def test_missing_main_core_file_put_back_alone(self):
         claude = self.plugin("a", "claude")
@@ -4039,15 +4051,15 @@ class Plugins(unittest.TestCase):
         self.setup_room(claude, "claude")
         self.life(codex, "ensure", "--side", "codex", "--create")
         (self.room / "ai_room.py").unlink()
-        claude21 = self.plugin("b", "claude", version="2.1.0", core_version="2.1.0", core_api=2,
+        claude21 = self.plugin("b", "claude", version=NEWER, core_version=NEWER, core_api=2,
                                needs={"claude": [2, 2]})
-        codex21 = self.plugin("c", "codex", version="2.1.0", core_version="2.1.0", core_api=2,
+        codex21 = self.plugin("c", "codex", version=NEWER, core_version=NEWER, core_api=2,
                               needs={"codex": [2, 2]})
         self.assertEqual(self.life(claude21, "ensure", "--side", "claude")[0], 1, "codex 2.0 cannot use API 2 yet")
         self.assertEqual(self.rec()["sides"]["claude"]["needs_core_api"], [2, 2], "what claude 2.1 needs is on record")
         rc, out = self.life(codex21, "ensure", "--side", "codex")
         self.assertEqual(rc, 0, out)
-        self.assertEqual(self.core_version()[:2], ("2.1.0", 2), "both sides can use API 2: the core is put in")
+        self.assertEqual(self.core_version()[:2], (NEWER, 2), "both sides can use API 2: the core is put in")
         rc, out = self.life(claude21, "ensure", "--side", "claude")
         self.assertEqual(rc, 0, out)
         self.assertFalse(self.rec()["sides"]["claude"].get("blocked"))
@@ -4056,10 +4068,10 @@ class Plugins(unittest.TestCase):
         claude, codex = self.plugin("a", "claude"), self.plugin("a", "codex")
         self.setup_room(claude, "claude")
         self.life(codex, "ensure", "--side", "codex", "--create")
-        codex21 = self.plugin("b", "codex", version="2.1.0", needs={"codex": [2, 2]})
+        codex21 = self.plugin("b", "codex", version=NEWER, needs={"codex": [2, 2]})
         self.change_program(codex21, "ai_room_codex.py")
         self.assertEqual(self.life(codex21, "ensure", "--side", "codex")[0], 1, "blocked: core is API 1")
-        claude21 = self.plugin("c", "claude", version="2.1.0", core_version="2.1.0", core_api=2,
+        claude21 = self.plugin("c", "claude", version=NEWER, core_version=NEWER, core_api=2,
                                needs={"claude": [1, 2]})
         self.assertEqual(self.life(claude21, "ensure", "--side", "claude")[0], 0)
         self.assertEqual(self.core_version()[1], 2)
@@ -4084,9 +4096,9 @@ class Plugins(unittest.TestCase):
         (codex / "lib" / "bundle.json").write_text(json.dumps(b), "utf-8")
         self.setup_room(claude, "claude")
         self.assertEqual(self.life(codex, "ensure", "--side", "codex", "--create")[0], 0)
-        codex21 = self.plugin("b", "codex", version="2.1.0", needs={"codex": [2, 2]})
+        codex21 = self.plugin("b", "codex", version=NEWER, needs={"codex": [2, 2]})
         self.assertEqual(self.life(codex21, "ensure", "--side", "codex")[0], 1, "blocked: core is API 1")
-        claude21 = self.plugin("c", "claude", version="2.1.0", core_version="2.1.0", core_api=2,
+        claude21 = self.plugin("c", "claude", version=NEWER, core_version=NEWER, core_api=2,
                                needs={"claude": [1, 2]})
         self.assertEqual(self.life(claude21, "ensure", "--side", "claude")[0], 0)
         self.assertEqual(self.core_version()[1], 2)

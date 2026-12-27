@@ -30,6 +30,10 @@ CJK = re.compile(r"[一-鿿]")
 FAKE_TOKEN = "MTQwMDAwMDAwMDAwMDAwMDAx" + ".GhT3xQ." + "q8Vd0bLmZr4TnWy7KpXe2sJcAo9uHf1iNg6DvBtE"
 FAKE_TOKEN2 = "MTQwMDAwMDAwMDAwMDAwMDAy" + ".Hk4ZyR." + "w3Nc7pLdQx2VbTm9KsYe5rJgAf8uHo1iZn6DtCvE"  # another Bot
 FAKE_TOKEN3 = "MTQwMDAwMDAwMDAwMDAwMDAx" + ".Jm5WaS." + "e7Rt2yUiOp4AsDf6GhJk8LzXc1VbNm3QwErTy9Ui"  # the same Bot, reset
+FAKE_BOT = "140000000000000001"  # the Bot FAKE_TOKEN is of (its first part, read back from base64)
+# FAKE_TOKEN kept as setup's window keeps it (encrypted for this Windows user); prints its file's SHA-256.
+# `status` counts step 4 only while the kept token reads back as the Bot on record.
+KEEP_TOKEN = f"ps.core().write_token(ps.token_path('claude'), {FAKE_TOKEN!r}); print(ps.snapshot('claude')[1])"
 
 
 def tree_hash(folder):
@@ -205,11 +209,11 @@ class Setup(unittest.TestCase):
                  ({"config_written": True}, None, 7)]
         for more, token, step in marks:
             self.code(root, f"ps.save_progress('claude', {{**ps.load_progress('claude'), **{more!r}}})")
-            if token:  # the record counts only with the token file it was written for (status reads no more)
-                (self.room / "claude-bot.dpapi").write_bytes(b"sealed")
+            if token:  # the record counts only with the token file it was written for, read back as its Bot's
+                sealed = self.code(root, KEEP_TOKEN).strip()
                 (state / "setup-token-claude.json").write_text(json.dumps(token), "utf-8")
                 self.assertEqual(status()["step"], 4, "a record without the file's SHA-256 is no record")
-                token = {**token, "sealed": hashlib.sha256(b"sealed").hexdigest()}
+                token = {**token, "sealed": sealed, "bot_id": FAKE_BOT}
                 (state / "setup-token-claude.json").write_text(json.dumps(token), "utf-8")
             self.assertEqual(status()["step"], step, more)
         self.assertEqual(status()["facts"]["checks"], [["check", "--step", "8", "--side", "claude"]],
@@ -241,9 +245,9 @@ class Setup(unittest.TestCase):
         self.assertEqual(out["facts"]["checks"], [["check", "--step", "4", "--side", "claude"],
                                                   ["check", "--flow", "second", "--side", "claude"],
                                                   ["check", "--step", "8", "--side", "claude"]])
-        (self.room / "claude-bot.dpapi").write_bytes(b"sealed")
+        sealed = self.code(root, KEEP_TOKEN).strip()
         (self.room / "state" / "setup-token-claude.json").write_text(json.dumps(
-            {"ok": True, "sealed": hashlib.sha256(b"sealed").hexdigest()}), "utf-8")
+            {"ok": True, "sealed": sealed, "bot_id": FAKE_BOT}), "utf-8")
         self.assertEqual(self.setup(root, "status")[1]["step"], 6)
         self.code(root, "ps.save_progress('claude', {**ps.load_progress('claude'), 'joined': True})")
         self.assertEqual(self.setup(root, "status")[1]["step"], 7)
@@ -2630,12 +2634,12 @@ class Setup(unittest.TestCase):
         self.early_relay(root)
         rc, drop, _ = self.asked(root, {}, "removal", "--relay", "drop", pre=self.REMOVAL)
         self.assertEqual(drop["action"]["id"], "remove-confirm", drop)
-        before = self.room_files()  # config.json, allow.json, the install record
+        before = self.room_files_but_state()  # config.json, allow.json, the install record
         (self.tmp / "claude-home" / "plugins" / "installed_plugins.json").write_bytes(b"[]")
         rc, out, _ = self.asked(root, {}, *drop["action"]["args"], pre=self.REMOVAL)
         self.assertEqual(out["state"], "stuck", out)
         self.assertIn("App 的外掛清單暫時讀不到", out["say"])
-        self.assertEqual((self.room_files(), self.config_copies()), (before, []), "no act, not even config.json")
+        self.assertEqual((self.room_files_but_state(), self.config_copies()), (before, []), "no act, not even config.json")
         rc, out, _ = self.asked(root, {}, "removal", "--relay", "drop", pre=self.REMOVAL)
         self.assertEqual((out["state"], out["action"]), ("stuck", None), "no confirm button while unknown")
         self.assertIn("什麼都沒動", out["say"])
@@ -2648,7 +2652,7 @@ class Setup(unittest.TestCase):
         self.early_relay(root)
         rc, drop, _ = self.asked(root, {}, "removal", "--relay", "drop", pre=self.REMOVAL)
         self.assertEqual(drop["action"]["id"], "remove-confirm", drop)
-        before = self.room_files()  # config.json, allow.json, the install record
+        before = self.room_files_but_state()  # config.json, allow.json, the install record
         blind = "\n".join([self.REMOVAL,  # the pre-read fine; the look's App marks read None
                            "real_marks = pl.look_marks",
                            "pl.look_marks = lambda side, rep, rec=None: {s: dict(m, plugin=None) for s, m in real_marks(side, rep, rec).items()}",
@@ -2662,7 +2666,7 @@ class Setup(unittest.TestCase):
         rc, out, calls = self.asked(root, {}, *args, pre=blind)
         self.assertEqual(out["state"], "stuck", out)
         self.assertIn("App 的外掛清單暫時讀不到", out["say"])
-        self.assertEqual((self.room_files(), self.config_copies()), (before, []), "config.json, allow.json byte for byte")
+        self.assertEqual((self.room_files_but_state(), self.config_copies()), (before, []), "config.json, allow.json byte for byte")
         self.assertEqual([c for c in calls if c[0] == "CLI"], [], "no App asked")
 
     @unittest.skipUnless(os.name == "nt", "the token is kept with Windows DPAPI; the shortcut is Windows'")
@@ -2673,12 +2677,12 @@ class Setup(unittest.TestCase):
         self.early_relay(root)
         rc, drop, _ = self.asked(root, {}, "removal", "--relay", "drop", pre=self.REMOVAL)
         self.assertEqual(drop["action"]["id"], "remove-confirm", drop)
-        before = self.room_files()  # config.json, allow.json, the install record
+        before = self.room_files_but_state()  # config.json, allow.json, the install record
         fail = self.REMOVAL + "\ndef fail(side, note): raise PermissionError(13, 'refused for the test')\npl.write_record = fail"
         rc, out, calls = self.asked(root, {}, *drop["action"]["args"], pre=fail)
         self.assertEqual(out["state"], "stuck", out)
         self.assertIn("移除紀錄寫不進去，什麼都沒動", out["say"])
-        self.assertEqual((self.room_files(), self.config_copies()), (before, []), "config.json, allow.json byte for byte")
+        self.assertEqual((self.room_files_but_state(), self.config_copies()), (before, []), "config.json, allow.json byte for byte")
         self.assertEqual([c for c in calls if c[0] != "CLI"], [], "nothing removed, nothing started, Discord not called")
         self.assertFalse((self.room / "state" / "plugin-pending-claude.json").exists())
         # Written fine: the same button writes the round first, then takes the relay out and removes.
@@ -2694,7 +2698,7 @@ class Setup(unittest.TestCase):
         """The relay Bots the core counts now (what every poller and the manager use)."""
         return json.loads(self.code(root, "import ai_room as core; print(json.dumps(core.config().get('relay_bots')))"))
 
-    def room_files(self):
+    def room_files_but_state(self):
         """Every file of the shared folder but state/ (the look's notes and locks), with its bytes."""
         return {str(f): f.read_bytes() for f in sorted(self.room.rglob("*"))
                 if f.is_file() and "state" not in f.relative_to(self.room).parts}
@@ -2707,7 +2711,7 @@ class Setup(unittest.TestCase):
         early, raw = self.early_relay(root)
         cfg_path = self.room / "config.json"
         rc, drop, _ = self.asked(root, {}, "removal", "--relay", "drop", pre=self.REMOVAL)
-        before = self.room_files()
+        before = self.room_files_but_state()
         held = hold_open(cfg_path)  # another program has it open: read, but not replaced
         try:
             rc, out, calls = self.asked(root, {}, *drop["action"]["args"], pre=self.REMOVAL)
@@ -2717,7 +2721,7 @@ class Setup(unittest.TestCase):
         self.assertIn("鎖住", out["say"])
         self.assertIn("什麼都沒動", out["say"])
         self.assertEqual(calls, [], "nothing of the removal ran, not even Discord")
-        self.assertEqual(self.room_files(), before, "config.json and every other file as they were, no copy left")
+        self.assertEqual(self.room_files_but_state(), before, "config.json and every other file as they were, no copy left")
         self.assertIn(self.BOT, self.relays_now(root))
         # Free again: the same button re-checks the look and takes it out first, then removes.
         rc, out, _ = self.asked(root, {}, *out["action"]["args"], pre=self.REMOVAL)
@@ -3986,7 +3990,7 @@ class Setup(unittest.TestCase):
         self.assertTrue(link.is_file())
 
         # The panel's 「移除…」, both sides: only a look (the other side's own removal step, dry run).
-        before = self.room_files()
+        before = self.room_files_but_state()
         rc, out, calls = self.asked(claude, {}, "removal", "--both", pre=self.REMOVAL)
         self.assertEqual((rc, out["state"], out["step"]), (0, "todo", None), out)
         self.assertEqual(out["action"], {"id": "remove-confirm", "label": "確定兩邊都刪",
@@ -4004,7 +4008,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(hand, [])
         self.assertEqual([x for x in calls if x[0] != "CLI"], [], "a look calls nothing and starts nothing")
         self.assertTrue(all(x[2] == ["plugin", "--help"] for x in calls), calls)
-        self.assertEqual(self.room_files(), before, "a look changes nothing")
+        self.assertEqual(self.room_files_but_state(), before, "a look changes nothing")
 
         # 「只刪這邊」 from the Codex side: Codex goes, the Claude side keeps working.
         rc, out, calls = self.asked(codex, {}, "removal", pre=self.REMOVAL)
@@ -4112,7 +4116,7 @@ class Setup(unittest.TestCase):
         self.fake_setup(root)
         self.fake_setup(self.plugin("codex", "b"), "codex")
         self.apps_list_the_plugin()  # so a plugin taken out after all would show
-        before = self.room_files()
+        before = self.room_files_but_state()
         pre = self.REMOVAL + ("\npl.other_side_removal = lambda side, theirs, dry_run, timeout=600, expect=None: "
                               "calls.append(['WAIT', timeout]) or ((pl.uninstall(side, dry_run=True), 'x', None) "
                               "if dry_run else (None, 'x', '結束碼 3'))")  # the look went well, the removal not
@@ -4122,7 +4126,7 @@ class Setup(unittest.TestCase):
         self.assertIn("後面都沒動", out["say"])
         self.assertIn(["Codex 自己的移除沒做完", "結束碼 3"], out["facts"]["by_hand"])
         self.assertEqual([x for x in calls if x[0] in ("SPAWN", "DELETE")], [])
-        self.assertEqual(self.room_files(), before)
+        self.assertEqual(self.room_files_but_state(), before)
 
     def test_a_plugin_left_in_its_app_is_named_for_the_owner(self):
         root = self.plugin("claude")
@@ -4274,12 +4278,12 @@ class Setup(unittest.TestCase):
         self.code(root, "pl.uninstall('claude')")
         self.env["CLAUDE_CONFIG_DIR"] = str(self.tmp / "claude-home-2")
         self.assertEqual(self.setup(root, "do", "begin")[1]["state"], "done")
-        before = self.room_files()
+        before = self.room_files_but_state()
         rc, out, calls = self.asked(root, {}, *stale, pre=self.REMOVAL)
         self.assertEqual((rc, out["state"]), (1, "stuck"), out)
         self.assertIn("設定在預覽之後變了，請重新看一次", out["say"])
         self.assertEqual([x for x in calls if x[0] != "CLI"], [], "nothing removed, nothing started")
-        self.assertEqual(self.room_files(), before)
+        self.assertEqual(self.room_files_but_state(), before)
         self.assertEqual(self.rec()["sides"]["claude"]["app_home"], str(self.tmp / "claude-home-2"))
         # Installed again in the same folder: another install all the same.
         rc, out, _ = self.asked(root, {}, "removal", pre=self.REMOVAL)
@@ -4406,6 +4410,45 @@ class Setup(unittest.TestCase):
         self.assertIn("沒拿掉，要你手動移除", res["say"])
         self.assertTrue(any(label == "Claude 外掛" for label, _ in res["facts"]["by_hand"]), res)
 
+    def test_a_codex_removal_cut_short_by_a_restart_is_said_before_and_seen_after(self):
+        """The background step that takes the plugin out of Codex was started under the Codex App and
+        ends with it (measured on the isolated app-server: restarted right after the confirm, 2 of 2
+        left the plugin in, with no receipt). So the removal's own row says to wait before restarting;
+        and when it was cut short all the same, the next look at setup says the last removal is not
+        finished (this computer's files are gone, the plugin is still in Codex) instead of looking
+        like a computer never set up. It stops saying so once the plugin is out of the App's list."""
+        root = self.plugin("codex")
+        self.fake_setup(root, "codex")
+        self.apps_list_the_plugin()
+        rc, out, calls = self.confirmed(root, pre=self.REMOVAL)
+        self.assertEqual((out["state"], out["facts"]["plugin_later"]), ("done", True), out)
+        row = dict(out["facts"]["parts"])["Codex App 裡的外掛"]
+        self.assertIn("先別關閉或重開 Codex", row, "said in the row that speaks of the background step")
+        self.assertNotIn("；重開 Codex 後生效", row, "not told to restart while it is still being taken out")
+        self.assertIn("先別關閉或重開 Codex", out["say"], "the Codex conversation says the rows: it says this too")
+        self.assertEqual([x for x in calls if x[0] == "CLI" and x[2][1] != "--help"], [],
+                         "the background step never ran here (the App ended first): only asked whether the command line can")
+        # The App is opened again: the plugin is still in its list, setup stands at step 1.
+        rc, st = self.setup(root, "status")
+        left = st["facts"].get("removal_left")
+        self.assertEqual((st["facts"]["step"], (left or {}).get("listed")), (1, True), st)
+        self.assertIn("上次的移除沒做完", left["say"])
+        self.assertIn("discord-ai-room@ai-room", left["step"], "what he does by hand names the plugin as the App lists it")
+        self.assertIn(left["step"], left["say"])
+        self.assertEqual(self.setup(root, "status")[1]["facts"].get("removal_left"), left, "said every time, as long as it waits")
+        # He took it out by hand: confirmed by whatever of ours runs next, and no longer said.
+        shutil.rmtree(self.tmp / "codex-home" / "plugins" / "cache")
+        rc, st = self.setup(root, "status")
+        self.assertNotIn("removal_left", st["facts"], st)
+
+    def test_a_claude_removal_row_is_worded_as_before(self):
+        root = self.plugin("claude")
+        self.fake_setup(root)
+        self.apps_list_the_plugin()
+        rc, out, _ = self.confirmed(root, pre=self.REMOVAL)
+        self.assertEqual(dict(out["facts"]["parts"])["Claude App 裡的外掛"],
+                         "幾秒後在背景用 claude plugin uninstall 拿掉，這個面板也會跟著不見，拿掉後讀回 App 的清單確認；重開 Claude 後生效")
+
     STARTUP_PARTS = ("appdata", "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
 
     def our_link(self, side, name):
@@ -4438,12 +4481,12 @@ class Setup(unittest.TestCase):
         rc, out, _ = self.asked(root, {}, "removal", "--both", pre=self.REMOVAL)
         stale = out["action"]["args"]
         link = self.our_link("codex", "AI Room Codex (plugin).lnk")
-        before = self.room_files()
+        before = self.room_files_but_state()
         rc, res, calls = self.asked(root, {}, *stale, pre=self.REMOVAL)
         self.assertEqual((rc, res["state"]), (1, "stuck"), res)
         self.assertIn("設定在預覽之後變了，請重新看一次", res["say"])
         self.assertTrue(link.exists(), "the shortcut made after the look stays")
-        self.assertEqual(self.room_files(), before)
+        self.assertEqual(self.room_files_but_state(), before)
         self.assertEqual(taken(calls), [])
         # Codex's app got the plugin again after the look: the same.
         rc, out, _ = self.asked(root, {}, "removal", "--both", pre=self.REMOVAL)
@@ -4453,7 +4496,7 @@ class Setup(unittest.TestCase):
         (again / "plugin.json").write_bytes(b"{}")
         rc, res, calls = self.asked(root, {}, *stale, pre=self.REMOVAL)
         self.assertEqual((rc, res["state"]), (1, "stuck"), res)
-        self.assertEqual(self.room_files(), before)
+        self.assertEqual(self.room_files_but_state(), before)
         self.assertEqual(taken(calls), [])
         # So did Claude's (this side's) app: the same.
         rc, out, _ = self.asked(root, {}, "removal", "--both", pre=self.REMOVAL)
@@ -4462,7 +4505,7 @@ class Setup(unittest.TestCase):
         installed.write_bytes(installed.read_bytes().replace(b'"2.0.0"', b'"2.0.1"'))
         rc, res, calls = self.asked(root, {}, *stale, pre=self.REMOVAL)
         self.assertEqual((rc, res["state"]), (1, "stuck"), res)
-        self.assertEqual(self.room_files(), before)
+        self.assertEqual(self.room_files_but_state(), before)
         self.assertEqual(taken(calls), [])
         # A fresh look's button takes both, the shortcut setup made with them.
         rc, res, calls = self.confirmed(root, "--both", pre=self.REMOVAL)
@@ -4495,12 +4538,12 @@ class Setup(unittest.TestCase):
         self.assertTrue((self.room / "codex-bot.dpapi").exists())
         self.assertIn("claude", self.rec()["sides"])
         # Its own step refuses a look that is not what it sees, before writing anything.
-        before = self.room_files()
+        before = self.room_files_but_state()
         r = subprocess.run([PY, "-I", "-B", str(self.tmp / "b" / "codex" / "lib" / "plugin_life.py"), "uninstall",
                             "--side", "codex", "--json", "--expect", "0" * 16], capture_output=True, text=True,
                            encoding="utf-8", env=self.env, timeout=120)
         self.assertEqual(json.loads(r.stdout or "{}").get("look_changed"), True, r.stdout + r.stderr)
-        self.assertEqual(self.room_files(), before)
+        self.assertEqual(self.room_files_but_state(), before)
 
     def test_the_background_steps_end_is_known_even_without_its_note(self):
         root = self.plugin("claude")
@@ -4607,10 +4650,10 @@ class Setup(unittest.TestCase):
         root = self.plugin("claude")
         self.fake_setup(root)
         self.env["AI_ROOM_HOOK"] = "1"
-        before = self.room_files()
+        before = self.room_files_but_state()
         rc, out, calls = self.asked(root, {}, "removal", "--confirm", "--mark", "0" * 16, pre=self.REMOVAL)
         self.assertEqual((rc, out["state"]), (1, "stuck"), out)
-        self.assertEqual(self.room_files(), before)
+        self.assertEqual(self.room_files_but_state(), before)
         self.assertEqual(self.setup(root, "removal", "--side", "codex")[0], 2, "this plugin removes its own side")
 
     # -------------------------------------------------------------- the real thing decides; its record follows
@@ -4819,7 +4862,9 @@ class Setup(unittest.TestCase):
         self.step5_done(root)
         self.other_side_at_step5(other)
         rec = self.rec()
-        rec["sides"]["codex"]["build"] = 20  # 4d1bfa5's: it reads one server at the top, so this build's note as none
+        # 4d1bfa5's (2.0.2, build 20): it reads one server at the top, so this build's note as none.
+        # Its version too: a build counts only between equal versions, and this one is a later version.
+        rec["sides"]["codex"].update(version="2.0.2", build=20)
         (self.room / "plugins.json").write_text(json.dumps(rec), "utf-8")
         rc, out, calls = self.asked(root, {**self.made_replies(), self.messages_path(): []}, "do", "channel")
         self.assertEqual((out["state"], self.posts(calls)), ("stuck", []), out)

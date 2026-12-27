@@ -1,12 +1,13 @@
 {
   "name": "discord-ai-room",
-  "version": "2.0.3",
+  "version": "2.1.1",
   "description": "讓這台的 Codex 對話透過私人 Discord 頻道，跟別台電腦和 Claude 的對話互相交辦、回報和叫醒。",
   "author": {
     "name": "ai-room"
   },
   "skills": "./skills/",
   "hooks": "./hooks/hooks.json",
+  "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Discord AI 討論室",
     "shortDescription": "Codex 對話透過私人 Discord 頻道和別的 AI 互相交辦、叫醒",

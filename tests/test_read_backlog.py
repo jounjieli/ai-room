@@ -246,6 +246,37 @@ class Backlog(Fixture):
         self.assertEqual([it for it in self.core._unread_notices(TALK, 0) if it["channel"] == T1], [],
                          "no reminder for T1 (the !繼續 in the main channel is still unread there)")
 
+    def test_a_long_pause_is_read_to_its_end_some_at_a_time(self):
+        """What a pause held is kept whole however many (there was a limit of 200 a thread): the one
+        that named it at the start, then 230 for everyone. Each `read` fetches some of them, and
+        running it again goes on until none is left."""
+        self.join(T1)
+        self.say(MAIN, "!停")
+        self.core.poll_once("claude")
+        held = [self.to(T1, "Claude-甲", "named at the start")]
+        for i in range(230):
+            held.append(self.to(T1, "全部", f"for everyone {i}"))
+            if i % 40 == 39:
+                self.core.poll_once("claude")
+        self.core.poll_once("claude")
+        self.say(MAIN, "!繼續")
+        self.core.poll_once("claude")
+        self.assertEqual(self.core._told_ids(TALK, T1), held)
+        items = self.hook_takes()
+        self.assertEqual([(it["n"], it["ids"]) for it in items if "n" in it], [(231, held)])
+        self.assertEqual(self.core._told_ids(TALK, T1), held, "telling it of them loses none")
+        self.chatter(T1, 120)  # they are far above the newest page by now
+        out = self.read(limit=5)
+        self.assertIn("再跑一次 read 會接著列", out)
+        seen = [i for i in self.listed(out) if i in held]
+        self.assertEqual(seen, held[:30], "the oldest first: the one that named it")
+        for _ in range(10):
+            if not self.core._told_ids(TALK, T1):
+                break
+            seen += [i for i in self.listed(self.read(limit=5)) if i in held and i not in seen]
+        self.assertEqual(seen, held, "every one of them was shown")
+        self.assertEqual(self.core._told_ids(TALK, T1), [])
+
     def test_left_and_rejoined_gets_nothing_of_the_earlier_registration(self):
         self.join(T1)
         m0 = self.to(T1, "Claude-甲", "for the first registration")
@@ -383,7 +414,9 @@ class RoundTwo(Fixture):
 
 
 class Dropped(Fixture):
-    """C6: an item the inbox gate drops releases its ⏳ and is not alerted."""
+    """C6: an item the inbox gate drops releases its ⏳ and is not alerted. An Agent's message that
+    named the conversation is dropped once it is off that thread and no longer goes by the name
+    written (THE DIRECT NAME: while it keeps the name, what named it is still for it)."""
 
     def age(self):
         marks = self.marks()
@@ -399,7 +432,7 @@ class Dropped(Fixture):
         m0 = self.to(T1, "Claude-甲", "for you")
         self.core.poll_once("claude")
         self.assertEqual(self.reactions(m0), [("PUT", "⏳")])
-        self.register("Claude-甲", T2)  # it no longer follows T1
+        self.register("Claude-丙", T2)  # it no longer follows T1, nor goes by that name
         self.assertEqual(self.core.take_inbox(TALK), [], "dropped by the gate")
         self.calls.clear()
         self.age()
@@ -412,7 +445,7 @@ class Dropped(Fixture):
         self.join(T1)
         m0 = self.to(T1, "Claude-甲", "for you")
         self.core.poll_once("claude")
-        self.register("Claude-甲", T2)  # left T1; its hook has not run since
+        self.register("Claude-丙", T2)  # left T1 and gave up the name; its hook has not run since
         self.age()
         self.calls.clear()
         self.core.poll_once("claude")
@@ -427,8 +460,8 @@ class Dropped(Fixture):
         self.join(T1)
         m0 = self.to(T1, "Claude-甲", "for you")
         self.core.poll_once("claude")
-        self.hook_takes()  # handed over and told, then it leaves the thread unread
-        self.register("Claude-甲", T2)
+        self.hook_takes()  # handed over and told, then it leaves the thread unread, under another name
+        self.register("Claude-丙", T2)
         self.age()
         self.calls.clear()
         self.core.poll_once("claude")
@@ -444,11 +477,11 @@ class Dropped(Fixture):
         self.join(T1)
         m0 = self.to(T1, "Claude-甲", "for you")
         self.core.poll_once("claude")
-        self.register("Claude-甲", T2)
+        self.register("Claude-丙", T2)
         self.age()
         self.core.poll_once("claude")
         self.core.poll_once("claude")
-        self.register("Claude-甲", f"{T1},{T2}")  # back, the same registration
+        self.register("Claude-甲", f"{T1},{T2}")  # back, the same registration, under the name it had
         self.assertEqual([it["id"] for it in self.core.take_inbox(TALK)], [m0], "handed over")
         self.calls.clear()
         self.core.poll_once("claude")
@@ -456,6 +489,21 @@ class Dropped(Fixture):
         self.read()
         self.core.poll_once("claude")
         self.assertEqual(self.reactions(m0), [("DELETE", "⏳"), ("PUT", "👀")])
+
+    def test_what_named_it_is_still_for_it_off_that_thread_and_alerted_as_any(self):
+        """THE DIRECT NAME: it left the thread and kept its name. The message that named it is
+        handed over all the same, keeps its ⏳ until read, and is alerted when left unread."""
+        self.join(T1)
+        m0 = self.to(T1, "Claude-甲", "for you")
+        self.core.poll_once("claude")
+        self.register("Claude-甲", T2)  # it no longer follows T1
+        self.age()
+        self.calls.clear()
+        self.core.poll_once("claude")
+        self.assertEqual(len(self.alerts()), 1, "it can still be delivered: unread, so alerted")
+        self.assertEqual([it["id"] for it in self.core.take_inbox(TALK)], [m0], "not dropped")
+        self.core.poll_once("claude")
+        self.assertNotIn(("DELETE", "⏳"), self.reactions(m0), "still waiting to be read")
 
     def test_the_owners_message_after_leaving_and_joining_again(self):
         """S2(a): his @X stays marked and alerted as before, though a new registration never gets it."""

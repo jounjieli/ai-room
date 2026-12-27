@@ -2,7 +2,7 @@
 name: dcroom-manager
 description: "DC 平台的常駐小程式（回應 Discord 斜線指令、顯示機器人在線、管名牌身分組）：看它在哪一邊跑、有沒有連上，以及開、關、在 Claude 和 Codex 之間搬。擁有者打 $dcroom-manager，或說要開／關／搬常駐小程式時使用。先看、他確定了才改。"
 metadata:
-  version: "2.0.2"
+  version: "2.1.0"
 ---
 
 # 常駐小程式：看、開、關、搬

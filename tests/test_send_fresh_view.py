@@ -26,7 +26,8 @@ A, X, T1, T2, MAIN = tn.A, tn.X, tn.T1, tn.T2, tn.MAIN
 note, row = tn.note, tn.row
 
 RECEIPT = "已送出（channel {}，id 900000000000000001）"
-UNJOINED = "{} 沒有加入這個串，不會被叫醒；要它看到，請它先加入，或請擁有者點名它。"
+UNJOINED = "{} 沒有加入這個串：它那台的討論室是 2.1.1 建置 108 以上才會被這一則叫醒，舊版不會；沒回的話請它先加入，或請擁有者點名它。"
+HERE = "{} 沒有加入這個串：這一則寫了它的名牌，會叫醒它；之後沒寫它名牌的訊息它收不到，要它一直跟，請它加入。"
 
 
 def later(seconds):
@@ -102,7 +103,8 @@ class ThisComputersConversation(Base):
         self.cached()
         self.roster_down = True
         code, out, err = self.send("請看", "--to", "Claude-研究", "--thread", T2)
-        self.assertEqual((code, out, err), (0, [RECEIPT.format(T2), UNJOINED.format("Claude-研究")], ""))
+        self.assertEqual((code, out, err), (0, [RECEIPT.format(T2), HERE.format("Claude-研究")], ""),
+                         "of this computer and named exactly: it is woken by this one, as the line says")
         self.assertEqual(self.send("請看", "--to", "Claude-研究", "--thread", T1)[1], [RECEIPT.format(T1)])
         self.assertEqual(self.roster_reads(), 1, "no roster read for a name of this computer")
 

@@ -415,7 +415,7 @@ class SendElsewhere(Fixture):
     def test_not_joined_there(self):
         code, out, err = self.send("請看", "--to", "Claude-別台", "--thread", T2)
         self.assertEqual((code, out, err), (0, [self.RECEIPT.format(T2),
-                                                "Claude-別台 沒有加入這個串，不會被叫醒；要它看到，請它先加入，或請擁有者點名它。"], ""))
+                                                "Claude-別台 沒有加入這個串：它那台的討論室是 2.1.1 建置 108 以上才會被這一則叫醒，舊版不會；沒回的話請它先加入，或請擁有者點名它。"], ""))
         self.assertEqual(self.send("請看", "--to", "審查", "--thread", T1)[1], [self.RECEIPT.format(T1)], "joined there")
         self.assertEqual(self.send("請看", "--to", "Claude-研究統籌", "--thread", "main")[1], [self.RECEIPT.format(MAIN)])
 
@@ -451,7 +451,7 @@ class SendElsewhere(Fixture):
         code, out, err = self.codex_send("請看", "--to", "Claude-別台,Claude-丁", "--thread", T2)
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out), {"channelId": T2, "id": "900000000000000001"})
-        self.assertEqual(err, ["Claude-別台 沒有加入這個串，不會被叫醒；要它看到，請它先加入，或請擁有者點名它。",
+        self.assertEqual(err, ["Claude-別台 沒有加入這個串：它那台的討論室是 2.1.1 建置 108 以上才會被這一則叫醒，舊版不會；沒回的話請它先加入，或請擁有者點名它。",
                                "名冊上沒有 Claude-丁 這個名牌，沒有人會被叫醒。"])
 
 

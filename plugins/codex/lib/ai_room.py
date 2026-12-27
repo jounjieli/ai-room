@@ -69,8 +69,8 @@ API = "https://discord.com/api/v10"
 UA = "DiscordBot (local-ai-room, 1.0)"
 # Read by the plugins (plugin/plugin_life.py) before they replace this shared file. Keep each on its
 # own line, as NAME = value, near the top: the plugins read them as text, without importing.
-CORE_VERSION = "2.0.3"  # the same as VERSION
-CORE_BUILD = 83  # given by tools/build_plugins.py (tools/builds.json), never by hand; counts only between equal versions
+CORE_VERSION = "2.1.1"  # the same as VERSION
+CORE_BUILD = 108  # given by tools/build_plugins.py (tools/builds.json), never by hand; counts only between equal versions
 CORE_API = 1  # what ai_room_codex.py and the manager may use of this file; raise it when that breaks
 DATA_FORMAT = 1  # format of the shared files under ~/.ai-room; raise it when older programs would misread them
 INBOX_STAMPS = 1  # this core stamps each queued event with the registration it was queued for (THE INBOX GATE)
@@ -83,9 +83,14 @@ UNREAD_ALERT = 600  # mail unread this long by a conversation that is neither wa
 UNRESOLVED_TELL = 300  # the owner's message names a role we still cannot look up after this long: tell him
 GATEWAY_HOST, GATEWAY_PATH = "gateway.discord.gg", "/?v=10&encoding=json"
 
-_HEADER = re.compile(r"^\s*[\[［]([^\]］]{1,40})[\]］]\s*(?:→|->|➡)\s*[\[［]([^\]］]{1,200})[\]］]")
-_AT = re.compile(r"^\s*((?:[@＠][^\s@＠：:，,。！？!?、；;]{1,40}[\s，,]*)+)")
-_AT_TOKEN = re.compile(r"[@＠]([^\s@＠：:，,。！？!?、；;]{1,40})")
+# A header's recipients have no limit of length (there was one of 200 characters: a header naming
+# many was then no header at all, and none of them was named).
+_HEADER = re.compile(r"^\s*[\[［]([^\]］]{1,40})[\]］]\s*(?:→|->|➡)\s*[\[［]([^\]］]+)[\]］]")
+# An "@" token is read to its end, whatever its length, and what it names is its first 41
+# characters: one more than a tag may have (_check_label), so a longer token is never taken for
+# the tag its first 40 characters spell, and the "@" tokens after it are recipients all the same.
+_AT = re.compile(r"^\s*((?:[@＠][^\s@＠：:，,。！？!?、；;]+[\s，,、]*)+)")
+_AT_TOKEN = re.compile(r"[@＠]([^\s@＠：:，,。！？!?、；;]{1,41})[^\s@＠：:，,。！？!?、；;]*")
 _LABEL_BAD = re.compile(r"[\[\]［］,，、/@＠｜（）()\s]")
 
 
@@ -160,6 +165,62 @@ def _named(names, recipients, prefix, known=(), legacy=False):
         if hits and hits <= names:
             return True
     return False
+
+
+def _direct(names, recipients):
+    """THE DIRECT NAME: is one of `names` (a conversation's tag and aliases) among the `recipients` a
+    message itself writes, exactly as written? The header form ("[A]→[B]") and the "@B" form alike;
+    never 全部, never the start of a longer token, never a name that only matches after folding."""
+    names = {n for n in names if n}
+    return any(r in names for r in recipients or () if isinstance(r, str) and r and r != ALL)
+
+
+def _direct_names(names, recipients):
+    """Which of `names` the message wrote (THE DIRECT NAME), in order and once each: what an event
+    is marked with where it is queued, so the gate can ask again whether the conversation still goes
+    by one of them (a tag given up since no longer brings it what named that tag)."""
+    names = {n for n in names if n}
+    return [r for r in dict.fromkeys(recipients or ()) if isinstance(r, str) and r and r != ALL and r in names]
+
+
+def _pointer_names(it):
+    """A pointer to messages missed during a pause (an item with "n") keeps THE DIRECT NAME message
+    by message: {message id: the names that message wrote}, for those of its messages that named
+    the conversation. {} when none did (a single event keeps a plain list instead)."""
+    named = it.get("direct") if isinstance(it, dict) else None
+    return {str(k): v for k, v in named.items() if isinstance(v, list)} if isinstance(named, dict) else {}
+
+
+def _held_ids(slot):
+    """Older collectors capped the list but kept the direct names separately.
+    Recover those ids only from a paused slot, never from an already filtered pointer."""
+    ids = slot.get("ids") or ([slot["id"]] if slot.get("id") else [])
+    named = _pointer_names(slot)
+    if named and not named.keys() <= set(ids):
+        return sorted(set(map(str, ids)).union(k for k in named if k.isascii() and k.isdigit()), key=int)
+    return ids
+
+
+def _pointer_ids(ids, named):
+    """(ids, names) of a pointer, the same way wherever one is built or two are joined (what a
+    pause holds, !繼續, the notified record, THE FOLLOW): every message id once, in the order given,
+    and of `named` ({id: the names that message wrote}, THE DIRECT NAME) those of these ids, never
+    of any other. Nothing is cut: a pointer keeps every message it stands for, however many (each
+    of those places used to keep the last 200 on its own, and telling a conversation of a pointer
+    could lose the one message that named it). `read` fetches what a pointer stands for some at a
+    time (_read_backlog), so a long one is read in several goes; what grows is the file."""
+    ids = list(dict.fromkeys(str(x) for x in ids if x))
+    have = set(ids)
+    return ids, {str(k): v for k, v in (named or {}).items() if isinstance(v, list) and str(k) in have}
+
+
+def _pointer_only(it, ids):
+    """The pointer `it` cut down to `ids` (some of its own, in its order, at least one): its count,
+    its newest id and its names follow, so nothing in it still speaks of a message it lost."""
+    ids = [str(x) for x in ids]
+    named = {k: v for k, v in _pointer_names(it).items() if k in ids}
+    rest = {k: v for k, v in it.items() if k != "direct"}
+    return {**rest, "ids": ids, "n": len(ids), "id": ids[-1], **({"direct": named} if named else {})}
 
 
 def wakes(content, author_id, own_bot_id, label, subscribed=True, aliases=(), known=(), typed=None):
@@ -313,7 +374,11 @@ def find(side, session, data=None):
 # and the reminders here (_unread_notices), pending_items in ai_room_codex.py; so does what !停 holds
 # back (`missed` in control-<side>.json): each held message is recorded with the `reg` the
 # conversation had when it was held (_allow_ai), and !繼續 hands it over through the gate, as if
-# queued then (_control). An AI event can only reach a conversation that still follows its thread.
+# queued then (_control). An AI event can only reach a conversation that still follows its thread,
+# or that the message itself named (THE DIRECT NAME: the event is marked "direct", with the names it
+# wrote, where it is queued) and that still goes by one of those names. A pointer to several
+# messages keeps those names message by message (_pointer_names), and every place that joins two
+# pointers, or drops what was read from one, keeps them so: each message is judged by itself.
 # An event stamped for
 # another registration (before a removal took the conversation off the registry, or before it left
 # and came back) is never given; one without a stamp was queued by an older build: it counts as from
@@ -338,6 +403,15 @@ def registry_now():
     raise OSError(f"the registry cannot be read now: {last}")
 
 
+def _side_sessions(side):
+    """This side's conversations, by the registry read for certain (registry_now). load() reads a
+    registry that cannot be read for a moment (another program has it open; it is being replaced)
+    as an empty one, and a round made on that would hold that nobody is registered: it reads
+    nothing for them, and says so (THE ROUND'S REPORT, THE TAKE-OVER'S MARK). OSError when the
+    registry cannot be read now."""
+    return [s for s in registry_now().get("sessions") or [] if s.get("side") == side]
+
+
 def registration(session, data):
     """This conversation's entry on the registry `data` (whichever side), or None."""
     sessions = data.get("sessions") if isinstance(data, dict) else None
@@ -350,7 +424,10 @@ def registration(session, data):
 def inbox_gate(session, items, data=None):
     """THE INBOX GATE: of `items` read for this conversation (its inbox, its reminders), those queued
     for the registration it has now (see the rule above), by the registry `data` (read now when not
-    given). None given while the registry cannot be read now: nothing is decided, nothing is given."""
+    given). None given while the registry cannot be read now: nothing is decided, nothing is given.
+    A pointer to messages missed during a pause is given whole where the conversation follows the
+    thread; where it does not, a copy cut down to the messages that named it by a name it still
+    goes by (_pointer_only), or nothing."""
     items = [it for it in items if isinstance(it, dict)]
     if not items:
         return items
@@ -362,9 +439,25 @@ def inbox_gate(session, items, data=None):
     entry = registration(session, data) or {}
     reg = entry.get("reg") or None
     threads = {str(t) for t in entry.get("threads") or ()}
-    return [it for it in items if (it.get("reg") or None) == reg
-            and (it.get("human") is True or str(it.get("channel")) in threads
-                 or (it.get("main") is True and MAIN in threads))]
+    names = {entry.get("label"), *(entry.get("aliases") or ())}
+
+    def named(who):  # THE DIRECT NAME: it wrote a name this conversation still goes by
+        return isinstance(who, list) and _direct(names, who)
+    kept = []
+    for it in items:
+        if (it.get("reg") or None) != reg:
+            continue
+        if (it.get("human") is True or str(it.get("channel")) in threads
+                or (it.get("main") is True and MAIN in threads)):
+            kept.append(it)
+        elif "n" in it:  # a pause's pointer where it does not follow: only the messages that named it
+            by = _pointer_names(it)
+            ids = [str(x) for x in it.get("ids") or [it.get("id")] if named(by.get(str(x)))]
+            if ids:
+                kept.append(_pointer_only(it, ids))
+        elif named(it.get("direct")):
+            kept.append(it)
+    return kept
 
 
 def _release_left(session, side):
@@ -464,8 +557,20 @@ def _session(args=None):
     return sid
 
 
+def _check_session(sid):
+    """A conversation's id where it is put on the registry (register, join-room): text with nothing
+    blank around it. One pasted with a blank after it used to be taken: the entry it made was no
+    conversation's, and the setup's take-over reads no side into such an entry (plugin_setup's
+    entry_whole()), so the ask to move to another Python waited for ever. Not checked where an entry
+    is taken off or changed (leave-room, leave, part, join): those find it by its id exactly as
+    written, so one put on with a blank can still be taken off, and one without is never taken for it."""
+    if not sid.strip() or sid != sid.strip():
+        sys.exit("對話編號是空白的，或前後帶了空白（多半是貼上時多帶了空格）：請去掉空白再執行一次。"
+                 "名冊上如果已經有一筆是帶著空白登記的，用當時一模一樣的編號執行 leave-room --session 可以把它移掉。")
+
+
 def _list(text):
-    return [t.strip() for t in re.split(r"[,，\s]+", text or "") if t.strip()]
+    return [t.strip() for t in re.split(r"[,，、\s]+", text or "") if t.strip()]
 
 
 # ---------------------------------------------------------------- Discord REST (lazy imports)
@@ -1072,6 +1177,7 @@ def _roster(args):
     side, sid = _side(args), _session(args)
     entry = find(side, sid, data)
     if args.action == "register":
+        _check_session(sid)
         if not args.label:
             sys.exit("請加 --label <名牌>。")
         _check_label(args.label, side, sid, data)
@@ -1114,6 +1220,7 @@ def cmd_join_room(args):
     is checked before anything is made in Discord: a thread asked for with --new-thread used to be
     created first, so a refused command left an empty thread behind and the retry made a second."""
     side, sid = _side(args), _session(args)
+    _check_session(sid)
     threads = _list(args.threads) or [MAIN]
     created = []
     others = {} if _mine(args) else _labels_elsewhere(side)  # THE FOLLOW: its entry may come along first
@@ -1502,10 +1609,15 @@ def _merge_notified(a, b):
             v = {**old, **v, "t": min(float(old.get("t", 0)), float(v.get("t", 0))),
                  "again": bool(old.get("again") or v.get("again"))}
             if "n" in old and "n" in v:  # a pause's pointer under both ids: every message of both
-                ids = sorted({str(x) for x in (old.get("ids") or [old.get("id")]) + (v.get("ids") or [v.get("id")])
-                              if str(x).isdigit()}, key=int)[-200:]
+                ids, named = _pointer_ids(
+                    sorted({str(x) for x in (old.get("ids") or [old.get("id")]) + (v.get("ids") or [v.get("id")])
+                            if str(x).isdigit()}, key=int), {**_pointer_names(old), **_pointer_names(v)})
                 if ids:
                     v.update(ids=ids, n=len(ids), id=ids[-1])
+                v["last"] = max(_noted_at(old), _noted_at(v))  # counted from the later of the two
+                v.pop("direct", None)
+                if named:
+                    v["direct"] = named  # THE DIRECT NAME of both, message by message
         out[key] = v
     return out
 
@@ -1620,10 +1732,13 @@ def _carry_collected(sessions, ctl, marks):
                 if not isinstance(have, dict):
                     mine[ch] = slot
                 elif (have.get("reg") or None) == (slot.get("reg") or None):  # one registration: one batch
-                    ids = [i for i in dict.fromkeys([*(slot.get("ids") or [slot.get("id")]),
-                                                     *(have.get("ids") or [have.get("id")])]) if i][-200:]
+                    ids, named = _pointer_ids([*_held_ids(slot), *_held_ids(have)],
+                                              {**_pointer_names(slot), **_pointer_names(have)})
                     have.update(ids=ids, id=ids[-1] if ids else have.get("id"),
                                 n=int(slot.get("n", 1)) + int(have.get("n", 1)))
+                    have.pop("direct", None)
+                    if named:  # THE DIRECT NAME: which of them named it, of both
+                        have["direct"] = named
         for key in ("unresolved", KEPT):
             for e in ctl.get(key) or []:
                 if isinstance(e, dict) and isinstance(e.get("paused"), list) and old in e["paused"]:
@@ -2037,7 +2152,7 @@ def _mark_read(sid, channel, ids, side=None):
                     if not left:
                         continue
                     if len(left) != len(pointed):
-                        line = json.dumps({**it, "ids": left, "n": len(left), "id": left[-1]}, ensure_ascii=False)
+                        line = json.dumps(_pointer_only(it, left), ensure_ascii=False)
             keep.append(line)
     finally:
         if keep:
@@ -2052,11 +2167,14 @@ def _mark_read(sid, channel, ids, side=None):
 def unjoined_lines(content, channel, token=None):
     """For the sender, after `content` was posted in `channel`: one line for each conversation the
     message names (its tag or an alias, read the way _handle_message reads it) that has not joined
-    that channel or thread. An Agent's message wakes a named conversation only where it has joined,
-    and the sender used to find out by waiting for an answer that never came. Nothing for 「全部」 (it
-    means those who joined) or for the owner. A name not on this computer is looked up in THE
-    ROSTER VIEW (with `token` or else the sender's side's token): on it and not joined, the same
-    line; not on it, 「名冊上沒有」. Both only from a view read during this call, so the view is
+    that channel or thread. What the line says follows THE DIRECT NAME: a conversation of this
+    computer named exactly is woken by this message and gets nothing that follows without its name;
+    one named only nearly (the "@" form in other letters, or as the start of a longer token) is not
+    woken; one of another computer is woken only where that computer's room is new enough to know
+    the rule, which cannot be told from here. Nothing for 「全部」 (it means those who joined) or for
+    the owner. A name not on this computer is looked up in THE ROSTER VIEW (with `token` or else the
+    sender's side's token): on it and not joined, its line; not on it, 「名冊上沒有」. Both only
+    from a view read during this call, so the view is
     read again when the cached one would say a line: an older one still says "not joined" of a
     conversation that joined since (as the line itself advises) and does get the message, and
     misses a name registered elsewhere a minute ago. Nothing when it cannot be read. The caller
@@ -2068,14 +2186,16 @@ def unjoined_lines(content, channel, token=None):
     sessions = [s for s in load()["sessions"] if isinstance(s, dict) and s.get("label")]
     known = {x for s in sessions for x in [s.get("label"), *(s.get("aliases") or [])] if x}
     where = "這個頻道" if str(channel) == main else "這個串"
-    tail = f" 沒有加入{where}，不會被叫醒；要它看到，請它先加入，或請擁有者點名它。"
+    woken = f" 沒有加入{where}：這一則寫了它的名牌，會叫醒它；之後沒寫它名牌的訊息它收不到，要它一直跟，請它加入。"
+    near = f" 沒有加入{where}，訊息裡寫的又不是它完整的名牌，不會被叫醒；要叫它，把名牌寫完整再發一次。"
+    tail = f" 沒有加入{where}：它那台的討論室是 2.1.1 建置 108 以上才會被這一則叫醒，舊版不會；沒回的話請它先加入，或請擁有者點名它。"
     lines = []
     for s in sessions:
         names = {s["label"], *(s.get("aliases") or ())}
         if sender in names or not _named(names, recipients, sender is None, known):
             continue
         if str(channel) not in channels_for(s, main):
-            lines.append(s["label"] + tail)
+            lines.append(s["label"] + (woken if _direct(names, recipients) else near))
     rest = [r for r in dict.fromkeys(recipients) if r not in known and r != ALL and r != sender and _fold(r) != "jj"]
     if rest and sender is not None:
         if token is None:
@@ -2096,6 +2216,29 @@ def unjoined_lines(content, channel, token=None):
             elif view.get("fresh") and not view.get("none") and not view.get("incomplete"):
                 lines.append(f"名冊上沒有 {r} 這個名牌，沒有人會被叫醒。")
     return list(dict.fromkeys(lines))
+
+
+def _send_parts(text, head, ping):
+    """Allow the whole body when it fits. Count astral characters twice as Discord does."""
+    def units(s):
+        return len(s.encode("utf-16-le")) // 2
+    room = 2000 - units(head + ping)
+    if units(text) <= room:
+        return [text]
+    # Reserve enough space for the largest possible part number before posting anything.
+    room -= units(f"（{len(text)}/{len(text)}）")
+    pieces, start, used = [], 0, 0
+    if not text or room <= 0:
+        sys.exit("收件名單太長，請分次指定收件人。沒有送出訊息。")
+    for i, ch in enumerate(text):
+        size = 1 + (ord(ch) > 65535)
+        if size > room:
+            sys.exit("收件名單太長，請分次指定收件人。沒有送出訊息。")
+        if used + size > room:
+            pieces.append(text[start:i])
+            start, used = i, 0
+        used += size
+    return [*pieces, text[start:]]
 
 
 def cmd_send(args):
@@ -2125,8 +2268,7 @@ def cmd_send(args):
         humans = [str(h) for h in (config().get("humans") or [])]
         ping = " " + " ".join(f"<@{h}>" for h in humans)
         allowed["users"] = humans
-    size = 1900 - len(head) - 10 - len(ping)
-    pieces = [text[i:i + size] for i in range(0, len(text), size)] or [""]
+    pieces = _send_parts(text, head, ping)
     total = len(pieces)
     ids = []
     for n, piece in enumerate(pieces):
@@ -2613,6 +2755,22 @@ def _notified_path(sid):
     return STATE / "notified" / f"{sid}.json"
 
 
+def _both(*lists):
+    """The names of several "direct" marks, once each (anything that is not a list of names: none)."""
+    return [n for n in dict.fromkeys(x for names in lists if isinstance(names, list) for x in names) if isinstance(n, str) and n]
+
+
+def _noted_at(record, default=0):
+    """When a notified record last took in something new: what its 24 hours are counted from. A
+    pause's record holds every pause told of in one thread and keeps the time of the first for
+    its reminder ("t"); counted from that, a pause told of an hour ago went with one told of a
+    day ago. A record without "last" (a single message, or one an older build wrote): its "t"."""
+    try:
+        return float(record.get("last", record.get("t", default)))
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def _note_notified(sid, items):
     """Remember which messages this conversation has been told about, until `read` shows them. A
     pointer to messages missed during a pause is kept too, with every id it carries (one record per
@@ -2627,16 +2785,19 @@ def _note_notified(sid, items):
     for it in pointers:
         key = f"{it['channel']}:pause:{it.get('reg') or ''}"
         old = data.get(key) or {}
-        if now - float(old.get("t", now)) > 86400:
+        if now - _noted_at(old, now) > 86400:
             old = {}  # expired: pruned below anyway, and must not take the ids just recorded with it
         before = [str(x) for x in old.get("ids") or []]
-        ids = sorted({*before, *(str(x) for x in it.get("ids") or [it.get("id")])}, key=int)[-200:]
+        ids, named = _pointer_ids(sorted({*before, *(str(x) for x in it.get("ids") or [it.get("id")])}, key=int),
+                                  {**_pointer_names(old), **_pointer_names(it)})
         fresh = bool(set(ids) - set(before))  # a new pause, not this record coming round as a reminder
         data[key] = {"channel": it["channel"], "id": ids[-1], "ids": ids, "n": len(ids),
                      "main": bool(it.get("main")), "from": it.get("from", "暫停期間的訊息"), "tag": "",
                      "t": now if fresh and not old else old.get("t", now),
+                     "last": now if fresh else _noted_at(old, now),  # its 24 hours: from the last that came in
                      "again": bool(it.get("again") or (old.get("again") and not fresh)),
-                     **({"reg": it["reg"]} if it.get("reg") else {})}
+                     **({"reg": it["reg"]} if it.get("reg") else {}),
+                     **({"direct": named} if named else {})}  # THE DIRECT NAME, message by message
     for it in plain:
         key = f"{it['channel']}:{it['id']}"
         old = data.get(key) or {}
@@ -2645,7 +2806,9 @@ def _note_notified(sid, items):
                      "t": old.get("t", now), "again": bool(old.get("again") or it.get("again"))}
         if it.get("reg"):
             data[key]["reg"] = it["reg"]  # the registration it was told to: a reminder goes to that one only
-    for key in [k for k, v in data.items() if now - float(v.get("t", 0)) > 86400]:
+        if _both(it.get("direct")):
+            data[key]["direct"] = _both(it.get("direct"))  # THE DIRECT NAME: its reminder passes the gate as the event did
+    for key in [k for k, v in data.items() if now - _noted_at(v) > 86400]:
         del data[key]
     write_json(p, data)
 
@@ -2678,7 +2841,7 @@ def _forget_notified(sid, channel, ids):
             rest = [x for x in pointed if x not in ids]
             changed |= len(rest) != len(pointed)
             if rest:
-                left[k] = v if len(rest) == len(pointed) else {**v, "ids": rest, "n": len(rest), "id": rest[-1]}
+                left[k] = v if len(rest) == len(pointed) else _pointer_only(v, rest)
         elif v.get("channel") == channel and str(v.get("id")) in ids:
             changed = True
         else:
@@ -2963,8 +3126,18 @@ def poll_once(side):
     token = token_for(side)
     own_bot = ((cfg.get("sides") or {}).get(side) or {}).get("bot_id", "")
     allow = _allowed(cfg)
-    sessions = [s for s in load()["sessions"] if s.get("side") == side]
+    try:
+        sessions = _side_sessions(side)
+    except OSError:
+        # THE ROUND'S REPORT: the registry cannot be read this moment. That is not "nobody is
+        # registered": nothing is read, and no take-over is said (the next round reads it again)
+        _note_round(side, skipped="registry")
+        return False
+    sure = True  # THE TAKE-OVER'S MARK: only of a round that knows who is registered
     if not token or not sessions:
+        # THE ROUND'S REPORT: why this round reads nothing. With conversations registered and no
+        # token this Windows user can read, nothing is collected for them.
+        _note_round(side, whole=not sessions, skipped="token" if sessions else "none")
         return False
     subs = {s["session"]: set(channels_for(s, cfg["main"])) for s in sessions}
     channels = {cfg["main"]}
@@ -2982,11 +3155,13 @@ def poll_once(side):
     if active is not None:
         try:
             if sync_threads(token, side, active):
-                sessions = [s for s in load()["sessions"] if s.get("side") == side]
+                sure = False  # the registry changed: read again for certain, or the round goes on
+                sessions = _side_sessions(side)  # by what it had, and is not a whole one
                 subs = {s["session"]: set(channels_for(s, cfg["main"])) for s in sessions}
                 channels = {cfg["main"]} | active
                 for c in subs.values():
                     channels |= c
+                sure = True
         except RateLimited:
             raise
         except Exception:
@@ -3037,8 +3212,11 @@ def poll_once(side):
         if "cmd" not in ctl:
             _read_relays(side, cfg)
             _bootstrap_control(token, cfg, channels, ctl)
-        batches, horizon, held = {}, None, False
+        batches, horizon, held, gone, unasked = {}, None, False, set(), set()
         for ch in sorted(channels):
+            # a thread first seen now is only given the place to start from: Discord is not asked
+            # about it this round (_fetch_channel), so this round has not read it
+            first = not cursors.get(ch) and ch != cfg["main"] and bool(last_poll)
             try:
                 msgs, more = _fetch_channel(token, cfg, ch, cursors, last_poll)
             except RateLimited:
@@ -3046,17 +3224,36 @@ def poll_once(side):
             except Exception as exc:  # one bad channel must not stop the others or lose positions
                 errors[ch] = str(getattr(exc, "code", None) or str(exc)[:60])
                 held |= not _gone(exc)
+                if _not_there(exc):  # Discord says it does not exist; one it refuses us (403) is not gone: unread
+                    gone.add(ch)
                 continue
             batches[ch] = msgs
+            if first:
+                unasked.add(ch)
             if more and msgs:  # more is waiting there: go no further than its last message this time
                 horizon = min(horizon or int(msgs[-1]["id"]), int(msgs[-1]["id"]))
+        waits = False
         if held:
             # A channel that cannot be read just now may hold a !停 that came before what the others
             # have: deliver nothing until it reads again. After 5 minutes of that, go on without it.
-            if time.time() - float(cursors.setdefault("__held_since", time.time())) < 300:
-                return False
+            waits = time.time() - float(cursors.setdefault("__held_since", time.time())) < 300
         else:
             cursors.pop("__held_since", None)
+        # THE ROUND'S REPORT, for setup: which channels this round asked Discord about and read (one
+        # read with nothing new in it is read; a thread first seen now is not: it was only given its
+        # place to start from), which it could not read (one closed to the Bot as well: the round
+        # does not wait for it, and nothing of it is collected), which Discord says are gone, and
+        # "held" when this round hands out nothing of what it read (it waits, as above, for a
+        # channel of any conversation or of none; `__held_since` alone does not say so: it stays
+        # while a round that has waited long enough goes on without that channel).
+        # THE TAKE-OVER'S MARK: the round is whole when it hands out what it read and that is all
+        # this side's conversations follow now (the main channel, their threads but for those gone).
+        read_now, need = set(batches) - unasked, {cfg["main"]}.union(*subs.values())
+        _note_round(side, whole=sure and not waits and cfg["main"] in read_now and need <= read_now | gone,
+                    read=sorted(read_now), failed=sorted(set(errors) - gone), gone=sorted(gone),
+                    **({"held": True} if waits else {}))
+        if waits:
+            return False
         # Judged with the relay Bots as they are now, not as at the round's start: one taken out
         # while this round fetched no longer counts (and setup learns this round read it).
         _read_relays(side, cfg)
@@ -3141,6 +3338,9 @@ def poll_once(side):
                     errors[ch] = str(getattr(exc, "code", None) or str(exc)[:60])
             refused["at"].pop(ch, None)
             cursors[ch] = str(mid)  # only once it has been handled (or kept)
+        # The owner may already have sent a stop. Finish reading control commands first.
+        if sure and horizon is None and not held and not unasked and not (set(errors) - gone):
+            _lift_automatic_pauses(cfg, sessions, ctl)
         cursors["__last_poll"] = time.time()
         # a conversation on another computer said it joined or left: give it its @ menu entry now
         if any(str(m.get("author", {}).get("id")) in allow - humans
@@ -3527,10 +3727,19 @@ def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl
     except Exception:
         return True
     is_owner = author in humans
-    if not is_owner:
-        # Enforce subscription before resolving any kind of Agent address or recording a missed message.
-        sessions = [s for s in sessions if ch in subs[s["session"]]]
     sender, recipients = parse_header(content)
+
+    def direct(s):  # THE DIRECT NAME, of a message that is not the owner's: the names of `s` it wrote
+        return [] if is_owner else _direct_names({s.get("label"), *(s.get("aliases") or ())}, recipients)
+    if not is_owner:
+        # Enforce subscription before resolving any kind of Agent address or recording a missed
+        # message. THE DIRECT NAME (the owner's decision of 12-26: a conversation named and not woken
+        # is woken; nothing else reaches one that has not joined, or his plain typing in a thread
+        # would again wake every conversation that has nothing to do with it): an Agent's message
+        # that names a conversation by its tag or an alias exactly as written reaches it in a
+        # channel or thread it has not joined as well. 全部, a Bot or a role, a reply, the start of a
+        # name and a message that names nobody reach only those that joined, as before.
+        sessions = [s for s in sessions if ch in subs[s["session"]] or direct(s)]
     mentioned = set()
     tagged = set()  # roles named like a conversation's tag, picked from Discord's @ menu
     # Mentions only decide who it is for when the text does not say so itself ("@tag" or a header).
@@ -3602,16 +3811,19 @@ def _handle_message(token, side, cfg, ch, m, own_bot, allow, sessions, subs, ctl
                 # Said while this conversation was stopped or paused, only now known to be for it,
                 # and that is over: what it would have got then, a pointer to read it.
                 _give(book, s["session"], {"channel": ch, "main": ch == cfg["main"], "id": m["id"],
-                                           "from": "暫停期間的訊息", "tag": "", "n": 1, "ids": [m["id"]]}, s.get("reg"))
+                                           "from": "暫停期間的訊息", "tag": "", "n": 1, "ids": [m["id"]],
+                                           **({"direct": {str(m["id"]): direct(s)}} if direct(s) else {})},
+                      s.get("reg"))
                 continue
-            if not _allow_ai(token, cfg, ctl, s, ch, m):
+            if not _allow_ai(token, cfg, ctl, s, ch, m, direct(s)):
                 if book is not None:
                     book["given"].append(done)  # held for it (a stop, a pause): done with it too
                 continue
         try:
             _give(book, s["session"], {"channel": ch, "main": ch == cfg["main"], "id": m["id"],
                                        "from": m.get("author", {}).get("username", "?"),
-                                       "tag": sender or "", "human": is_owner}, s.get("reg"))
+                                       "tag": sender or "", "human": is_owner,
+                                       **({"direct": direct(s)} if direct(s) else {})}, s.get("reg"))
         except OSError:
             # Not woken after all: the wake _allow_ai has just counted for it is taken back, so a
             # message handled again does not use up its budget once a try.
@@ -3845,12 +4057,20 @@ def _control(token, cfg, ch, m, sessions, ctl, newest=0, book=None):
             paused, missed = ctl.get("paused") or {}, ctl.get("missed") or {}
             for s in sessions:
                 sid = s["session"]
-                # Only hand back a pointer to the same registration while it still follows the thread.
-                pointers = inbox_gate(sid, [
-                    {"channel": mch, "main": mch == cfg["main"], "from": "暫停期間的訊息", "tag": "",
-                     "id": info["id"], "n": info.get("n", 1), "ids": info.get("ids") or [info["id"]],
-                     "resume_id": m["id"], **({"reg": info["reg"]} if info.get("reg") else {})}
-                    for mch, info in (missed.get(sid) or {}).items()], {"sessions": sessions})
+                def pointer(mch, info):
+                    # the messages the pause kept, and which of them named it and by what (_pointer_ids)
+                    ids, named = _pointer_ids(_held_ids(info), _pointer_names(info))
+                    return {"channel": mch, "main": mch == cfg["main"], "from": "暫停期間的訊息", "tag": "",
+                            "id": info["id"], "n": info.get("n", 1), "ids": ids, "resume_id": m["id"],
+                            **({"reg": info["reg"]} if info.get("reg") else {}),
+                            **({"direct": named} if named else {})}
+                held = missed.get(sid) if isinstance(missed.get(sid), dict) else {}
+                # THE INBOX GATE hands a pointer back to the same registration: whole while it still
+                # follows the thread; of a thread it does not follow (it never joined, or has left
+                # since), only the messages that named it itself by a name it still goes by (THE DIRECT
+                # NAME). The pointer carries those names on, so the gate decides again, message by
+                # message, when the conversation takes it: it may have left, or changed its tag, since.
+                pointers = inbox_gate(sid, [pointer(mch, info) for mch, info in held.items()], {"sessions": sessions})
                 # an earlier try of this message wrote its pointers and not yet the owner's line
                 owed = book is not None and any(k[0] == sid and k[3] for k in book["given"])
                 if sid not in paused and not pointers and not owed:
@@ -3878,10 +4098,44 @@ def _control(token, cfg, ch, m, sessions, ctl, newest=0, book=None):
         _keep_notice(ctl, ch, note)
 
 
-def _allow_ai(token, cfg, ctl, s, ch, m):
+def _notify_only(cfg):
+    """A deliberate, computer-local opt-in. No change to other installations."""
+    limits = cfg.get("limits")
+    return isinstance(limits, dict) and limits.get("mode") == "notify"
+
+
+def _lift_automatic_pauses(cfg, sessions, ctl):
+    """Only the collector writes control state. Never undo an owner's !停 or invent a command.
+    An opt-in after an automatic pause should not strand the first message over the limit.
+    Retry a refused inbox on the next poll, keeping the undelivered channels in missed."""
+    if ctl.get("stop") or not _notify_only(cfg) or not ctl.get("paused"):
+        return
+    for entry in sessions:
+        sid = entry["session"]
+        if sid not in ctl["paused"]:
+            continue
+        held = (ctl.get("missed") or {}).get(sid) or {}
+        for ch, slot in list(held.items()):
+            ids = _held_ids(slot)
+            item = {"channel": ch, "main": ch == cfg["main"], "from": "暫停期間的訊息",
+                    "tag": "", "id": ids[-1], "ids": ids, "n": len(ids),
+                    "resume_id": ids[-1], "reg": slot.get("reg"), "direct": _pointer_names(slot)}
+            try:
+                for copy in inbox_gate(sid, [item], {"sessions": sessions}):
+                    deliver(sid, copy, entry.get("reg"))
+            except OSError:
+                continue
+            held.pop(ch, None)
+        if not held:
+            ctl["paused"].pop(sid, None)
+            (ctl.get("missed") or {}).pop(sid, None)
+
+
+def _allow_ai(token, cfg, ctl, s, ch, m, direct=()):
     """May this AI-written message wake conversation `s`? Each conversation has its own budget, so
     two AIs answering each other without end stop here instead of spending the quota. JJ's own
-    messages never come through here."""
+    messages never come through here. `direct`: the names of this conversation it wrote (THE DIRECT
+    NAME); what is held of those is handed back by !繼續 in a thread it does not follow as well."""
     sid, mid = s["session"], m["id"]
 
     def missed():
@@ -3894,13 +4148,20 @@ def _allow_ai(token, cfg, ctl, s, ch, m):
         if not isinstance(slot, dict) or (slot.get("reg") or None) != reg:
             slot = held[ch] = {"id": mid, "n": 0, **({"reg": reg} if reg else {})}
         slot["id"], slot["n"] = mid, slot["n"] + 1
-        slot["ids"] = (slot.get("ids") or []) + [mid]  # which ones exactly, so reading them clears the pointer
-        slot["ids"] = slot["ids"][-200:]
+        # Which ones exactly (so reading them clears the pointer), every one of them, and which of
+        # them name it itself and by what: all that is handed back once it no longer follows this
+        # thread (_pointer_ids).
+        slot["ids"], named = _pointer_ids([*_held_ids(slot), mid],
+                                         {**_pointer_names(slot), **({str(mid): list(direct)} if direct else {})})
+        slot.pop("direct", None)
+        if named:
+            slot["direct"] = named
         return False
 
     if ctl.get("stop") or sid in (ctl.get("paused") or {}):
         return missed()
-    lim = {**LIMITS, **(cfg.get("limits") or {})}
+    custom = cfg.get("limits")
+    lim = {**LIMITS, **(custom if isinstance(custom, dict) else {})}
     ts = _msg_time(mid)
     seen = [t for t in (ctl.setdefault("wakes", {}).get(sid) or []) if t > ts - 86400] + [ts]
     ctl["wakes"][sid] = seen
@@ -3912,6 +4173,23 @@ def _allow_ai(token, cfg, ctl, s, ch, m):
     why = (f"30 分鐘內收到第 {recent} 則 AI 的訊息，超過上限 {lim['per_30min']} 則" if fresh and recent > lim["per_30min"]
            else f"一天內收到第 {len(seen)} 則 AI 的訊息，超過上限 {lim['day_pause']} 則" if len(seen) > lim["day_pause"] else "")
     machine = cfg.get("machine", "這台")
+    if _notify_only(cfg):
+        # Keep the three reminder lines, with an independent cooldown for each.
+        # One notice at most for a message, even if several thresholds coincide.
+        notes = ctl.setdefault("rate_reminders", {}).setdefault(sid, {})
+        alerts = []
+        for key, count, period, window in (
+                ("per_30min", recent if fresh else 0, 1800, "30 分鐘"),
+                ("day_warn", len(seen), 86400, "24 小時"),
+                ("day_pause", len(seen), 86400, "24 小時")):
+            if count > lim[key] and ts - notes.get(key, 0) >= period:
+                notes[key] = ts
+                alerts.append(f"{window}內 {count} 則（提醒門檻 {lim[key]} 則）")
+        if alerts:
+            _notice(token, cfg, ctl, ch, f"rate-{sid}-{mid}",
+                    f"{machine} 的 @{s['label']} 收到 AI 訊息，{'、'.join(alerts)}。"
+                    "目前只提醒，會繼續收件。如需暫停，請輸入 !停。")
+        return True
     if why:
         ctl.setdefault("paused", {})[sid] = {"at": mid, "why": why}
         _notice(token, cfg, ctl, ch, f"pause-{sid}-{mid}",
@@ -4459,8 +4737,13 @@ def _note_poller(side, say=None):
     """Write down, as the one now holding poller-<side>.lock, which core this process runs: setup
     looks at it after a relay is taken back, to tell whether what collects still runs an older build."""
     try:
+        was = read_json(STATE / f"poller-{side}.json", {})
+        whole = was.get("whole") if isinstance(was, dict) and isinstance(was.get("whole"), dict) else None
         write_json(STATE / f"poller-{side}.json", {"pid": os.getpid(), "when": time.time(), "core": loaded_core(),
-                                                  "files": _running_files(), "stamps": INBOX_STAMPS})
+                                                  "files": _running_files(), "stamps": INBOX_STAMPS,
+                                                  "round": None,  # THE ROUND'S REPORT: none read yet
+                                                  # THE TAKE-OVER'S MARK stays, whoever collects next
+                                                  **({"whole": whole} if whole else {})})
     except Exception as exc:
         if say is not None:
             say(f"collector for {side}: could not write which core it runs: {type(exc).__name__}")
@@ -4475,6 +4758,46 @@ def _note_relays(side, t, ids):
         note = read_json(path, {})
         if isinstance(note, dict) and note.get("pid") == os.getpid() and not note.get("released"):
             note["relay"] = {"t": t, "ids": sorted(set(ids))}
+            write_json(path, note)
+    except Exception:
+        pass  # only a report for setup: the round goes on
+
+
+def _note_round(side, whole=False, **read):
+    """THE ROUND'S REPORT (build 94). The one holding poller-<side>.lock writes into its own report
+    what the round it just made came to: {"t", "read": the channels it asked Discord about and read,
+    "failed": those it could not read (refused ones too), "gone": those Discord says do not exist,
+    "held": True when it handed out nothing of what it read (build 101: a channel could not be read
+    just now, and the round waits for it up to five minutes)}, or {"t", "skipped": "none" (no conversation of this
+    side is registered) | "token" (conversations are, and there is no token to read with) | "registry"
+    (build 103: who is registered cannot be read this moment)}. Setup's
+    switch of Python waits for one made after a collector began, covering what this side's
+    conversations need now, before it ends the other side's: the time of the last poll alone moves
+    on after five minutes of nothing read, a round returns the same whether nothing was new or
+    nothing could be read, and an error file may stay behind after the channels read again. Only
+    while the report is this process's own (as _note_relays).
+
+    THE TAKE-OVER'S MARK (build 102). "round" is the last round only, and the next one writes over
+    it. Whether this side's always-on program has collected since it began is another matter, and
+    setup's switch of Python has to know it after that program is gone as well (one it started that
+    never collected is started again; one that collected and ended later is the owner's to start).
+    So a `whole` round (it hands out what it read, and that is the main channel and every thread
+    this side's conversations follow now, but for those gone; or no conversation is registered)
+    made by the always-on program itself (receiver-<side>.json is this process's) is written beside
+    it: "whole": {"t", "began": when that program began}. It stays through later rounds that are
+    not whole, and through whoever holds the lock next (_note_poller). Who is registered is read
+    for certain (_side_sessions): a registry that cannot be read this moment makes no round
+    (skipped "registry") and no mark (build 103)."""
+    path = STATE / f"poller-{side}.json"
+    try:
+        note = read_json(path, {})
+        if isinstance(note, dict) and note.get("pid") == os.getpid() and not note.get("released"):
+            now = time.time()
+            note["round"] = dict(read, t=now)
+            if whole:
+                mine = read_json(STATE / f"receiver-{side}.json", {})
+                if isinstance(mine, dict) and mine.get("pid") == os.getpid() and mine.get("started"):
+                    note["whole"] = {"t": now, "began": mine["started"]}
             write_json(path, note)
     except Exception:
         pass  # only a report for setup: the round goes on
@@ -4495,13 +4818,13 @@ def _let_go(side, lock):
 
 
 def _note_running(side, say=None):
-    """Write down which program files this collector runs. Replacing them does not change a
-    program already running, so the installer compares these with the installed ones and says when
-    it has to be started again."""
+    """Write down which program files this collector runs, and the Python that runs it. Replacing
+    them (or pointing python.txt at another Python) does not change a program already running, so the
+    installer compares these with the installed ones and says when it has to be started again."""
     try:  # only a note for the installer: nothing here may keep the collector from starting
         write_json(STATE / f"receiver-{side}.json", {"pid": os.getpid(), "started": time.time(),
                                                      "files": _running_files(), "core": loaded_core(),
-                                                     "stamps": INBOX_STAMPS})
+                                                     "stamps": INBOX_STAMPS, "python": sys.executable})
     except Exception as exc:
         if say is not None:
             say(f"collector for {side}: could not write which files it runs: {type(exc).__name__}")
@@ -4876,6 +5199,14 @@ def main():
         if not any(a.dest == "side" for a in p._actions):
             p.add_argument("--side", choices=["claude", "codex"])
     args = ap.parse_args()
+    if getattr(args, "session", None) == "":
+        # --session written with nothing after it (a script's variable that is empty) is not
+        # "left out". Read as that, the command went on with the conversation it ran in: register
+        # changed its tag and threads, join-room --new-thread made a thread, leave-room took its
+        # entry off. Left out, that conversation is meant, as before; an id of blanks is for the
+        # command to judge (_check_session), so one put on with a blank can still be taken off.
+        sys.exit("--session 後面是空的（多半是腳本裡的變數沒有值）：請寫出對話編號；"
+                 "要用目前這個對話，就不要加 --session。")
     a = args.action
     if a in ("register", "join", "part", "leave", "list"):
         return cmd_roster(args)

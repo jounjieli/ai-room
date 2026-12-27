@@ -72,8 +72,9 @@ class StopSaidAfterARefusedMessage(Fixture):
         self.assertEqual((self.ids(A), self.ids(B)), ([x], []), "甲 has what was said before the stop; 乙 nothing")
         ctl = self.control()
         self.assertEqual((ctl["cmd"], ctl["stop"]), (stop, True))
-        self.assertEqual(ctl["missed"], {B: {T1: {"id": y, "n": 1, "ids": [y], "reg": self.entries[1]["reg"]}}},
-                         "the thread's message is a missed message of the pause")
+        self.assertEqual(ctl["missed"], {B: {T1: {"id": y, "n": 1, "ids": [y], "reg": self.entries[1]["reg"],
+                                                  "direct": {y: [self.entries[1]["label"]]}}}},
+                         "the thread's message is a missed message of the pause (and it named 乙: THE DIRECT NAME)")
         self.assertEqual(self.switches(), ["已暫停"])
         self.assertEqual((self.positions(), self.notes()), ((stop, y), None))
         self.assertEqual((self.budget(A), self.budget(B)), (1, 0), "counted once, and not for the one held")

@@ -7,6 +7,13 @@ started: what the pass and setup would start is written down instead. The real s
 reached: scheduler() gives it only for this Windows account's own ~/.ai-room, and AI_ROOM_HOME points
 into a temporary folder.
 
+The start order: the task first, then Windows' shell opening the startup shortcut, and only then a
+start under the App (which ends with the App). The shell is a stand-in as well (SHELL): explorer.exe
+is never run, its ask is written down; the startup shortcut is a real one in this test's own APPDATA.
+What was tried and what was confirmed are said apart (start_tried, started_by): a step says "yes" only
+when the program was seen holding its own lock by the very process that step started, and which process
+that is, is read from the lock after a start, never taken from the start alone.
+
     python -m unittest tests.test_keep_task -v
 """
 import json
@@ -49,7 +56,9 @@ pl.start_apart = lambda argv, cwd=None: (_rec('apart', argv), Child())[1]
 S = fake_win32.Schtasks(sched_file, on_run=lambda: None if S.load().get('late') else pl.keep_pass())
 pl.SCHTASKS = S
 pl.ASK_WAIT, pl.ASK_LIFE = 1.0, 3.0
+ps.CONFIRM_WAIT = 0.3  # what a stand-in "starts" never holds a lock: not waited for long
 ps.WINDOWS = True
+real_write_shortcut = ps.write_shortcut
 ps.write_shortcut = lambda side, argv: False
 ps.room_ready = lambda side, step: ({'side': side, 'guild': '%s', 'channel': '%s', 'roster': None, 'bot_id': '1',
                                      '_token': 't'}, None)
@@ -58,6 +67,65 @@ told = []
 pl.discord_call = lambda side, token, method, path, body=None: told.append([side, method, path, body])
 pl.side_token = lambda side: 't'
 """ % (GUILD, CHANNEL)
+
+
+# The start order (task, then Windows' shell, then here): on top of PRE the shell is a stand-in too.
+# explorer.exe is never run: its ask is written down as 'shell', and `mode` says what the shell then
+# does ('up': the program holds its own lock and writes its note, in this very process; 'nothing';
+# 'refused': the ask itself fails; 'late': nothing in time, and its program holds the lock right
+# after setup has started its own). `who`: what Windows would say of a process (ps.process_facts).
+# `here='up'`: what setup itself starts comes up at once (it holds the lock, as this very process: Me);
+# starts_it('pass') is the same for what the pass of the task starts. Otherwise what is started is
+# Child, a process that is not there and never holds a lock.
+# The startup shortcut is the real one setup writes, in this test's own APPDATA.
+SHELL = """
+ps.write_shortcut = real_write_shortcut
+ps.SHELL_WAIT = 1.5
+held, during_ask = [], []
+ASKED = 4000000001
+def child_of(name, pid=77, began=-3600.0):
+    return {'created': time.time(), 'parent': name, 'parent_pid': pid, 'parent_created': time.time() + began, 'why': ''}
+def take(lock='receiver-claude.lock', note='receiver-claude.json'):
+    import msvcrt
+    f = open(pl.STATE / lock, 'a+')
+    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    held.append(f)
+    pl.write_json(pl.STATE / note, {'pid': os.getpid(), 'started': time.time()})
+class Me:
+    pid = os.getpid()
+def starts_it(kind, files=('receiver-claude.lock', 'receiver-claude.json')):
+    def start(argv, **kw):
+        _rec(kind, argv)
+        take(*files)
+        return Me()
+    return start
+def shell(mode, who=lambda pid: child_of('explorer.exe'), during=None, files=('receiver-claude.lock', 'receiver-claude.json'),
+          here=None):
+    def spawn(argv, **kw):
+        if Path(str(argv[0])).name.lower() != 'explorer.exe':
+            _rec('setup', argv)
+            if here == 'up':
+                take(*files)
+                return Me()
+            if mode == 'late':  # the shortcut's program, not the one started here, takes the lock now
+                take(*files)
+            return Child()
+        _rec('shell', argv)
+        assert kw.get('creationflags') == pl.NO_WINDOW, kw
+        if during:
+            during_ask.append(during())
+        if mode == 'refused':
+            raise PermissionError(13, 'Access is denied')
+        if mode == 'up':
+            take(*files)
+        class Asked:
+            pid = ASKED
+        return Asked()
+    ps.spawn = spawn
+    ps.process_facts = who
+def tried(got):
+    return [[s.get('what'), s['by'], s['result']] for s in (got.get('start_tried') or got.get('tried') or [])]
+"""
 
 
 def hold_lock(path):
@@ -146,6 +214,17 @@ class Keep(unittest.TestCase):
     def started(self, kind=None):
         data = json.loads(self.starts.read_text("utf-8")) if self.starts.exists() else []
         return [argv for k, argv in data if kind is None or k == kind]
+
+    def kinds(self):
+        """Who started what, in order: 'pass' (KEEP's pass), 'shell' (explorer.exe asked), 'setup' (here)."""
+        return [k for k, _ in (json.loads(self.starts.read_text("utf-8")) if self.starts.exists() else [])]
+
+    def startup(self):
+        return self.tmp / "appdata" / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+
+    def direct(self):
+        path = self.state / "keep-direct.json"
+        return json.loads(path.read_text("utf-8")) if path.exists() else {}
 
     def clear_starts(self):
         if self.starts.exists():
@@ -717,6 +796,635 @@ print(json.dumps(pl.keep_ask(S, 'codex', 'program', 'start')))
             "print(json.dumps(ps.do_start('codex', True)))", "codex")
         self.assertEqual(out["state"], "stuck")
         self.assertTrue(out["say"].startswith("收件程式啟動了，常駐小程式沒開成："), out["say"])
+
+    # -------------------------------------------------------------- the start order: task, shell, here
+
+    def test_order_the_task_first_and_nothing_else_when_it_starts_it(self):
+        self.install("claude")
+        out = self.code(SHELL + "shell('up')\npl.keep_start = starts_it('pass')\nout = ps.do_start('claude', False)\n"
+                                "out['me'] = os.getpid(); out['progress'] = ps.load_progress('claude')\nprint(json.dumps(out))")
+        self.assertEqual(out["say"], "step8")
+        f = out["facts"]
+        self.assertEqual(f["started_by"], "task")
+        self.assertEqual([[s["what"], s["by"], s["result"]] for s in f["start_tried"]], [["program", "task", "yes"]])
+        self.assertEqual((f["start_tried"][0]["pid"], f["start_tried"][0]["up"]), (out["me"], "yes"),
+                         "the process the pass's receipt names, seen holding the program's lock")
+        self.assertEqual(out["progress"]["started_pid"], out["me"])
+        self.assertEqual(self.kinds(), ["pass"], "neither the shell nor setup itself was asked")
+        self.assertEqual(self.direct(), {})
+        self.assertNotIn("started_say", f)
+        self.assertNotIn("comes_back", f)
+        self.assertNotIn("raw", f, "nothing failed: no raw cause")
+        self.assertTrue((self.startup() / "AI Room Claude (plugin).lnk").is_file(), "the shortcut is there all the same")
+
+    def test_a_step_says_yes_only_when_the_program_is_seen_up_by_its_own_process(self):
+        self.install("claude")
+        # The pass started a process (its receipt), which does not hold the program's lock: the route is
+        # the task's, on the receipt; that it is up is not said.
+        out = self.code(SHELL + "shell('up')\nprint(json.dumps(ps.do_start('claude', False)))")
+        f = out["facts"]
+        self.assertEqual(f["started_by"], "task", "the route, on the pass's own receipt")
+        self.assertEqual([[s["by"], s["result"], s["pid"], s["up"]] for s in f["start_tried"]], [["task", "unknown", 4000000000, "no"]])
+        self.assertEqual(f["start_tried"][0]["why"], "started as process 4000000000; it did not hold its lock within 0.3 s")
+        self.assertEqual(self.kinds(), ["pass"], "nothing more is started beside it")
+        # Started here, the same: launched is not up.
+        self.set_sched(fail=["run"])
+        self.clear_starts()
+        out = self.code(SHELL + "shell('refused')\nprint(json.dumps(ps.do_start('claude', False)))")
+        here = out["facts"]["start_tried"][-1]
+        self.assertEqual((here["by"], here["result"], here["pid"], here["up"]), ("direct", "unknown", 4000000000, "no"))
+        self.assertEqual(here["why"], "started as process 4000000000; it did not hold its lock within 0.3 s")
+        self.assertEqual(out["facts"]["started_by"], "direct", "the only process started: the route is known")
+        self.assertEqual(self.direct()["claude"]["pid"], 4000000000, "written down for the pass: it may still come up")
+        # The lock held by a process that is not the one the receipt names: not the task's "yes".
+        self.set_sched(fail=[])
+        self.clear_starts()
+        (self.state / "keep-direct.json").unlink()
+        out = self.code(SHELL + "shell('nothing', who=lambda pid: child_of('Codex.exe'))\n"
+                                "pl.keep_start = lambda argv: (_rec('pass', argv), take(), Child())[2]\n"
+                                "out = ps.do_start('claude', False)\nout['me'] = os.getpid()\nprint(json.dumps(out))")
+        f = out["facts"]
+        self.assertEqual(f["started_by"], "unknown")
+        self.assertEqual([[s["by"], s["result"]] for s in f["start_tried"]], [["task", "no"]])
+        self.assertEqual(f["start_tried"][0]["why"], f"started as process 4000000000, but the program's lock is held by "
+                                                     f"process {out['me']}, which is not it")
+        self.assertEqual(self.kinds(), ["pass"])
+        # The Python's own launcher was started, and started the process that holds the lock: that is it.
+        self.clear_starts()
+        out = self.code(SHELL + "shell('nothing', who=lambda pid: child_of(Path(ps.collector_argv('claude', False)[0]).name, pid=4000000000))\n"
+                                "pl.keep_start = lambda argv: (_rec('pass', argv), take(), Child())[2]\n"
+                                "out = ps.do_start('claude', False)\nout['me'] = os.getpid()\n"
+                                "out['progress'] = ps.load_progress('claude')\nprint(json.dumps(out))")
+        f = out["facts"]
+        self.assertEqual((f["started_by"], [[s["by"], s["result"]] for s in f["start_tried"]]), ("task", [["task", "yes"]]))
+        self.assertEqual(out["progress"]["started_pid"], out["me"], "the process that runs")
+
+    def test_order_the_task_then_the_shell_then_here(self):
+        self.install("claude")
+        self.code("pl.ensure_keep_task('claude', sys.executable)")
+        self.set_sched(fail=["run"])  # the task cannot be run: nobody answers the ask
+        out = self.code(SHELL + "shell('nothing', here='up')\nout = ps.do_start('claude', False)\n"
+                                "out['me'] = os.getpid(); out['progress'] = ps.load_progress('claude')\nprint(json.dumps(out))")
+        self.assertEqual(out["say"], "step8", "the answer's own words stay as they were")
+        f = out["facts"]
+        self.assertEqual([[s["what"], s["by"], s["result"]] for s in f["start_tried"]],
+                         [["program", "task", "no"], ["program", "shell", "unknown"], ["program", "direct", "yes"]])
+        self.assertEqual(f["started_by"], "direct", "only what was confirmed: the process started here holds the lock")
+        self.assertEqual(self.kinds(), ["shell", "setup"], "the shell before setup itself")
+        (explorer, link), = self.started("shell")
+        self.assertTrue(Path(explorer).is_absolute() and Path(explorer).name.lower() == "explorer.exe", explorer)
+        self.assertEqual(Path(link), self.startup() / "AI Room Claude (plugin).lnk", "the shortcut setup wrote, nothing else")
+        self.assertTrue(Path(link).is_file())
+        self.assertEqual([self.tail(a) for a in self.started("setup")], [self.program("claude")])
+        self.assertEqual(self.direct()["claude"]["pid"], out["me"], "written down as running under the App")
+        self.assertEqual(out["progress"]["started_pid"], out["me"])
+        task, shell, here = f["start_tried"]
+        self.assertIn("ask was withdrawn", task["why"])
+        self.assertIn("did not hold its lock within 1.5 s", shell["why"])
+        self.assertEqual((here["why"], here["pid"], here["up"]), ("", out["me"], "yes"))
+        self.assertIn("直接啟動", f["started_say"])
+
+    def test_the_shell_s_program_coming_up_after_the_wait_is_not_said_direct(self):
+        # The shell was asked and its program did not hold the lock in time, so setup started its own.
+        # Then the shell's program takes the lock (the one started here finds it held and ends by
+        # itself): the answer names the process that runs, never the one started here.
+        self.install("claude")
+        self.code("pl.ensure_keep_task('claude', sys.executable)")
+        self.set_sched(fail=["run"])
+        run = ("\nps.CONFIRM_WAIT = 3.0\nout = ps.do_start('claude', False)\n"
+               "out['me'] = os.getpid(); out['progress'] = ps.load_progress('claude')\nprint(json.dumps(out))")
+        out = self.code(SHELL + "shell('late')" + run)
+        f = out["facts"]
+        self.assertEqual(self.kinds(), ["shell", "setup"], "both were started: the program's own lock lets one run")
+        self.assertEqual(f["started_by"], "shell", "the process that holds the lock is the shell's child")
+        self.assertEqual([[s["by"], s["result"], s["pid"]] for s in f["start_tried"]],
+                         [["task", "no", None], ["shell", "yes", out["me"]], ["direct", "no", 4000000000]])
+        self.assertIn("only after the 1.5 s it was waited for", f["start_tried"][1]["why"])
+        self.assertEqual(f["start_tried"][2]["why"], f"started as process 4000000000, but the program's lock is held by "
+                                                     f"process {out['me']}, which is not it")
+        self.assertEqual(out["progress"]["started_pid"], out["me"], "the process that runs, not the one started here")
+        self.assertEqual(self.direct(), {}, "what runs is not under the App: nothing written down as such")
+        self.assertNotIn("started_say", f, "no warning that it stops with the App")
+        self.assertNotIn("comes_back", f)
+        # The process that took the lock is not seen to be the shell's child: no route is named.
+        self.clear_starts()
+        out = self.code(SHELL + "shell('late', who=lambda pid: child_of('Codex.exe'))" + run)
+        f = out["facts"]
+        self.assertEqual(f["started_by"], "unknown")
+        self.assertEqual([[s["by"], s["result"]] for s in f["start_tried"]], [["task", "no"], ["shell", "unknown"], ["direct", "no"]])
+        self.assertEqual(out["progress"]["started_pid"], out["me"])
+        self.assertEqual(self.direct(), {})
+        self.assertIn("看不出來", f["started_say"])
+        self.assertNotIn("直接啟動", f["started_say"])
+        # Up at the look before setup's own start, the shell's child: said so, and no second one started.
+        self.clear_starts()
+        out = self.code(SHELL + "shell('nothing')\nreal_shell_start = ps.shell_start\n"
+                                "ps.shell_start = lambda *a: (real_shell_start(*a), take())[0]" + run)
+        f = out["facts"]
+        self.assertEqual((f["started_by"], [[s["by"], s["result"]] for s in f["start_tried"]]),
+                         ("shell", [["task", "no"], ["shell", "yes"]]))
+        self.assertEqual(self.kinds(), ["shell"], "nothing was started here")
+        self.assertEqual(out["progress"]["started_pid"], out["me"])
+        # Neither holds the lock in time: two were started, either may still come up. No route is named,
+        # the one started here is written down for the pass (it may be the one), and nothing says "up".
+        self.clear_starts()
+        out = self.code(SHELL + "shell('nothing')\nps.CONFIRM_WAIT = 0.3\nprint(json.dumps(ps.do_start('claude', False)))")
+        f = out["facts"]
+        self.assertEqual(f["started_by"], "unknown")
+        self.assertEqual([[s["by"], s["result"]] for s in f["start_tried"]], [["task", "no"], ["shell", "unknown"], ["direct", "unknown"]])
+        self.assertEqual(self.direct()["claude"]["pid"], 4000000000)
+        self.assertIn("看不出來", f["started_say"])
+
+    def test_the_shell_starting_it_nothing_is_started_here(self):
+        self.install("claude")
+        self.code("pl.ensure_keep_task('claude', sys.executable)")
+        self.set_sched(fail=["run"])
+        out = self.code(SHELL + "shell('up')\nout = ps.do_start('claude', False)\n"
+                                "out['me'] = os.getpid(); out['progress'] = ps.load_progress('claude')\nprint(json.dumps(out))")
+        f = out["facts"]
+        self.assertEqual(f["started_by"], "shell")
+        self.assertEqual([[s["by"], s["result"]] for s in f["start_tried"]], [["task", "no"], ["shell", "yes"]])
+        self.assertEqual(f["start_tried"][1]["pid"], out["me"], "the process its own note names")
+        self.assertEqual(out["progress"]["started_pid"], out["me"])
+        self.assertEqual(self.kinds(), ["shell"], "no start by setup itself")
+        self.assertEqual(self.direct(), {}, "not written down as running under the App")
+        self.assertNotIn("started_say", f, "nothing to warn of")
+        self.assertEqual(out["say"], "step8")
+
+    def test_a_home_with_no_scheduler_asks_neither_the_task_nor_the_shell(self):
+        # As before build 82: a home that is not this account's own (a test's) reaches neither the real
+        # scheduler nor the real shell, though the shortcut is there.
+        self.install("claude")
+        out = self.code(SHELL + "pl.SCHTASKS = None\nshell('up')\nprint(json.dumps(ps.do_start('claude', False)))")
+        f = out["facts"]
+        self.assertTrue((self.startup() / "AI Room Claude (plugin).lnk").is_file())
+        self.assertEqual(self.kinds(), ["setup"], "one start, by setup itself")
+        self.assertEqual([[s["by"], s["result"], s["why"]] for s in f["start_tried"]],
+                         [["direct", "unknown", "started as process 4000000000; its lock is not held yet"]],
+                         "one look, nothing waited for: started is not up")
+        self.assertEqual((out["say"], f["started_by"], f["comes_back"]), ("step8", "direct", {"task": "no", "shortcut": "yes"}))
+        self.assertEqual(self.direct(), {}, "nothing written down, as before")
+        self.assertEqual(self.sched_data()["calls"], [], "the scheduler stand-in was not reached either")
+        self.assertIn("排程現在沒有開著，停了不會在幾分鐘內自己回來；下次登入 Windows 時會自己啟動。", f["started_say"])
+
+    def test_a_shell_that_cannot_be_asked_is_said_with_its_cause_and_setup_starts_it(self):
+        self.install("claude")
+        self.code("pl.ensure_keep_task('claude', sys.executable)")
+        self.set_sched(fail=["run"])
+        out = self.code(SHELL + "shell('refused')\nprint(json.dumps(ps.do_start('claude', False)))")
+        f = out["facts"]
+        self.assertEqual([[s["by"], s["result"]] for s in f["start_tried"]], [["task", "no"], ["shell", "no"], ["direct", "unknown"]])
+        self.assertIn("PermissionError", f["start_tried"][1]["why"])
+        self.assertIn("Access is denied", f["start_tried"][1]["why"], "the raw cause, not a guess")
+        self.assertEqual(f["started_by"], "direct")
+        self.assertEqual(self.kinds(), ["shell", "setup"])
+
+    def test_the_shell_opens_only_setup_s_own_shortcut_of_the_very_program(self):
+        self.install("claude")
+        self.code("pl.ensure_keep_task('claude', sys.executable)")
+        self.set_sched(fail=["run"])
+        # No shortcut of setup's own (PRE: none is written): the shell is not asked.
+        out = self.start("claude")
+        self.assertEqual([[s["by"], s["result"]] for s in out["facts"]["start_tried"]],
+                         [["task", "no"], ["shell", "no"], ["direct", "unknown"]])
+        self.assertEqual(out["facts"]["start_tried"][1]["why"], "no startup shortcut of setup's own")
+        self.assertEqual(self.kinds(), ["setup"], "explorer.exe was not asked")
+        # Setup's own shortcut, for another program than the one asked for: not opened.
+        self.clear_starts()
+        got = self.code(SHELL + "shell('up')\nargv = ps.collector_argv('claude', False)\nreal_write_shortcut('claude', argv)\n"
+                                "print(json.dumps(ps.start_resident('claude', 'program', [argv[0], '-B', 'x'], 'start')))")
+        self.assertEqual([[s["by"], s["result"]] for s in got["tried"]], [["task", "no"], ["shell", "no"], ["direct", "unknown"]])
+        self.assertIn("another program", got["tried"][1]["why"])
+        self.assertEqual(self.kinds(), ["setup"])
+        # The owner changed it since: it is his, and is not opened.
+        link = self.startup() / "AI Room Claude (plugin).lnk"
+        link.write_bytes(link.read_bytes() + b"owner")
+        self.clear_starts()
+        got = self.code(SHELL + "shell('up')\nargv = ps.collector_argv('claude', False)\n"
+                                "print(json.dumps(ps.start_resident('claude', 'program', argv, 'start')))")
+        self.assertEqual([[s["by"], s["result"]] for s in got["tried"]], [["task", "no"], ["shell", "no"], ["direct", "unknown"]])
+        self.assertEqual(self.kinds(), ["setup"])
+
+    def test_up_by_a_route_that_cannot_be_told_is_unknown_and_nothing_more_is_started(self):
+        self.install("claude")
+        self.code("pl.ensure_keep_task('claude', sys.executable)")
+        self.set_sched(fail=["run"])
+        run = "\nprint(json.dumps(ps.do_start('claude', False)))"
+        cases = [
+            ("the App's child", "lambda pid: child_of('Codex.exe')", "unknown"),
+            ("the explorer.exe asked here", "lambda pid: child_of('explorer.exe', pid=ASKED)", "unknown"),
+            ("an explorer.exe begun after the ask", "lambda pid: child_of('explorer.exe', began=60.0)", "unknown"),
+            # What Windows does for `explorer.exe <file>`: a new explorer.exe, started by its service host,
+            # opens the file. Of svchost.exe nothing but its name can be read (parent_seen).
+            ("a new explorer.exe begun after the ask, started by svchost.exe",
+             "lambda pid: child_of('explorer.exe', began=60.0) if pid == os.getpid() else"
+             " {'created': time.time(), 'parent': None, 'parent_pid': None, 'parent_created': None,"
+             " 'parent_seen': 'svchost.exe', 'why': 'the program that started it has ended, or may not be looked at'}", "shell"),
+            ("a new explorer.exe begun after the ask, started by the App",
+             "lambda pid: child_of('explorer.exe', began=60.0) if pid == os.getpid() else"
+             " dict(child_of('Codex.exe'), parent_seen='Codex.exe')", "unknown"),
+            ("a new explorer.exe begun after the ask, started by the explorer.exe asked here",
+             "lambda pid: child_of('explorer.exe', began=60.0) if pid == os.getpid() else"
+             " dict(child_of('explorer.exe', pid=ASKED), parent_seen='explorer.exe')", "unknown"),
+            ("cannot be read", "lambda pid: {'created': time.time(), 'parent': None, 'parent_pid': None,"
+                               " 'parent_created': None, 'why': 'the program that started it has ended'}", "unknown"),
+            ("the Python's launcher, started by the shell",
+             "lambda pid: child_of(Path(ps.collector_argv('claude', False)[0]).name, pid=78) if pid == os.getpid()"
+             " else child_of('explorer.exe')", "shell"),
+            ("the Python's launcher, started by the App",
+             "lambda pid: child_of(Path(ps.collector_argv('claude', False)[0]).name, pid=78) if pid == os.getpid()"
+             " else child_of('Codex.exe')", "unknown"),
+        ]
+        for name, who, by in cases:
+            with self.subTest(name):
+                self.clear_starts()
+                out = self.code(SHELL + f"shell('up', who={who})" + run)
+                f = out["facts"]
+                self.assertEqual(f["started_by"], by)
+                self.assertEqual([[s["by"], s["result"]] for s in f["start_tried"]],
+                                 [["task", "no"], ["shell", "yes" if by == "shell" else "unknown"]])
+                self.assertEqual(self.kinds(), ["shell"], "it is up: setup starts no second one")
+                self.assertEqual(self.direct(), {})
+                if by == "unknown":
+                    self.assertIn("not seen to be the shell's child", f["start_tried"][1]["why"])
+                    self.assertEqual(f["started_say"], "Claude 的收件程式這次是誰帶起來的看不出來（排程、捷徑或別的程式都有可能）："
+                                                       "Claude 關掉時它會不會跟著停，這裡不能確定。")
+                else:
+                    self.assertNotIn("started_say", f)
+        # Its lock held, its note naming no process begun since the ask: up, by nobody that can be named.
+        self.clear_starts()
+        out = self.code(SHELL + "shell('up', who=lambda pid: dict(child_of('explorer.exe'), created=time.time() - 600))" + run)
+        self.assertEqual(out["facts"]["started_by"], "unknown")
+        self.assertIn("names no process that began since the ask", out["facts"]["start_tried"][1]["why"])
+        self.assertEqual(self.kinds(), ["shell"])
+
+    def test_a_pass_that_comes_late_starts_nothing_beside_the_chain(self):
+        self.install("claude")
+        self.code("pl.ensure_keep_task('claude', sys.executable)")
+        self.set_sched(late=True)  # the task runs, its pass does not come: the ask is withdrawn
+        late = ("def late():\n"
+                "    locked = pl.lock_in_use('start-claude.lock')\n"
+                "    pl.KEEP_GRACE = 0.0\n"
+                "    pl.keep_pass()\n"  # the pass, only now: while the shell is being asked
+                "    return locked\n")
+        # Through `do start`, which holds start-claude.lock itself.
+        out = self.code(SHELL + late + "shell('nothing', during=late, here='up')\nout = ps.do_start('claude', False)\n"
+                                       "out['during'] = during_ask\nprint(json.dumps(out))")
+        self.assertEqual(out["during"], [True], "the chain ran under the start lock")
+        self.assertEqual(self.started("pass"), [], "the late pass started nothing")
+        self.assertEqual(self.kinds(), ["shell", "setup"], "one start by setup, none beside it")
+        self.assertEqual(out["facts"]["started_by"], "direct")
+        self.assertEqual(json.loads((self.state / "keep-ask.json").read_text("utf-8"))["asks"], {}, "withdrawn")
+        self.assertEqual(self.beat()["seen"]["claude"]["state"], "skipped", "the pass saw the start under way")
+        # Called without the lock: the chain takes it itself, and lets go of it after.
+        self.clear_starts()
+        (self.state / "keep-direct.json").unlink()
+        got = self.code(SHELL + late + "shell('nothing', during=late, here='up')\nargv = ps.collector_argv('claude', False)\n"
+                                       "real_write_shortcut('claude', argv)\n"
+                                       "got = ps.start_resident('claude', 'program', argv, 'start')\n"
+                                       "print(json.dumps([tried(got), got['by'], during_ask, pl.lock_in_use('start-claude.lock')]))")
+        self.assertEqual(got, [[[None, "task", "no"], [None, "shell", "unknown"], [None, "direct", "yes"]], "direct", [True], False])
+        self.assertEqual(self.started("pass"), [])
+        self.assertEqual(self.kinds(), ["shell", "setup"])
+        # The pass after the chain: setup started it a moment ago, so not again.
+        self.keep_pass()
+        self.assertEqual(self.started("pass"), [])
+
+    def test_what_came_up_meanwhile_is_not_started_again_nor_given_a_route(self):
+        self.install("claude")
+        self.code("pl.ensure_keep_task('claude', sys.executable)")
+        call = "got = ps.start_resident('claude', 'program', ps.collector_argv('claude', False), 'start')\n" \
+               "print(json.dumps([tried(got), got['by'], got['why'], got['pid'] == os.getpid()]))"
+        # Up before the chain began: nothing is tried, nothing started, no route named.
+        got = self.code(SHELL + "shell('up')\ntake()\n" + call)
+        self.assertEqual(got, [[], None, "", True])
+        self.assertEqual(self.kinds(), [])
+        self.assertEqual(len(self.verbs("run")), 0, "the task was not even asked")
+        # A pass took the ask and has not answered: it may be starting it. Setup starts nothing.
+        got = self.code(SHELL + "shell('up')\npl.keep_ask = lambda *a: {'state': 'taken'}\n" + call)
+        self.assertEqual(got, [[[None, "task", "unknown"]], "unknown", "", False])
+        self.assertEqual(self.kinds(), [])
+        # The ask unanswered, but the program came up meanwhile (a pass answering late, the sign-in
+        # shortcut, anybody): seen at the look before the shell is asked.
+        got = self.code(SHELL + "shell('nothing')\npl.keep_ask = lambda *a: take()\n" + call)
+        self.assertEqual(got, [[[None, "task", "no"]], "unknown", "", True])
+        self.assertEqual(self.kinds(), [], "neither the shell nor setup started a second one")
+        # The pass found it running already: started by neither.
+        got = self.code(SHELL + "shell('up')\npl.keep_ask = lambda *a: {'state': 'done', 'why': 'running', 'pid': 123}\n" + call)
+        self.assertEqual(got[:3], [[[None, "task", "no"]], "unknown", ""])
+        self.assertEqual(self.kinds(), [])
+        # The shell was asked and nothing was seen in time, then it is up at the look before setup's
+        # own start: no second one, and no route named.
+        self.set_sched(fail=["run"])
+        got = self.code(SHELL + "shell('nothing')\nreal_write_shortcut('claude', ps.collector_argv('claude', False))\n"
+                                "ps.shell_start = lambda *a: (take(), {'result': 'unknown', 'pid': None, 'why': 'not in time', 'up': False})[1]\n"
+                        + call)
+        self.assertEqual(got[:3], [[[None, "task", "no"], [None, "shell", "unknown"]], "unknown", ""])
+        self.assertEqual(self.kinds(), [], "no start by setup after it")
+        self.assertEqual(self.direct(), {})
+        # do start says the same in its facts, apart from what it tried.
+        out = self.code(SHELL + "shell('up')\npl.keep_ask = lambda *a: {'state': 'taken'}\nprint(json.dumps(ps.do_start('claude', False)))")
+        self.assertEqual(out["facts"]["started_by"], "unknown")
+        self.assertEqual([[s["by"], s["result"]] for s in out["facts"]["start_tried"]], [["task", "unknown"]])
+        self.assertIn("看不出來", out["facts"]["started_say"])
+        self.assertEqual(self.kinds(), [])
+        # That start is on its way: step 8 waits for it (just_started) and does not say it stopped, and
+        # pressing start again within that time starts nothing beside the pass.
+        got = self.code("p = ps.load_progress('claude')\nprint(json.dumps([ps.just_started(p), p.get('started_pending'), p.get('started_pid')]))")
+        self.assertEqual(got, [True, True, 0])
+        out = self.code(SHELL + "shell('up')\nprint(json.dumps(ps.do_start('claude', False)))")
+        self.assertEqual((self.kinds(), "start_tried" in out["facts"]), ([], False), "not started a second time meanwhile")
+        self.code("p = ps.load_progress('claude')\np['started_at'] -= ps.START_GRACE + 1\nps.save_progress('claude', p)")
+        self.assertEqual(self.code("print(json.dumps(ps.just_started(ps.load_progress('claude'))))"), False, "only for a moment")
+        # The next start that is not such a one takes the mark away (the task cannot be run here: the shell's).
+        out = self.code(SHELL + "shell('up')\nout = ps.do_start('claude', False)\n"
+                                "print(json.dumps(['started_pending' in ps.load_progress('claude'), out['facts']['started_by']]))")
+        self.assertEqual(out, [False, "shell"])
+
+    def test_a_start_lock_that_cannot_be_had_is_not_taken_for_the_caller_s(self):
+        self.install("claude")
+        self.code("pl.ensure_keep_task('claude', sys.executable)")
+        call = "got = ps.start_resident('claude', 'program', ps.collector_argv('claude', False), 'start')\n" \
+               "print(json.dumps([tried(got), got['by'], got['why'], got['pid']]))"
+        # Another process holds the lock of the operation (another start under way): nothing is started,
+        # by no route, and it is said.
+        self.hold("start-claude.lock")
+        got = self.code(SHELL + "shell('up')\n" + call)
+        self.assertEqual(got, [[], None, "正在安裝、搬移或啟動（start-claude.lock）", None])
+        self.assertEqual(self.kinds(), [], "neither the pass, nor the shell, nor setup started anything")
+        self.assertEqual(len(self.verbs("run")), 0, "the task was not even asked")
+        self.set_sched(fail=["run"])
+        self.assertEqual(self.code(SHELL + "shell('up')\n" + call)[:3], [[], None, "正在安裝、搬移或啟動（start-claude.lock）"])
+        self.assertEqual(self.kinds(), [])
+        # The helper's start, the same, by the lock of its own operation.
+        self.hold("helper-move.lock")
+        got = self.code("ps.helper_argv = lambda side: ps.collector_argv('claude', True)\n"
+                        "try:\n    ps.helper_start('claude')\n    print(json.dumps('started'))\n"
+                        "except OSError as exc:\n    print(json.dumps(str(exc)))")
+        self.assertEqual(got, "正在安裝、搬移或啟動（helper-move.lock）")
+        self.assertEqual(self.kinds(), [])
+        self.free("helper-move.lock")
+        self.free("start-claude.lock")
+        # The lock file cannot be opened at all: not held by the caller either.
+        got = self.code(SHELL + "shell('up')\nclass No:\n    def __init__(self, *a): pass\n"
+                                "    def __enter__(self): raise PermissionError(13, 'Access is denied')\n"
+                                "pl.FileLock = No\n" + call)
+        self.assertEqual(got, [[], None, "鎖檔 start-claude.lock 打不開（PermissionError）", None])
+        self.assertEqual(self.kinds(), [])
+        # Held by this very process's own operation (own_lock): the chain runs under it, as `do start` does.
+        self.set_sched(fail=[])
+        got = self.code(SHELL + "shell('up')\nwith ps.own_lock('start-claude.lock', 1.0, 'busy'):\n"
+                                "    held = sorted(ps.OWN_LOCKS)\n"
+                                "    got = ps.start_resident('claude', 'program', ps.collector_argv('claude', False), 'start')\n"
+                                "print(json.dumps([tried(got), got['by'], got['why'], held, sorted(ps.OWN_LOCKS), pl.lock_in_use('start-claude.lock')]))")
+        self.assertEqual(got, [[[None, "task", "unknown"]], "task", "", ["start-claude.lock"], [], False])
+        self.assertEqual(self.kinds(), ["pass"])
+
+    def test_the_helper_s_lock_held_while_this_side_does_not_collect_starts_no_second_one(self):
+        # The Claude side's program is the helper (it collects too). Its own lock is held, by one that is
+        # starting or ending, while this side's mail is not collected: no second one is started beside it,
+        # nothing is written down as started, and the answer says so instead of "it stopped after starting".
+        self.install("claude", helper="claude")
+        self.hold("manager.lock")
+        for why, change in (("the task cannot be run", {"fail": ["run"]}), ("the task could be asked", {"fail": []})):
+            with self.subTest(why):
+                self.set_sched(**change)
+                out = self.code("out = ps.do_start('claude', True)\nout['progress'] = ps.load_progress('claude')\nprint(json.dumps(out))")
+                self.assertEqual(out["state"], "waiting", out)
+                self.assertIn("常駐小程式已經有一個在跑", out["say"])
+                self.assertIn("沒有再啟動一個", out["say"])
+                self.assertEqual(out["action"]["args"], ["do", "start", "--side", "claude"], "the button to press again")
+                self.assertEqual(self.kinds(), [], "nothing started")
+                self.assertNotIn("start_tried", out["facts"])
+                self.assertNotIn("started_by", out["facts"])
+                self.assertEqual((out["progress"].get("started_pid"), "started_at" in out["progress"], out["progress"]["manager"]),
+                                 (None, False, True))
+        # Once that one has let go of the lock, the next press starts it.
+        self.free("manager.lock")
+        out = self.start("claude", True)
+        self.assertEqual(out["say"], "step8", out)
+        self.assertEqual([self.tail(a) for a in self.started()], [[str(self.room / "ai_room_manager.py")]])
+
+    def test_a_start_here_that_fails_is_not_said_started(self):
+        self.install("claude")
+        self.code("pl.ensure_keep_task('claude', sys.executable)")
+        self.set_sched(fail=["run"])
+        out = self.code("def no(argv, **kw):\n    raise PermissionError(13, 'Access is denied')\nps.spawn = no\n"
+                        "print(json.dumps(ps.do_start('claude', False)))")
+        self.assertEqual(out["state"], "stuck", out)
+        self.assertEqual(out["say"], "收件程式啟動不了（PermissionError）。再按一次試試。")
+        f = out["facts"]
+        self.assertNotIn("started_by", f, "nothing was started: no route is named")
+        self.assertEqual([[s["by"], s["result"]] for s in f["start_tried"]], [["task", "no"], ["shell", "no"], ["direct", "no"]])
+        self.assertIn("Access is denied", f["start_tried"][2]["why"])
+        self.assertNotIn("started_say", f)
+        self.assertEqual(self.direct(), {})
+        # The raw cause where a caller that shows or logs only `raw` finds it: every step that was not "yes".
+        self.assertIn("program direct no: PermissionError: [Errno 13] Access is denied", f["raw"])
+        self.assertIn("program task no: the task could not be run", f["raw"])
+        self.assertLessEqual(len(f["raw"]), 600)
+        # A raw the answer has already is left alone; an answer that is done gets none.
+        got = self.code(
+            "tried = [{'by': 'direct', 'result': 'no', 'why': 'x' * 900, 'pid': None}]\n"
+            "start = [{'what': 'program', 'side': 'claude', 'by': None, 'pid': None, 'why': '', 'tried': tried}]\n"
+            "print(json.dumps([ps.start_facts('claude', ps.answer(8, state, 's', facts), start)['facts'].get('raw')\n"
+            "                  for state, facts in (('stuck', {}), ('waiting', {}), ('stuck', {'raw': 'its own'}), ('done', {}), ('todo', {}))]))")
+        self.assertEqual([len(got[0]), got[0] == got[1], got[2:]], [600, True, ["its own", None, None]])
+
+    def test_the_direct_warning_promises_only_what_is_there(self):
+        self.install("codex")
+        # Every pair of the two facts, each of three: the words follow them.
+        got = self.code(
+            "out = {}\n"
+            "for task in ('yes', 'no', 'unknown'):\n"
+            "    for link in ('yes', 'no', 'unknown'):\n"
+            "        ps.comes_back = lambda side, *a, t=task, l=link: {'task': t, 'shortcut': l}\n"
+            "        a = ps.start_facts('codex', ps.answer(8, 'done', 'x'), [{'what': 'program', 'side': 'codex', 'by': 'direct',\n"
+            "                           'pid': 1, 'why': '', 'tried': [{'by': 'direct', 'result': 'yes', 'why': '', 'pid': 1}]}])\n"
+            "        assert a['say'] == 'x' and a['facts']['comes_back'] == {'task': task, 'shortcut': link}\n"
+            "        out[task + '/' + link] = a['facts']['started_say']\n"
+            "print(json.dumps(out))", "codex")
+        self.assertEqual(len(got), 9)
+        for key, say in got.items():
+            task, link = key.split("/")
+            with self.subTest(key):
+                self.assertTrue(say.startswith("Codex 的收件程式這次是在 Codex 裡直接啟動的：Codex 關掉時它會跟著停。"), say)
+                self.assertEqual("通常幾分鐘內會再把它叫起來" in say, task == "yes", "promised only with the task on")
+                self.assertEqual("排程現在沒有開著，停了不會在幾分鐘內自己回來" in say, task == "no")
+                self.assertEqual("排程現在查不到" in say and "幾分鐘內自己回來不確定" in say, task == "unknown")
+                self.assertEqual("下次登入 Windows 時會自己啟動" in say, link == "yes", "promised only with the shortcut there")
+                self.assertEqual("下次登入 Windows 時不會自己啟動" in say, link == "no")
+                self.assertEqual("捷徑現在讀不到" in say and "會不會自己啟動不確定" in say, link == "unknown")
+                self.assertEqual("要它回來，到 Codex 的設定面板（或打 $dcroom-setup）按「再啟動一次」。" in say, (task, link) == ("no", "no"))
+        # The two facts, read from what is there now.
+        look = "print(json.dumps(ps.comes_back('codex')))"
+        self.assertEqual(self.code("pl.SCHTASKS = None\n" + look, "codex"), {"task": "no", "shortcut": "no"}, "no scheduler here")
+        self.assertEqual(self.code(look, "codex"), {"task": "no", "shortcut": "no"}, "no task yet, no shortcut")
+        self.code("pl.ensure_keep_task('claude', sys.executable)", "codex")
+        self.assertEqual(self.code(look, "codex")["task"], "no", "the task is there, this side is not covered by it")
+        self.code("pl.ensure_keep_task('codex', sys.executable)\nreal_write_shortcut('codex', ps.collector_argv('codex', False))", "codex")
+        self.assertEqual(self.code(look, "codex"), {"task": "yes", "shortcut": "yes"})
+        name, was = self.ledger()["name"], self.sched_data()["tasks"]
+        for why, edit, want in [("switched off", lambda x: x.replace("<Enabled>true</Enabled></Settings>",
+                                                                     "<Enabled>false</Enabled></Settings>"), "no"),
+                                ("changed by the owner", lambda x: x.replace(" keep</Arguments>", " keep --mine</Arguments>"), "unknown"),
+                                ("deleted", None, "no")]:
+            with self.subTest(why):
+                tasks = dict(was)
+                if edit:
+                    tasks[name] = edit(was[name])
+                    self.assertNotEqual(tasks[name], was[name])
+                else:
+                    del tasks[name]
+                self.set_sched(tasks=tasks)
+                self.assertEqual(self.code(look, "codex")["task"], want)
+        self.set_sched(tasks=was, fail=["query"])
+        self.assertEqual(self.code(look, "codex")["task"], "unknown", "a look that fails is not 'no'")
+        self.set_sched(fail=[])
+        link = self.startup() / "AI Room Codex (plugin).lnk"
+        self.assertEqual(self.code("pl.held_shortcut = lambda side: {'path': 'x', 'lnk': []}\npl.our_shortcut = lambda side: None\n"
+                                   + look, "codex")["shortcut"], "unknown", "held open: cannot be read now")
+        # Asked of one program: the shortcut counts only while it starts that very program.
+        of = "argv = ps.collector_argv('codex', False)\nprint(json.dumps([ps.comes_back('codex', 'program', a)['shortcut'] " \
+             "for a in (argv, [argv[0], '-B', 'x'])]))"
+        self.assertEqual(self.code(of, "codex"), ["yes", "other"])
+        link.unlink()
+        self.assertEqual(self.code(look, "codex"), {"task": "yes", "shortcut": "no"})
+        self.assertEqual(self.code(of, "codex"), ["no", "no"])
+        # The words for a shortcut that starts another program, and for the Codex helper's third fact.
+        got = self.code(
+            "def say(back, what='program'):\n"
+            "    ps.comes_back = lambda side, *a: dict(back)\n"
+            "    return ps.start_facts('codex', ps.answer(8, 'done', 'x'), [{'what': what, 'side': 'codex', 'by': 'direct',\n"
+            "                          'pid': 1, 'why': '', 'tried': []}])['facts']['started_say']\n"
+            "print(json.dumps([say({'task': 'no', 'shortcut': 'other'}),\n"
+            "                  say({'task': 'no', 'shortcut': 'no', 'collector': 'yes'}, 'helper'),\n"
+            "                  say({'task': 'no', 'shortcut': 'no', 'collector': 'no'}, 'helper'),\n"
+            "                  say({'task': 'no', 'shortcut': 'yes', 'collector': 'unknown'}, 'helper'),\n"
+            "                  say({'task': 'yes', 'shortcut': 'yes', 'collector': 'yes'}, 'helper')]))", "codex")
+        again = "要它回來，到 Codex 的設定面板（或打 $dcroom-setup）按「再啟動一次」。"
+        self.assertEqual(got[0], "Codex 的收件程式這次是在 Codex 裡直接啟動的：Codex 關掉時它會跟著停。"
+                                 "排程現在沒有開著，停了不會在幾分鐘內自己回來；「啟動」資料夾裡設定放的捷徑啟動的是另一個程式，"
+                                 "下次登入 Windows 時不會自己啟動這一個。" + again)
+        self.assertEqual(got[1], "常駐小程式這次是在 Codex 裡直接啟動的：Codex 關掉時它會跟著停。"
+                                 "Codex 的收件程式在跑時，約 5 分鐘內會把它叫起來；「啟動」資料夾裡沒有設定放的捷徑，"
+                                 "下次登入 Windows 時不會自己啟動。", "the collector brings it back: not said to stay away")
+        self.assertTrue(got[2].endswith("排程現在沒有開著，停了不會在幾分鐘內自己回來；「啟動」資料夾裡沒有設定放的捷徑，"
+                                        "下次登入 Windows 時不會自己啟動。" + again), got[2])
+        self.assertIn("Codex 的收件程式有沒有在跑現在查不到，停了會不會在幾分鐘內自己回來不確定；下次登入 Windows 時會自己啟動。", got[3])
+        self.assertIn("排程開著，通常幾分鐘內會再把它叫起來；下次登入 Windows 時會自己啟動。", got[4])
+
+    def test_do_start_says_the_direct_start_with_what_brings_it_back(self):
+        # The task refused, no shortcut: nothing brings it back, and nothing is promised.
+        self.install("codex")
+        self.set_sched(fail=["create"])
+        out = self.start("codex")
+        f = out["facts"]
+        self.assertEqual((out["say"], f["started_by"], f["comes_back"]), ("step8", "direct", {"task": "no", "shortcut": "no"}))
+        self.assertEqual(f["started_say"], "Codex 的收件程式這次是在 Codex 裡直接啟動的：Codex 關掉時它會跟著停。"
+                                           "排程現在沒有開著，停了不會在幾分鐘內自己回來；「啟動」資料夾裡沒有設定放的捷徑，"
+                                           "下次登入 Windows 時不會自己啟動。要它回來，到 Codex 的設定面板（或打 $dcroom-setup）按「再啟動一次」。")
+        self.assertEqual([[s["by"], s["result"]] for s in f["start_tried"]], [["task", "no"], ["shell", "no"], ["direct", "unknown"]])
+        self.assertEqual(f["start_tried"][0]["why"], "the task is not the one the ledger knows, or is switched off: not run")
+        # The task on, the shortcut there, the run failing this once: both are said, as what is there.
+        self.set_sched(fail=["run"])
+        self.clear_starts()
+        (self.state / "keep-direct.json").unlink()
+        out = self.code(SHELL + "shell('nothing', files=('receiver-codex.lock', 'receiver-codex.json'), here='up')\n"
+                                "print(json.dumps(ps.do_start('codex', False)))", "codex")
+        f = out["facts"]
+        self.assertEqual((f["started_by"], f["comes_back"]), ("direct", {"task": "yes", "shortcut": "yes"}))
+        self.assertEqual(f["started_say"], "Codex 的收件程式這次是在 Codex 裡直接啟動的：Codex 關掉時它會跟著停。"
+                                           "排程開著，通常幾分鐘內會再把它叫起來；下次登入 Windows 時會自己啟動。")
+        self.assertEqual(self.kinds(), ["shell", "setup"])
+        # On the Claude side the words name Claude, and say less of what closing it does.
+        self.install("claude")
+        self.set_sched(fail=["run"])
+        self.clear_starts()
+        out = self.start("claude")
+        self.assertTrue(out["facts"]["started_say"].startswith(
+            "Claude 的收件程式這次是在 Claude 裡直接啟動的：Claude 關掉或更新時它可能跟著停。"), out["facts"]["started_say"])
+
+    def test_the_helper_s_own_start_is_said_apart(self):
+        self.install("codex", helper="codex")
+        self.hold("receiver-codex.lock")  # the collector runs: only the helper is started
+        stand = ("ps.HELPER_ONLINE = 3\n"
+                 "ps.helper_commands_back = lambda side: (True, '')\n"
+                 "def now():\n"
+                 "    up = any('ai_room_manager.py' in ' '.join(a) for k, a in json.load(open(starts_file)))\n"
+                 "    return {'chosen': 'codex', 'running': up, 'side': 'codex' if up else None, 'connected': up, 'beat_age': 1}\n"
+                 "ps.helper_now = now\n")
+        out = self.code(stand + "print(json.dumps(ps.do_start('codex', True)))", "codex")
+        f = out["facts"]
+        self.assertEqual(out["say"], "step8", out)
+        self.assertEqual(f["helper_started_by"], "task")
+        self.assertNotIn("started_by", f, "the collector ran already: not started, no route")
+        self.assertEqual([[s["what"], s["by"], s["result"]] for s in f["start_tried"]], [["helper", "task", "unknown"]],
+                         "what the pass started is not there: started, not seen up")
+        self.assertEqual(self.kinds(), ["pass"])
+        # The task cannot be run: the Codex helper has no shortcut of its own, so it is started here.
+        self.set_sched(fail=["run"])
+        self.clear_starts()
+        out = self.code(SHELL + stand + "shell('up')\nreal_write_shortcut('codex', ps.collector_argv('codex', False))\n"
+                                        "print(json.dumps(ps.do_start('codex', True)))", "codex")
+        f = out["facts"]
+        self.assertEqual(f["helper_started_by"], "direct")
+        self.assertEqual([[s["what"], s["by"], s["result"]] for s in f["start_tried"]],
+                         [["helper", "task", "no"], ["helper", "shell", "no"], ["helper", "direct", "unknown"]])
+        self.assertIn("another program", f["start_tried"][1]["why"], "the shortcut starts the collector, not the helper")
+        self.assertEqual(self.kinds(), ["setup"], "the collector's shortcut was not opened for the helper")
+        self.assertIn("helper", self.direct())
+        self.assertTrue(f["started_say"].startswith("常駐小程式這次是在 Codex 裡直接啟動的：Codex 關掉時它會跟著停。"), f["started_say"])
+        self.assertEqual(f["comes_back"], {"task": "yes", "shortcut": "yes", "collector": "yes"},
+                         "the Codex collector's own shortcut and the collector itself bring the helper back")
+
+    def test_the_direct_warning_is_about_the_very_program_started(self):
+        facts = ("b = len(ps.STARTED)\ngot = ps.start_resident(side, 'helper', ps.helper_argv(side), 'helper-move')\n"
+                 "print(json.dumps(ps.start_facts(side, ps.answer(None, 'done', 'x', {}), ps.STARTED[b:])['facts']))")
+        # The helper on the Claude side started here while the shortcut still starts the plain collector
+        # (it could not be rewritten): sign-in brings back the collector, not the helper.
+        self.install("claude", helper="claude")
+        self.code("pl.ensure_keep_task('claude', sys.executable)")
+        self.set_sched(fail=["run"])
+        f = self.code(SHELL + "shell('nothing')\nreal_write_shortcut('claude', ps.collector_argv('claude', False))\nside = 'claude'\n" + facts)
+        self.assertEqual((f["helper_started_by"], f["comes_back"]), ("direct", {"task": "yes", "shortcut": "other"}))
+        self.assertIn("「啟動」資料夾裡設定放的捷徑啟動的是另一個程式，下次登入 Windows 時不會自己啟動這一個。", f["started_say"])
+        self.assertNotIn("下次登入 Windows 時會自己啟動", f["started_say"])
+        # With the shortcut starting the helper, it is promised.
+        self.clear_starts()
+        f = self.code(SHELL + "shell('nothing')\nside = 'claude'\n" + facts.replace("b = len", "ps.shell_start = lambda *a: {'result': "
+                      "'no', 'pid': None, 'why': 'not asked in this test', 'up': False}\nreal_write_shortcut('claude', ps.helper_argv(side))\nb = len"))
+        self.assertEqual(f["comes_back"], {"task": "yes", "shortcut": "yes"})
+        self.assertIn("下次登入 Windows 時會自己啟動。", f["started_say"])
+
+    def test_the_codex_helper_started_here_is_brought_back_by_its_collector(self):
+        # The Codex side's helper started here, the task switched off, the Codex collector running: that
+        # collector starts the helper again within minutes, so it is not said to stay away.
+        facts = ("real_write_shortcut('codex', ps.collector_argv('codex', False))\nb = len(ps.STARTED)\n"
+                 "got = ps.start_resident('codex', 'helper', ps.helper_argv('codex'), 'helper-move')\n"
+                 "print(json.dumps(ps.start_facts('codex', ps.answer(None, 'done', 'x', {}), ps.STARTED[b:])['facts']))")
+        self.install("codex", helper="codex")
+        self.code("pl.ensure_keep_task('codex', sys.executable)", "codex")
+        data, name = self.sched_data(), self.ledger()["name"]
+        data["tasks"][name] = data["tasks"][name].replace("<Enabled>true</Enabled></Settings>", "<Enabled>false</Enabled></Settings>")
+        self.sched.write_text(json.dumps(data), "utf-8")
+        self.hold("receiver-codex.lock")
+        f = self.code(SHELL + "shell('nothing')\n" + facts, "codex")
+        self.assertEqual((f["helper_started_by"], f["comes_back"]), ("direct", {"task": "no", "shortcut": "yes", "collector": "yes"}))
+        self.assertEqual(f["started_say"], "常駐小程式這次是在 Codex 裡直接啟動的：Codex 關掉時它會跟著停。"
+                                           "Codex 的收件程式在跑時，約 5 分鐘內會把它叫起來；下次登入 Windows 時會自己啟動。")
+        # The collector not running: nothing brings it back within minutes, as it was said.
+        self.free("receiver-codex.lock")
+        self.clear_starts()
+        f = self.code(SHELL + "shell('nothing')\n" + facts, "codex")
+        self.assertEqual(f["comes_back"], {"task": "no", "shortcut": "yes", "collector": "no"})
+        self.assertEqual(f["started_say"], "常駐小程式這次是在 Codex 裡直接啟動的：Codex 關掉時它會跟著停。"
+                                           "排程現在沒有開著，停了不會在幾分鐘內自己回來；下次登入 Windows 時會自己啟動。")
+        # config.json no longer names Codex for the helper: its collector would not start it.
+        self.hold("receiver-codex.lock")
+        self.config()
+        got = self.code("print(json.dumps(ps.comes_back('codex', 'helper', ps.helper_argv('codex'))['collector']))", "codex")
+        self.assertEqual(got, "no")
 
 
 if __name__ == "__main__":

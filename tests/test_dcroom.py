@@ -147,10 +147,16 @@ def helper(side):
                 core.write_json(pl.STATE / "manager.json", {"side": side, "pid": os.getpid(), "beat": time.time()})
             elif plan.get("fail") != side:
                 app, ids = BOTS[side], {}
+                # As Discord keeps them: a command of that name is replaced, its id kept. A helper started
+                # again (a move gone back) registers after its wait for the collector's lock, seconds after
+                # the answer; counted anew each time, the old side showed 8 or 16 by how busy the computer was.
                 for name in pl.manager_commands():
-                    nid[0] += 1
-                    cmds[app][str(nid[0])] = name
-                    ids[name] = str(nid[0])
+                    cid = next((i for i, n in cmds[app].items() if n == name), None)
+                    if cid is None:
+                        nid[0] += 1
+                        cid = str(nid[0])
+                    cmds[app][cid] = name
+                    ids[name] = cid
                 core.write_json(pl.STATE / ("commands-%s.json" % side), {"app": app, "guild": G, "ids": ids})
                 core.write_json(pl.STATE / "manager.json", {"side": side, "pid": os.getpid(), "beat": time.time()})
             while pl.helper_side() == side and not stop.is_set():

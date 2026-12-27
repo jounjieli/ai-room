@@ -13,7 +13,7 @@ plugins compare (version, build), the build only between equal versions. Never a
 The ledger also keeps plugin_life.py's REMOVAL with a fingerprint of all the code a removal reaches
 from its entry points (REMOVAL_CODE): a change there with the same REMOVAL builds nothing and fails --check.
 
-The programs, skills and the Claude setup panel inside the plugins are copies: edit core/, claude/,
+The programs, skills and the two setup panels inside the plugins are copies: edit core/, claude/,
 codex/, manager/ and plugin/, then run this. The tests fail while plugins/ and the sources differ. The two plugins'
 manifests and the two marketplace files get their version from VERSION here too.
 
@@ -76,8 +76,17 @@ FILES = {  # (source in this repository, where it goes inside the plugin)
         ("codex/skill/dcroom-status/SKILL.md", "skills/dcroom-status/SKILL.md"),
         ("codex/skill/dcroom-manager/SKILL.md", "skills/dcroom-manager/SKILL.md"),
         ("codex/skill/dcroom-remove/SKILL.md", "skills/dcroom-remove/SKILL.md"),
+        # the Codex setup panel: an MCP server Codex starts as .mcp.json says (plugin.json names that
+        # file under mcpServers), its page and what finds Node for it. Outside lib/: none of it is a
+        # program the shared folder gets, so none of it is in bundle.json
+        ("codex/panel/server.mjs", "panel/server.mjs"),
+        ("codex/panel/page.html", "panel/page.html"),
+        ("codex/panel/launch.cmd", "panel/launch.cmd"),
+        ("codex/panel/mcp.json", ".mcp.json"),
     ],
 }
+# What the swap in main() replaces inside plugins/<side>: every top folder and top file a build writes.
+PARTS = ("bin", "lib", "skills", "hooks", "types", "panel", ".claude-plugin", ".codex-plugin", ".mcp.json")
 # Sources whose {{pin.<field>}} marks are filled from plugin/python_pin.json, the one pin: the Codex
 # guide downloads the same Python the panel does with PowerShell (no Python yet), so the text holds
 # the pin's values; tests/test_codex_guide.py checks the built text against the pin.
@@ -134,6 +143,56 @@ def fill_pin(text, pin):
     return PIN_MARK.sub(value, text)
 
 
+class CannotBuild(Exception):
+    """A source a build needs is not there, or cannot be used as it is. Nothing was written."""
+
+
+def mcp_problems(data, side):
+    """Why Codex could start no server from a .mcp.json's content `data` (a JSON object) once it sits
+    at the top of the `side` plugin, a line for each cause; [] when it can. It has to name at least
+    one server; each server a program (command, a string), its arguments (args, a list of strings) and
+    the plugin's own folder to start in (cwd "."), and every argument that names a file of the plugin
+    (it begins with a dot and a slash of either kind) has to name one this build puts there (FILES)."""
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict) or not servers:
+        return ["mcpServers 是空的或不是物件（Codex 啟動不了任何伺服器）"]
+    shipped = {dest for _, dest in FILES[side]}
+    out = []
+    for name, server in servers.items():
+        if not isinstance(server, dict) or not isinstance(server.get("command"), str) or not server["command"] \
+                or not isinstance(server.get("args"), list) or not all(isinstance(a, str) for a in server["args"]):
+            out.append(f"伺服器 {name} 的 command 要是字串、args 要是字串清單")
+            continue
+        if server.get("cwd") != ".":
+            out.append(f"伺服器 {name} 的 cwd 要是 \".\"（從外掛自己的資料夾啟動）")
+        for arg in server["args"]:
+            if arg.startswith((".\\", "./")) and arg.replace("\\", "/")[2:] not in shipped:
+                out.append(f"伺服器 {name} 要啟動 {arg}，外掛裡沒有這個檔")
+    return out
+
+
+def missing_sources(sides=("claude", "codex"), repo=REPO):
+    """Why a build cannot be made from `repo`: a line for each source of FILES that is not there, for
+    a .mcp.json source that is not a JSON object, and for one Codex could start no server from
+    (mcp_problems: no server, or one that starts a file the build does not put in the plugin). []
+    when it can."""
+    out = []
+    for side in sides:
+        for src, dest in FILES[side]:
+            if not (repo / src).is_file():
+                out.append(f"找不到 {src}（{side} 外掛的 {dest} 要從它產生）")
+            elif dest == ".mcp.json":
+                try:
+                    data = json.loads((repo / src).read_bytes().decode("utf-8"))
+                    if not isinstance(data, dict):
+                        raise ValueError("not an object")
+                except ValueError as exc:
+                    out.append(f"{src} 不是一個 JSON 物件（{side} 外掛的 {dest}）：{exc}")
+                else:
+                    out += [f"{src} 的{why}（{side} 外掛的 {dest}）" for why in mcp_problems(data, side)]
+    return out
+
+
 def core_constants(text):
     found = {name: value for name, _, value in CONSTANT.findall(text)}
     return found.get("CORE_VERSION", "0"), int(found.get("CORE_API", 0)), int(found.get("DATA_FORMAT", 0))
@@ -161,6 +220,9 @@ def build(out, version=None, core_version=None, core_api=None, needs=None, sides
           repo=REPO, data_format=None, build_no=None):
     """Write the plugins into out/<side>/ and the two marketplace files into out/.. (when out is
     repo/plugins). Overrides are for tests. `build_no`: the build number (default: the ledger's)."""
+    missing = missing_sources(sides, repo)
+    if missing:  # before anything is written: never a plugin with a part left out
+        raise CannotBuild("沒有建置：" + "；".join(missing))
     version = version or (repo / "VERSION").read_text("utf-8").strip()
     build_no = ledger()["build"] if build_no is None else int(build_no)
     for side in sides:
@@ -201,7 +263,7 @@ def build(out, version=None, core_version=None, core_api=None, needs=None, sides
         else:
             dump(root / ".codex-plugin" / "plugin.json", {
                 "name": NAME, "version": version, "description": DESCRIPTION[side], "author": AUTHOR,
-                "skills": "./skills/", "hooks": "./hooks/hooks.json",
+                "skills": "./skills/", "hooks": "./hooks/hooks.json", "mcpServers": "./.mcp.json",
                 "interface": {"displayName": "Discord AI 討論室",
                               "shortDescription": "Codex 對話透過私人 Discord 頻道和別的 AI 互相交辦、叫醒",
                               "developerName": AUTHOR["name"], "category": "Productivity"}})
@@ -378,6 +440,9 @@ def differences(a, b, rel=""):
 
 
 def check():
+    missing = missing_sources()
+    if missing:  # nothing can be built to compare with
+        return missing
     problems = ledger_problems()
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -388,6 +453,74 @@ def check():
             if not (REPO / rel).is_file() or (REPO / rel).read_bytes() != (tmp / rel).read_bytes():
                 diff.append(rel)
     return problems + diff
+
+
+class HalfSwapped(OSError):
+    """A swap stopped part-way, and some part could not be moved back: plugins/ is neither the old nor the new."""
+
+
+def swap_in(made, live, sides=("claude", "codex")):
+    """The parts a build wrote under made/<side> (PARTS) put in place of those under live/<side>: all
+    of them, or none. Every new part is first copied beside its place (<part>.new), while nothing
+    live is touched. Then each old part is moved aside (<part>.old) and the new one moved in, by
+    renaming only: Windows refuses to rename a folder while a program has a file open in it, so a
+    part in use stops the swap before anything is deleted. A failure moves back what was moved,
+    removes the copies and is raised (OSError): the plugins are as they were, the hand-written files
+    in them (KEPT) too; should a part not move back either, HalfSwapped (an OSError) names it. The
+    old parts are deleted only once every new one is in; those that could not be deleted are
+    returned ([] when all went). A <part>.old that a run killed between its two renames left as the
+    only copy is moved back first."""
+    def gone(path):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        elif path.exists() or path.is_symlink():
+            path.unlink()
+
+    plan, moved = [], []
+    try:
+        for side in sides:
+            for part in PARTS:
+                dest, built = live / side / part, made / side / part
+                new, old = dest.with_name(part + ".new"), dest.with_name(part + ".old")
+                if old.exists() and not dest.exists():
+                    old.rename(dest)
+                plan.append((dest, new, old))
+                gone(new)
+                gone(old)
+                if built.is_dir():
+                    shutil.copytree(built, new)
+                elif built.exists():
+                    new.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(built, new)
+        for dest, new, old in plan:
+            if dest.exists():
+                dest.rename(old)
+                moved.append((old, dest))
+            if new.exists():
+                new.rename(dest)
+                moved.append((dest, new))
+    except OSError as exc:
+        stuck = []
+        for now, was in reversed(moved):
+            try:
+                now.rename(was)
+            except OSError:
+                stuck.append(str(now))
+        for _, new, _ in plan:
+            try:
+                gone(new)
+            except OSError:
+                pass
+        if stuck:
+            raise HalfSwapped(f"{type(exc).__name__}: {exc}; not moved back: {', '.join(stuck)}") from exc
+        raise
+    left = []
+    for _, _, old in plan:
+        try:
+            gone(old)
+        except OSError:
+            left.append(old)
+    return left
 
 
 def main(argv=None):
@@ -410,27 +543,37 @@ def main(argv=None):
         why = removal_problem(ledger()["removal"], removal_now())
     except ValueError as exc:
         why = str(exc)
+    why = why or "；".join(missing_sources())  # nor a plugin with a source missing
     if why:
         print("沒有建置：" + why)
         return 1
     given = next_build()
+    # Build aside (the number goes into the copy being built: neither the ledger nor CORE_BUILD has to
+    # be written for it), then swap the generated parts in, all or none. Only once they are in are the
+    # ledger and CORE_BUILD written: a swap that fails leaves the number, the core and plugins/ as they were.
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        version = build(tmp, build_no=given["build"])
+        try:
+            left = swap_in(tmp, REPO / "plugins")
+        except HalfSwapped as exc:
+            print(f"換到一半停住，有的沒能放回去，plugins/ 現在新舊混在一起；建置號和 CORE_BUILD 照舊（{exc}）。"
+                  "關掉正在用 plugins/ 裡檔案的程式，再跑一次就會整個重換。")
+            return 1
+        except OSError as exc:
+            print(f"沒有換上去，plugins/、建置號和 CORE_BUILD 都照舊（{type(exc).__name__}: {exc}）。"
+                  "關掉正在用 plugins/ 裡檔案的程式，再跑一次。")
+            return 1
     if given != ledger():
         dump(LEDGER, given)
     core = REPO / "core" / "ai_room.py"
     text = core.read_bytes().decode("utf-8")
     if core_build_of(text) != given["build"]:
         core.write_bytes(patched_core(text, core_build=given["build"]).encode("utf-8"))
-    with tempfile.TemporaryDirectory() as tmp:  # build aside, then swap the generated parts in
-        tmp = Path(tmp)
-        version = build(tmp, build_no=given["build"])
-        for side in ("claude", "codex"):
-            for part in ("bin", "lib", "skills", "hooks", "types", ".claude-plugin", ".codex-plugin"):
-                dest = REPO / "plugins" / side / part
-                if dest.exists():
-                    shutil.rmtree(dest)
-                if (tmp / side / part).exists():
-                    shutil.copytree(tmp / side / part, dest)
     write_marketplaces(REPO, version)
+    if left:
+        print("新的都換上去了，換下來的舊資料夾沒刪掉，請手動刪除：" + "、".join(str(p) for p in left))
+        return 1
     print(f"兩個外掛都寫好了（{version}，建置 {given['build']}）。")
     return 0
 

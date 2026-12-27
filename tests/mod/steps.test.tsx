@@ -256,7 +256,9 @@ test('asking again stops once the pane is closed', async ($, on) => {
   expect(w.runs.slice(opened)).toEqual([check(6)])
 })
 
-test('asking again stops by itself after 15 minutes', async ($, on) => {
+// 179 asks in a row: how long it takes follows how busy the computer is (3.8 s on a quiet one, over
+// the 5 s a test gets by default on a busy one), so it is given more time; what it checks is counts.
+test('asking again stops by itself after 15 minutes', { timeoutMs: 30_000 }, async ($, on) => {
   const clock = mock.clock(on)
   const w = engine(on, standing(6), {
     [check(6).join(' ')]: said(6, 'waiting', '到 #ai-room 打 !我。', {}, act('check-6', '再檢查', ...check(6))),
@@ -461,7 +463,9 @@ test('step 7: only 登記這個對話 reaches the model, with 加入 Discord, th
   await pane.unmount()
 })
 
-test('step 7 gives up waiting after a while and offers the button again', async ($, on) => {
+// Many asks on the mocked clock here too: over the default 5 s on a busy computer (6 s measured), so it is
+// given more time; what it checks is that the button comes back and nothing is sent again.
+test('step 7 gives up waiting after a while and offers the button again', { timeoutMs: 60_000 }, async ($, on) => {
   const clock = mock.clock(on)
   const join = ['check', '--step', '7', '--side', 'claude', '--session', SID]
   const w = engine(on, standing(7, 'first', [join]), {

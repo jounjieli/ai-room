@@ -29,7 +29,13 @@ CODEX = "22222222-aaaa-4bbb-8ccc-000000000001"
 
 
 def line(label, where="這個串"):
-    return f"{label} 沒有加入{where}，不會被叫醒；要它看到，請它先加入，或請擁有者點名它。"
+    """What the sender is told of a conversation of this computer its message names exactly, where
+    that conversation has not joined (THE DIRECT NAME: it is woken by this one message)."""
+    return f"{label} 沒有加入{where}：這一則寫了它的名牌，會叫醒它；之後沒寫它名牌的訊息它收不到，要它一直跟，請它加入。"
+
+
+def near(label, where="這個串"):
+    return f"{label} 沒有加入{where}，訊息裡寫的又不是它完整的名牌，不會被叫醒；要叫它，把名牌寫完整再發一次。"
 
 
 def load_module(name, path):
@@ -158,6 +164,13 @@ class ClaudeSide(Fixture):
         self.registry([{"side": "claude", "session": ME, "label": "Claude-甲", "threads": ["main"]}])
         code, out, _ = self.send("記一下", "--to", "Claude-甲", "--thread", T2)
         self.assertEqual(out, [self.RECEIPT.format(T2)])
+
+    def test_a_name_written_only_nearly_is_told_apart(self):
+        """The "@" form in other letters reads as its name for the owner; an Agent's does not wake a
+        conversation that has not joined, and the sender is told so, not that it was woken."""
+        self.assertEqual(self.core.unjoined_lines("@claude-乙 請看", T2), [near("Claude-乙")])
+        self.assertEqual(self.core.unjoined_lines("@Claude-乙 請看", T2), [line("Claude-乙")])
+        self.assertEqual(self.core.unjoined_lines("@claude-乙 請看", T1), [], "where it has joined: nothing to say")
 
     def test_a_tag_that_only_begins_like_another_is_not_it(self):
         code, out, _ = self.send("請看", "--to", "Claude", "--thread", T2)

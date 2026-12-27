@@ -2,7 +2,7 @@
 name: dcroom-remove
 description: "DC 平台：移除這台電腦 Discord AI 討論室的 Codex 這一邊（或兩邊），先預覽會拿掉什麼、留什麼、要他自己做什麼，他確定了才移除。擁有者打 $dcroom-remove，或說「移除 DC 平台」時使用。"
 metadata:
-  version: "2.0.2"
+  version: "2.1.0"
 ---
 
 # 移除 DC 平台
@@ -42,4 +42,5 @@ $setup = '<外掛 lib 資料夾的完整路徑>\plugin_setup.py'
 
 - 照 `say` 原樣告訴他。它分三段說：這台的檔案、App 裡的外掛（Codex 的；兩邊都刪時也有 Claude 的）、最後整理；`facts.parts` 是同樣三段，每列「標籤：值」。`facts.by_hand` 有東西就一列一列給他，那是要他自己做的（例如在 Claude App 的 Code 分頁送出 `/plugin uninstall discord-ai-room@ai-room`）。
 - 外掛由背景的程式拿掉、讀回 App 的清單確認，再做最後整理。**你不要自己跑 `codex plugin remove`、`claude plugin uninstall`，也不要刪任何檔案或資料夾**（包括 `.ai-room`、`state`、系統暫存資料夾裡的 `ai-room-cleaner-…`）。
+- `facts.plugin_later` 是 true 時，外掛還在背景從 Codex 拿掉。**先告訴擁有者：確認拿掉之前別關閉或重開 Codex**。背景那支是在 Codex 底下啟動的，Codex 一關它就跟著停，外掛會留在 Codex 裡。這時候不要說「移除完成」，等下一條查到 `done` 再說。
 - `facts.plugin_out_check` 有東西時，等一下（約 15 秒）跑一次 `& $py -I -B $setup <它的參數>`，把它的 `say` 和 `facts.parts` 告訴他；`waiting` 就說還在背景拿掉，不要一直重跑。跑不起來（討論室的 Python 已經一起拿掉了）、或這個對話隨外掛一起結束，都沒關係：背景的程式會自己確認，之後再開討論室的任何部分也會確認。

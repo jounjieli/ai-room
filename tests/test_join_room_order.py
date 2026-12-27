@@ -12,6 +12,7 @@ import io
 import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -71,12 +72,12 @@ class JoinRoom(unittest.TestCase):
     def threads_made(self):
         return [body["name"] for method, path, body in self.calls if method == "POST" and path.endswith("/threads")]
 
-    def join(self, label=None, threads="", new=("12-17 新任務",), quiet=False):
+    def join(self, label=None, threads="", new=("12-17 新任務",), quiet=False, session=ME):
         """(what it was refused with or None, what it printed)."""
         out = io.StringIO()
         try:
             with redirect_stdout(out):
-                self.core.cmd_join_room(SimpleNamespace(side="claude", session=ME, threads=threads,
+                self.core.cmd_join_room(SimpleNamespace(side="claude", session=session, threads=threads,
                                                         new_thread=list(new) if new else None, label=label,
                                                         note="", quiet=quiet))
         except SystemExit as refused:
@@ -114,6 +115,75 @@ class JoinRoom(unittest.TestCase):
 
     def test_a_thread_that_is_not_under_the_room(self):
         self.refused("不是 #ai-room 底下的討論串", label="Claude-甲", threads=ELSEWHERE)
+
+    def test_an_id_with_a_blank_around_it_or_of_blanks_alone(self):
+        """Codex's review of cf364ea: an id pasted with a blank after it was taken and written, and the
+        entry it made was no conversation's. Refused before anything is made, by join-room and register."""
+        before = (self.home / "registry.json").read_bytes()
+        for sid in (ME + " ", " " + ME, "   ", ME + "\t"):
+            self.refused("前後帶了空白", label="Claude-甲", session=sid)
+            with self.assertRaises(SystemExit) as refused:
+                self.core.cmd_roster(SimpleNamespace(action="register", side="claude", session=sid,
+                                                     label="Claude-甲", threads="", note=""))
+            self.assertIn("前後帶了空白", str(refused.exception.code))
+        self.assertEqual((self.home / "registry.json").read_bytes(), before, "nothing was written")
+
+    def test_an_entry_put_on_with_a_blank_is_taken_off_by_its_id_as_written(self):
+        """What an older build wrote can still be removed, and only that entry: leave-room finds a
+        conversation by its id exactly, so the one registered without the blank stays."""
+        self.registry([{"side": "claude", "session": ME, "label": "Claude-甲", "threads": ["main"]},
+                       {"side": "claude", "session": ME + " ", "label": "Claude-貼錯", "threads": ["main"]}])
+        with redirect_stdout(io.StringIO()) as out:
+            self.core.cmd_leave_room(SimpleNamespace(side="claude", session=ME + " ", quiet=True))
+        self.assertIn("[Claude-貼錯] 已離開", out.getvalue())
+        left = json.loads((self.home / "registry.json").read_text("utf-8"))["sessions"]
+        self.assertEqual([(e["session"], e["label"]) for e in left], [(ME, "Claude-甲")])
+
+    def typed(self, *argv, here=ME):
+        """The command as typed, through the parser, in a conversation whose id is `here`:
+        (what it was refused with or None, what it printed)."""
+        out = io.StringIO()
+        with patch.object(sys, "argv", ["ai_room.py", *argv, "--side", "claude"]), \
+                patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": here}), redirect_stdout(out):
+            try:
+                self.core.main()
+            except SystemExit as refused:
+                return str(refused.code), out.getvalue()
+        return None, out.getvalue()
+
+    def test_a_session_written_with_nothing_after_it_is_not_this_conversation(self):
+        """Codex's review of 0191243: `--session=` (a script's variable that is empty) was read as
+        left out, and the command went on with the conversation it ran in: register changed its tag
+        and threads, join-room --new-thread made a thread, leave-room --quiet took its entry off, each
+        ending with 0. Refused as typed, before Discord is asked or anything is written."""
+        self.registry([{"side": "claude", "session": ME, "label": "Claude-甲", "threads": ["main", T1]}])
+        before = (self.home / "registry.json").read_bytes()
+        for argv in (["register", "--session=", "--label", "Claude-改"],
+                     ["register", "--session", "", "--label", "Claude-改"],
+                     ["join-room", "--session=", "--new-thread", "12-26 不該開"],
+                     ["leave-room", "--session=", "--quiet"],
+                     ["leave", "--session="], ["join", "--session=", "--threads", T1],
+                     ["part", "--session=", "--threads", T1], ["list", "--session="]):
+            self.calls.clear()
+            why, said = self.typed(*argv)
+            self.assertIsNotNone(why, argv)
+            self.assertIn("--session 後面是空的", why, argv)
+            self.assertEqual((self.calls, said), ([], ""), argv)
+            self.assertEqual((self.home / "registry.json").read_bytes(), before, argv)
+
+    def test_a_session_left_out_is_this_conversation_and_one_with_a_blank_is_for_the_command(self):
+        """What the refusal above must not change. Left out: the conversation the command runs in,
+        as before. Blanks only, or one around the id: not refused by the parser, so register and
+        join-room say why themselves and leave-room still takes off what an older build wrote."""
+        self.registry([{"side": "claude", "session": ME, "label": "Claude-甲", "threads": ["main"]},
+                       {"side": "claude", "session": ME + " ", "label": "Claude-貼錯", "threads": ["main"]}])
+        why, _ = self.typed("register", "--session", "   ", "--label", "Claude-改")
+        self.assertIn("前後帶了空白", why)
+        why, said = self.typed("leave-room", "--session", ME + " ", "--quiet")
+        self.assertEqual((why, "[Claude-貼錯] 已離開" in said), (None, True), said)
+        why, said = self.typed("leave-room", "--quiet")
+        self.assertEqual((why, "[Claude-甲] 已離開" in said), (None, True), said)
+        self.assertEqual(json.loads((self.home / "registry.json").read_text("utf-8"))["sessions"], [])
 
     def test_the_registry_being_updated_by_someone_else(self):
         held = self.core.try_lock(self.core.STATE / "registry.lock")

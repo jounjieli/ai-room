@@ -575,6 +575,31 @@ class Collected(Fixture):
         self.assertEqual([(it["channel"], it["ids"]) for it in items if "n" in it], [(T1, [self.held, more])])
         self.assertEqual(len(items), 2, "what it missed, and the owner's switch")
 
+    def test_what_named_it_while_held_under_both_ids_is_one_record(self):
+        """THE DIRECT NAME is kept message by message in what a pause holds: joined as the ids are."""
+        later = str(int(self.held) + 4096)
+        self.control(missed={
+            OLD: {T1: {"id": self.held, "n": 1, "ids": [self.held], "reg": "r1", "direct": {self.held: ["Claude-甲"]}}},
+            NEW: {T1: {"id": later, "n": 1, "ids": [later], "reg": "r1", "direct": {later: ["監督"]}}}})
+        self.follow()
+        self.poll()
+        self.assertEqual(self.control()["missed"], {NEW: {T1: {
+            "id": later, "n": 2, "ids": [self.held, later], "reg": "r1",
+            "direct": {self.held: ["Claude-甲"], later: ["監督"]}}}})
+
+    def test_what_was_held_under_both_ids_is_kept_whole_beyond_two_hundred(self):
+        """Nothing of what a pause holds is cut when two ids are joined (there was a limit of 200)."""
+        first = [str(int(self.held) + 4096 * i) for i in range(1, 151)]
+        second = [str(int(self.held) + 4096 * i) for i in range(151, 301)]
+        self.control(missed={
+            OLD: {T1: {"id": first[-1], "n": 150, "ids": first, "reg": "r1", "direct": {first[0]: ["Claude-甲"]}}},
+            NEW: {T1: {"id": second[-1], "n": 150, "ids": second, "reg": "r1", "direct": {second[-1]: ["監督"]}}}})
+        self.follow()
+        self.poll()
+        self.assertEqual(self.control()["missed"], {NEW: {T1: {
+            "id": second[-1], "n": 300, "ids": first + second, "reg": "r1",
+            "direct": {first[0]: ["Claude-甲"], second[-1]: ["監督"]}}}})
+
     def test_the_id_changes_while_a_poll_is_in_progress(self):
         mail = self.say(MAIN, "for everyone here, said just before the id changed")
         more = self.ai(T1, "an AI's, held by the pause")
