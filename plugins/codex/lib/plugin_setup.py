@@ -1969,6 +1969,9 @@ def check_step4(side, recheck=True):
                                   "按「再開一次金鑰視窗」，再貼一次金鑰。", facts, window_button(side, again=True))
     if problems:
         return answer(4, "stuck", problem_text(problems) + "改好後按「打開金鑰視窗」再貼一次。", facts, window_button(side))
+    used = in_use_answer(side, facts)
+    if used:
+        return used
     return answer(4, "todo", "到 Developer Portal 的 Bot 頁按 Reset Token、Copy，再按「打開金鑰視窗」，"
                              "在跳出來的小視窗貼上（只會顯示 *）。金鑰不會經過這個對話。", facts, window_button(side))
 
@@ -8212,26 +8215,71 @@ def room_status(side):
 # ---------------------------------------------------------------- where setup stands (the panel's band)
 
 def in_use_before(side, progress):
-    """SET UP BEFORE THIS SETUP (build 112): this side's Bot, token and conversations were put in place
-    before the plugins had a setup, and are in use: there is nothing to do again. Before this such a
-    side stood at step 4 for good, and the panel told its owner to make the Bot again and reset its
-    token, which cuts off the one in use. Read from files only, all of it needed: nothing this setup
-    keeps for the side (one begun here goes on here), its Bot known, its token there (the Claude
-    side's read, and that Bot's; the Codex program's own is only looked for), a conversation
-    registered, and mail collected with it once."""
+    """SET UP BEFORE THIS SETUP (build 112): this side's Bot and token were put in place before the
+    plugins had a setup, and are in use: there is nothing to do again. Before this such a side stood at
+    step 4 for good, and the panel told its owner to make the Bot again and reset its token, which cuts
+    off the one in use. True, False, or None: a file that would tell is there and cannot be read now,
+    which is never "not set up" (IN_USE_UNSURE). Files only, all of it needed: nothing this setup keeps
+    for the side (one begun here goes on here), mail collected once, its Bot known, its token there (the
+    Claude side's read, and that Bot's; the Codex program's own is only looked for). Not the registry:
+    a broken one says nothing of the Bot (Codex's review of 92de399); status tells of it by itself."""
     if sealed_of(side) or any(progress.get(k) for k in ("config_written", "joined", "session", "wake_ok")):
         return False
-    try:
-        bot, c = str(pl.side_bot(side) or ""), core()
-        if not bot or not pl.read_json(pl.STATE / f"poll-cursor-{side}.json", {}).get("__last_poll"):
-            return False
-        if not any(e["side"] == side for e in c.registry_now().get("sessions") or []):
-            return False
-        if side == "claude":
-            return id_in_token(c.token_for(side) or "") == bot
-        return any(p.is_file() for p in pl.token_paths(side))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    if not (pl.STATE / f"poll-cursor-{side}.json").exists():
         return False
+    try:
+        settings = isinstance(json.loads((pl.ROOM / "config.json").read_text("utf-8-sig")), dict)
+    except (OSError, ValueError):
+        settings = False
+    if not settings:
+        return None
+    bot = str(pl.side_bot(side) or "")
+    if side == "codex":
+        if not any(p.is_file() for p in pl.token_paths(side)):
+            return False
+        return True if bot else None  # its token is there; whose it is was not read now
+    named = pl.side_entry(side).get("token_file")
+    if not bot or not isinstance(named, str) or not Path(named).is_file():
+        return False
+    try:
+        Path(named).read_bytes()
+    except OSError:
+        return None
+    return id_in_token(core().token_for(side) or "") == bot
+
+
+IN_USE_UNSURE = ("現在讀不到這台原本的設定檔或金鑰檔（可能別的程式正開著），所以看不出設定好了沒。"
+                 "等一下按「重新檢查」。先不要重建機器人，也不要重設金鑰。")
+
+
+def in_use_answer(side, facts):
+    """What step 4 says of a side IN USE BEFORE this setup, or None: it goes through step 4. The answer
+    that cannot tell has no step: a panel draws step 4 without a Bot made here as "make the Bot"."""
+    progress = load_progress(side)
+    used = False if flow_of(progress) == "first" else in_use_before(side, progress)
+    if used is None:
+        return answer(None, "stuck", IN_USE_UNSURE, facts)
+    if used:
+        return answer(4, "done", "第 4 步不用做：這台原本的機器人和金鑰正在用，照舊沿用，不用重設。", facts)
+    return None
+
+
+def registry_said(side):
+    """What to say first of a side set up whose collector stopped because the registry cannot be read,
+    or "". A read that failed for a moment is not one: its collector's last round says so too."""
+    c = core()
+    try:
+        c.registry_now()
+        return ""
+    except c.NotARegistry as exc:
+        wrong = c._wrong_entries(exc.data)
+    except OSError:
+        last = pl.read_json(pl.STATE / f"poller-{side}.json", {}).get("round")
+        if not isinstance(last, dict) or last.get("skipped") != "registry":
+            return ""
+        wrong = None
+    return (f"名冊檔讀不出來（{c._wrong_said(wrong)}），這台的對話先停止收信，訊息沒有丟。請先不要刪 registry.json，"
+            "把這句話貼給負責討論室的對話，請它修。機器人和金鑰沒有壞，不用重設。")
 
 
 def status_from(side, progress, mine):
@@ -8278,6 +8326,8 @@ def status(side, sid=None):
     asked = ask_answer(side, facts)
     if asked:
         return asked
+    if at == 4 and not first and in_use_before(side, progress) is None:
+        return answer(None, "stuck", IN_USE_UNSURE, {k: v for k, v in facts.items() if k not in ("finished", "step", "checks")})
     if at is None:  # done: the helper's part too, from its lock and heartbeat (files only)
         now = helper_now()
         facts["helper_rows"] = helper_rows(now, read_back=False)
@@ -8288,7 +8338,7 @@ def status(side, sid=None):
         old = legacy_left_row(side)  # what step 1 promised to list once the plugin took over
         facts["legacy_left"] = old
         facts["in_use_before"] = in_use_before(side, progress)
-        said = ("DC 平台設定好了。" + ("沿用這台原本的機器人和金鑰，不用再設定一次。" if facts["in_use_before"] else "")
+        said = (registry_said(side) + "DC 平台設定好了。" + ("沿用這台原本的機器人和金鑰，不用再設定一次。" if facts["in_use_before"] else "")
                 + (f"{old[0]}：{old[1]}。" if old else ""))
         behind = programs_behind(pl.record(), now)  # A RESIDENT PROGRAM STILL ON THE OLD BUILD
         noted = pl.noted_python()

@@ -5,6 +5,7 @@ nothing on this computer is read or touched, and nothing goes to Discord.
 
     python -m unittest tests.test_setup -v
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -62,6 +63,20 @@ def hold_open(path):
         def close(self):
             k32.CloseHandle(wintypes.HANDLE(handle))
     return Held()
+
+
+@contextlib.contextmanager
+def held_whole(path):
+    """Another program has the file open and lets nobody read it meanwhile."""
+    import msvcrt
+    f, size = open(path, "r+b"), os.path.getsize(path)
+    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, size)
+    try:
+        yield
+    finally:
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, size)
+        f.close()
 
 
 def hold_lock(path):
@@ -3468,27 +3483,82 @@ class Setup(unittest.TestCase):
         self.assertNotIn(FAKE_TOKEN, json.dumps(out))
         self.assertIn(["Claude 設定", "做完了"], self.setup(root, "room-status")[1]["facts"]["rows"])
         self.assertEqual((kept.read_bytes(), (self.room / "config.json").read_bytes()), before)
+        rc, out = self.setup(root, "check", "--step", "4")
+        self.assertEqual((rc, out["step"], out["state"], out["action"]), (0, 4, "done", None), out)
+        self.assertNotIn("Reset Token", out["say"])
 
-    def test_a_side_not_in_use_before_this_setup_goes_through_it(self):
-        """One of what shows it in use missing: the step it stood at before."""
+    def not_sent_to_reset(self, root, side="claude"):
+        """What `status` and step 4 asked directly say: neither sends the owner to reset a token."""
+        out = [self.setup(root, "status")[1], self.setup(root, "check", "--step", "4", "--side", side)[1]]
+        for one in out:
+            self.assertNotIn("Reset Token", one["say"], one)
+            self.assertNotIn("token-window", json.dumps(one), one)
+        return out
+
+    def test_a_broken_registry_is_not_a_bot_to_make_again(self):
+        """Codex's review of 92de399: one bad entry, of the other side even, and both sides were told
+        to reset their token. The registry is told of, first; the setup is as good as it was."""
+        for side in ("claude", "codex"):
+            with self.subTest(side=side):
+                shutil.rmtree(self.room, ignore_errors=True)
+                root = self.plugin(side, tag="r-" + side)
+                self.before_the_panel(root, side)
+                if side == "codex":
+                    kept = self.tmp / "home" / ".codex" / "mcp" / "discord" / "bot.credential.xml"
+                    kept.parent.mkdir(parents=True)
+                    kept.write_text("<not read here/>", "utf-8")
+                reg = self.room / "registry.json"
+                good = json.loads(reg.read_text("utf-8"))
+                bad = dict(good["sessions"][0], side="codex" if side == "claude" else "claude", label="Y-2", threads=[5])
+                reg.write_text(json.dumps({"version": 1, "sessions": [*good["sessions"], bad]}), "utf-8")
+                now, _ = self.not_sent_to_reset(root, side)
+                self.assertTrue(now["facts"]["finished"], now)
+                self.assertTrue(now["say"].startswith("名冊檔讀不出來（寫壞的登記是「Y-2」）"), now["say"])
+                reg.write_text('{"version": 1, "sess', "utf-8")
+                self.assertNotIn("名冊檔", self.setup(root, "status")[1]["say"], "for a moment: not said yet")
+                (self.room / "state" / f"poller-{side}.json").write_text(json.dumps({"round": {"skipped": "registry"}}), "utf-8")
+                now, _ = self.not_sent_to_reset(root, side)
+                self.assertTrue(now["say"].startswith("名冊檔讀不出來（檔案打不開，或內容不完整）"), now["say"])
+                reg.write_text(json.dumps(good), "utf-8")
+                self.assertTrue(self.setup(root, "status")[1]["say"].startswith("DC 平台設定好了。"))
+
+    def test_settings_that_cannot_be_read_now_are_not_a_bot_to_make_again(self):
+        """Held by another program, or broken: it cannot be told, and nothing is to be reset."""
         root = self.plugin("claude")
         kept = self.before_the_panel(root)
-        state, reg, cfg = self.room / "state", self.room / "registry.json", self.room / "config.json"
+        cfg = self.room / "config.json"
+        written = cfg.read_bytes()
+        cfg.write_text('{"guild": "1', "utf-8")
+        cases = [("config.json broken", contextlib.nullcontext())]
+        if os.name == "nt":
+            cases.append(("the token file held", held_whole(kept)))
+        for what, holding in cases:
+            with self.subTest(what=what), holding:
+                for out in self.not_sent_to_reset(root):
+                    self.assertEqual((out["step"], out["state"]), (None, "stuck"), out)
+                    self.assertNotIn("finished", out["facts"])
+                    self.assertIn("先不要重建機器人，也不要重設金鑰", out["say"])
+            cfg.write_bytes(written)
+        self.assertTrue(self.setup(root, "status")[1]["facts"]["finished"], "read again")
+
+    def test_a_side_not_in_use_before_this_setup_goes_through_it(self):
+        """One of what shows it in use missing: the step it stood at before, its token window offered."""
+        root = self.plugin("claude")
+        kept = self.before_the_panel(root)
+        state, cfg = self.room / "state", self.room / "config.json"
         other = json.loads(cfg.read_text("utf-8"))
         other["sides"]["claude"]["bot_id"] = "123456789012345678"
-        codex_only = json.loads(reg.read_text("utf-8"))
-        codex_only["sessions"][0]["side"] = "codex"
+        no_bot = dict(other, sides={})
         for what, path, new in (("its token file is gone", kept, None), ("another Bot's token", cfg, json.dumps(other)),
-                                ("no conversation of this side", reg, json.dumps(codex_only)),
-                                ("a registry that is not one", reg, "[]"),
+                                ("no Bot of this side in it", cfg, json.dumps(no_bot)),
                                 ("never collected", state / "poll-cursor-claude.json", None),
-                                ("positions that are none", state / "poll-cursor-claude.json", "[1]"),
                                 ("begun in the panel", state / "setup-claude.json", json.dumps({"joined": True}))):
             was = path.read_bytes() if path.exists() else None
             with self.subTest(what=what):
                 path.unlink() if new is None else path.write_text(new, "utf-8")
                 rc, out = self.setup(root, "status")
                 self.assertEqual((rc, out["step"], out["facts"]["finished"]), (0, 4, False), out)
+                self.assertEqual(self.setup(root, "check", "--step", "4")[1]["action"]["id"], "token-window")
             path.write_bytes(was) if was is not None else path.unlink()
         self.assertTrue(self.setup(root, "status")[1]["facts"]["finished"], "all of it there again")
 
