@@ -50,17 +50,20 @@ exit /b 0
 :claude_wait
 rem exit code 2 with a line on stderr wakes the conversation. ONE LINE: see the bottom
 "%py%" -I -B "%~dp0plugin_life.py" run --side claude ai_room.py wait --side claude & exit
-rem spacer (17)
+rem spacer 15
 
 :claude_check
 if not exist "%room%\ai_room_check.py" exit /b 0
 "%py%" -I -S -B "%room%\ai_room_check.py" & exit 0
 
+
 :codex_wait
 "%py%" -I -B "%~dp0plugin_life.py" run --side codex ai_room_codex.py wait --lifetime "%~3" & exit 0
 
+
 :codex_interrupt
 "%py%" -I -B "%~dp0plugin_life.py" run --side codex ai_room_codex.py interrupt & exit 0
+
 
 :codex_check
 rem Use the desktop thread environment only to skip an empty inbox.
@@ -78,6 +81,7 @@ rem read some other line, the exit code 2 was lost and the message never woke th
 rem (12-28: a longer file came in under the waits of 2.0.2). With the exit on the same line nothing is
 rem read again, whatever happened to the file: changed, deleted or moved. exit and not exit /b, which
 rem looks for the file once more. Each hook has a cmd of its own (hooks.json), so ending it is safe.
-rem The waits of 2.1.1 still read on. Their two lines above start at the byte they had there (the
-rem spacer is for that), so what those waits find is the rest of the line: exit.
+rem A hook of 2.1.1 that is running then still reads on. Each of the five lines above that run a
+rem program starts at the byte it had there (the spacer and the empty lines are for that), so what
+rem such a hook finds is the rest of the line: exit.
 rem tests/test_hook_swapped.py holds both.

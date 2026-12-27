@@ -556,13 +556,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--release", nargs="?", const="origin/main", metavar="REF",
-                    help="before publishing: other plugins/ than REF's need a higher VERSION")
+                    help="before publishing: --check, and other plugins/ than REF's need a higher VERSION")
     a = ap.parse_args(argv)
-    if a.release:
-        why = release_problem(a.release)
-        print("不能發布：" + why if why else "版本號可以發布。")
-        return 1 if why else 0
-    if a.check:
+    if a.release is not None and not a.release.strip():
+        print("--release 後面的名稱是空的：寫公開的那一版（例如 origin/main），或整個不寫。什麼都沒做。")
+        return 1
+    if a.check or a.release is not None:  # what goes out is plugins/: first that it is what the sources give
         diff = check()
         if diff:
             print("plugins/ 跟原始檔產生的不一樣，請跑 python tools/build_plugins.py：")
@@ -570,7 +569,11 @@ def main(argv=None):
                 print("  " + d)
             return 1
         print("plugins/ 跟原始檔一致。")
-        return 0
+        if a.release is None:
+            return 0
+        why = release_problem(a.release)
+        print("不能發布：" + why if why else "版本號可以發布。")
+        return 1 if why else 0
     try:  # before anything is written: a changed removal goes out only under a higher REMOVAL
         why = removal_problem(ledger()["removal"], removal_now())
     except ValueError as exc:

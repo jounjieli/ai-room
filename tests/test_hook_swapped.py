@@ -26,39 +26,50 @@ REPO = Path(__file__).resolve().parent.parent
 HOOK = REPO / "plugin" / "hook.cmd"
 PY = sys.executable
 N = b"\r\n"
-WAIT = {"claude": b'"%py%" -I -B "%~dp0plugin_life.py" run --side claude ai_room.py wait --side claude',
-        "codex": b'"%py%" -I -B "%~dp0plugin_life.py" run --side codex ai_room_codex.py wait --lifetime "%~3"'}
-NEXT = {"claude": b"exit /b %errorlevel%", "codex": b"exit /b 0"}  # the line after it in 2.1.1
-# Where these two lines start in the hook.cmd of 2.1.1 (builds 108 to 113) and of build 114.
-AT = {"claude": 3323, "codex": 3565}
-# Stands in for plugin_life.py: says that it runs, waits to be let go, then ends as asked.
-STAND_IN = """import sys, time
+LIFE = b'"%py%" -I -B "%~dp0plugin_life.py" run --side '
+RUNS = {  # the five hooks: the line that runs the program, and the byte it starts at in 2.1.1 (builds 108 to 114)
+    ("claude", "wait"): (LIFE + b"claude ai_room.py wait --side claude", 3323),
+    ("claude", "check"): (b'"%py%" -I -S -B "%room%\\ai_room_check.py"', 3496),
+    ("codex", "wait"): (LIFE + b'codex ai_room_codex.py wait --lifetime "%~3"', 3565),
+    ("codex", "interrupt"): (LIFE + b"codex ai_room_codex.py interrupt", 3688),
+    ("codex", "check"): (LIFE + b"codex ai_room_codex.py check", 4268),
+}
+WAKES = ("claude", "wait")  # the one whose exit code the App looks at
+# Stands in for the programs: says that it ran, waits to be let go, then ends as asked.
+STAND_IN = """import os, sys, time
 from pathlib import Path
-here = Path(sys.argv[0]).parent.parent.parent
-(here / "started").write_text("x")
+here = Path(os.environ["AI_ROOM_HOME"]).parent
+with open(here / "ran", "a") as f:
+    f.write("x")
 end = time.time() + 60
 while not (here / "go").exists() and time.time() < end:
     time.sleep(0.05)
+sys.stdout.write("said")
 sys.stderr.write("a new message")
 sys.exit(int((here / "code").read_text()))
 """
 
 
-def of_2_1_1(side):
-    """That file as far as this wait goes: its line at the same byte, the exit on the next one."""
-    now = HOOK.read_bytes()
-    line = next(x for x in now.split(N) if x.startswith(WAIT[side]))
-    head, tail = now.split(line + N)
-    head = head.replace(b"setlocal" + N, b"setlocal" + N + b"rem fill" + N, 1)  # room to fit it below
-    head = head.replace(b"rem fill" + N, b"rem " + b"x" * (AT[side] - len(head) + 4) + N) \
-        if len(head) <= AT[side] else head.replace(b"rem fill" + N, b"")
-    return head + WAIT[side] + N + NEXT[side] + N + tail
+def of_2_1_1():
+    """That file as cmd meets it: every program at the same byte, and the exit on the line after it."""
+    data = HOOK.read_bytes()
+    for a, b, times in ((b" & exit" + N + b"rem spacer 15" + N, N + b"exit /b %errorlevel%" + N, 1),
+                        (b" & exit 0" + N + N, N + b"exit /b 0" + N, 4)):
+        assert (data.count(a), len(a)) == (times, len(b)), a
+        data = data.replace(a, b)
+    return data
+
+
+def moved_on(data, by):
+    """The same file with everything after its first lines `by` bytes further on."""
+    return data.replace(b"setlocal" + N, b"setlocal" + N + b"rem " + b"x" * (by - 6) + N, 1)
 
 
 @unittest.skipUnless(os.name == "nt", "the hook launcher is a Windows .cmd")
 class HookSwapped(unittest.TestCase):
-    def wait(self, first, change, side="claude", code=2):
-        """Start a wait under `first`, let `change(lib)` happen while it waits, then let it end."""
+    def hook(self, first, change, which, code):
+        """Start a hook under `first`, let `change(lib)` happen while its program runs, then let it
+        end with `code`: (how many programs ran, the hook's exit code, what it said, its stderr)."""
         root = Path(tempfile.mkdtemp(prefix="airoom-hook-"))
         try:
             lib, room = root / "plug" / "lib", root / "room"
@@ -67,30 +78,33 @@ class HookSwapped(unittest.TestCase):
             (room / "python.txt").write_text(PY, "ascii")
             (room / "plugins.json").write_text('{"claude": {}, "codex": {}}', "ascii")
             (root / "code").write_text(str(code), "ascii")
-            (lib / "plugin_life.py").write_text(STAND_IN, "ascii")
+            for program in (lib / "plugin_life.py", room / "ai_room_check.py", room / "ai_room_codex.py"):
+                program.write_text(STAND_IN, "ascii")
             (lib / "hook.cmd").write_bytes(first)
-            p = subprocess.Popen(["cmd.exe", "/d", "/c", "call", str(lib / "hook.cmd"), side, "wait", "5"],
-                                 env=dict(os.environ, AI_ROOM_HOME=str(room)), cwd=str(root),
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            env = dict(os.environ, AI_ROOM_HOME=str(room))
+            env.pop("CODEX_THREAD_ID", None)
+            p = subprocess.Popen(["cmd.exe", "/d", "/c", "call", str(lib / "hook.cmd"), *which, "5"], env=env,
+                                 cwd=str(root), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE)
             end = time.time() + 40
-            while not (root / "started").exists() and time.time() < end and p.poll() is None:
+            while not (root / "ran").exists() and time.time() < end and p.poll() is None:
                 time.sleep(0.05)
-            self.assertTrue((root / "started").exists(), "the wait never started")
+            self.assertTrue((root / "ran").exists(), "the program never started")
             change(lib)
             (root / "go").write_text("x")
             out, err = p.communicate(timeout=60)
-            return p.returncode, out, err
+            return len((root / "ran").read_text()), p.returncode, out, err
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
-    def many(self, cases):
-        """Each case: what it is, the file it starts under, the change, the side, its program's exit
-        code, the exit code the App must see. A few at a time."""
+    def all_right(self, cases):
+        """Each case: what it is, the file, the change, the hook, its program's exit code. The App must
+        see that code from the hook that wakes and 0 from the others, what the program said, no more."""
         with ThreadPoolExecutor(4) as pool:
-            got = list(pool.map(lambda c: self.wait(*c[1:5]), cases))
-        for case, (rc, out, err) in zip(cases, got):
-            with self.subTest(case[0]):
-                self.assertEqual((rc, out, err), (case[5], b"", b"a new message"))
+            got = list(pool.map(lambda c: self.hook(*c[1:]), cases))
+        for (what, _, _, which, code), seen in zip(cases, got):
+            with self.subTest(f"{' '.join(which)}: {what}"):
+                self.assertEqual(seen, (1, code if which == WAKES else 0, b"said", b"a new message"))
 
     def test_the_exit_code_comes_through_whatever_happened_to_the_file(self):
         now = HOOK.read_bytes()
@@ -103,46 +117,31 @@ class HookSwapped(unittest.TestCase):
 
         def moved(lib):
             os.rename(lib.parent, lib.parent.with_name("plug-old"))
-        longer = now.replace(b"setlocal" + N, b"setlocal" + N + (b"rem a longer file" + N) * 20)
         shorter = re.sub(rb"(?m)^rem .*\r\n", b"", now)
-        self.assertTrue(len(shorter) < len(now) < len(longer))
-        self.many([
-            ("nothing changed", now, lambda lib: None, "claude", 2, 2),
-            ("a longer file", now, put(longer), "claude", 2, 2),
-            ("a shorter file", now, put(shorter), "claude", 2, 2),
-            ("an empty file", now, put(b""), "claude", 2, 2),
-            ("the file deleted", now, deleted, "claude", 2, 2),
-            ("the plugin's folder moved", now, moved, "claude", 2, 2),
-            ("the end of its time: 0 stays 0", now, put(longer), "claude", 0, 0),
-            ("the Codex wait ends with 0 whatever its program said", now, put(longer), "codex", 2, 0),
-            ("the Codex wait, the file deleted", now, deleted, "codex", 2, 0),
-        ])
+        self.assertLess(len(shorter), len(now))
+        changes = [("nothing changed", lambda lib: None), ("a longer file", put(moved_on(now, 305))),
+                   ("a shorter file", put(shorter)), ("an empty file", put(b"")),
+                   ("the file deleted", deleted), ("the plugin's folder moved", moved)]
+        self.all_right([(what, now, change, which, 2) for which in RUNS for what, change in changes]
+                       + [("the end of its time: 0 stays 0", now, put(shorter), WAKES, 0)])
 
-    def test_a_wait_of_2_1_1_wakes_after_this_file_came_in_its_place(self):
-        now = HOOK.read_bytes()
-        old = {side: of_2_1_1(side) for side in AT}
-        for side in AT:
-            self.assertEqual(now.index(WAIT[side]), AT[side], f"{side}: the waits of 2.1.1 read on by this place")
-            self.assertEqual(old[side].index(WAIT[side]), AT[side], f"{side}: and the stand-in has it there too")
+    def test_a_hook_of_2_1_1_ends_right_after_this_file_came_in_its_place(self):
+        now, old = HOOK.read_bytes(), of_2_1_1()
+        for which, (line, at) in RUNS.items():
+            self.assertEqual((now.index(line), old.index(line)), (at, at),
+                             f"{which}: a hook of 2.1.1 that is running reads on by this place")
 
         def update(lib):
             (lib / "hook.cmd").write_bytes(now)
-
-        def elsewhere(lib):
-            (lib / "hook.cmd").write_bytes(now.replace(b"setlocal" + N, b"setlocal" + N + b"rem " + b"x" * 299 + N))
-        self.many([("2.1.1 to this one, Claude", old["claude"], update, "claude", 2, 2),
-                   ("2.1.1 to this one, Codex", old["codex"], update, "codex", 2, 0)])
-        rc, _, _ = self.wait(old["claude"], elsewhere)
-        self.assertNotEqual(rc, 2, "with the lines elsewhere such a wake is lost: this test can tell")
+        self.all_right([("2.1.1 to this one", old, update, which, 2) for which in RUNS])
+        seen = self.hook(old, lambda lib: (lib / "hook.cmd").write_bytes(moved_on(now, 305)), WAKES, 2)
+        self.assertNotEqual(seen[1], 2, "with the lines elsewhere such a wake is lost: this test can tell")
 
     def test_nothing_is_left_to_read_after_a_program(self):
         data = HOOK.read_bytes()
         runs = [x for x in data.split(N) if x.startswith(b'"%py%"')]
-        self.assertEqual(len(runs), 5)
-        for line in runs:
-            self.assertRegex(line, rb" & exit( 0)?$")
-        self.assertEqual([x for x in runs if x.endswith(b"& exit")], [WAIT["claude"] + b" & exit"],
-                         "only this one passes its program's exit code on")
+        self.assertEqual(runs, [line + (b" & exit" if which == WAKES else b" & exit 0")
+                                for which, (line, _) in RUNS.items()])
         self.assertNotIn(b"\n", data.replace(N, b""), "CRLF throughout: the places above count on it")
 
 
@@ -171,7 +170,7 @@ class RealWait(unittest.TestCase):
                 time.sleep(0.1)
             self.assertTrue(note.exists(), "the wait never started")
             was = hook.read_bytes()
-            hook.write_bytes(was.replace(b"setlocal" + N, b"setlocal" + N + b"rem " + b"x" * 299 + N))
+            hook.write_bytes(moved_on(was, 305))
             inbox = self.room / "state" / "inbox" / f"{sid}.jsonl"
             inbox.parent.mkdir(parents=True, exist_ok=True)
             inbox.write_text(json.dumps({"channel": "1", "main": True, "id": "7", "from": "x", "tag": ""}) + "\n",

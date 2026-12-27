@@ -183,6 +183,32 @@ class Builds(unittest.TestCase):
         (repo / "plugins" / "a.py").write_text("not committed", "utf-8")
         self.assertIn("還有沒提交的改動", build_plugins.release_problem("public", repo))
 
+    def test_the_check_before_publishing_looks_at_the_plugins_first_and_never_builds(self):
+        """A plugins/ that is not what the sources give passed --release (alone and with --check), and
+        an empty name after --release= went on to a build."""
+        def run(argv, diff, why):
+            said = io.StringIO()
+            with mock.patch.object(build_plugins, "check", return_value=diff), \
+                    mock.patch.object(build_plugins, "release_problem", return_value=why) as asked, \
+                    mock.patch.object(build_plugins, "build", side_effect=AssertionError("it built")), \
+                    mock.patch.object(build_plugins, "swap_in", side_effect=AssertionError("it wrote")), \
+                    contextlib.redirect_stdout(said):
+                code = build_plugins.main(argv)
+            return code, said.getvalue(), [c.args for c in asked.call_args_list]
+
+        for argv in (["--release", "public"], ["--check", "--release", "public"], ["--release=public"]):
+            with self.subTest(argv=argv):
+                code, said, asked = run(argv, ["codex/plugin.json"], "")
+                self.assertEqual((code, asked), (1, []), said)
+                self.assertNotIn("可以發布", said)
+                self.assertEqual(run(argv, [], "版本號沒有變大")[::2], (1, [("public",)]))
+                self.assertEqual(run(argv, [], "")[::2], (0, [("public",)]))
+        self.assertEqual(run(["--release"], [], "")[::2], (0, [("origin/main",)]))
+        self.assertEqual(run(["--check"], [], "not asked")[::2], (0, []))
+        for argv in (["--release="], ["--release", " "], ["--check", "--release="]):
+            with self.subTest(argv=argv):
+                self.assertEqual(run(argv, [], "")[::2], (1, []))
+
     def test_a_changed_removal_needs_a_higher_removal_level(self):
         text = build_plugins.LIFE.read_text("utf-8")
         now = build_plugins.removal_now(text)
