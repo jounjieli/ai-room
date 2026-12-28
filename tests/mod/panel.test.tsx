@@ -262,6 +262,52 @@ test('Read, Grep and the shell may not name the token file', async ($, on) => {
   expect(ran).toEqual(['Read', 'Grep', 'Bash', 'Edit'])
 })
 
+test('a helper does not read or speak for the main conversation in the room', async ($, on) => {
+  engine(on, world())
+  mock.clock(on)
+  const ran: string[] = []
+  on('tool.call', (_: unknown, e: any) => {
+    ran.push(String(e.command))
+    return { result: {} }
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ROOM = 'python ~/.ai-room/ai_room.py'
+  const speaks = [
+    `${ROOM} send "好" --to JJ --thread 1`,
+    `cd /tmp && PYTHONIOENCODING=utf-8 "/c/Program Files/Python/python.exe" -I -B "C:/Users/a b/.ai-room/ai_room.py" leave-room`,
+    `& "$py" -B 'C:\\Users\\u\\.ai-room\\ai_room.py' join-room --label Claude-x`,
+    `${ROOM} list; ${ROOM} react --message 1`,
+    `${ROOM} read --thread 1 --peek\n${ROOM} register --label x`,
+  ]
+  for (const command of speaks) {
+    const got: any = await $.tool.call({ tool: 'Bash', command, agentId: 'a1' } as any)
+    expect(JSON.stringify([command, got])).toMatch(/交回主對話/)
+  }
+  for (const command of [`${ROOM} read --thread 1 --limit 5`, `${ROOM} read --thread 1 --peeked`]) {
+    const got: any = await $.tool.call({ tool: 'PowerShell', command, agentId: 'a1' } as any)
+    expect(JSON.stringify([command, got])).toMatch(/--peek/)
+  }
+  expect(ran).toEqual([])
+
+  const fine = [
+    `${ROOM} read --thread 1 --peek`,
+    `${ROOM} read --peek --thread 1 | head -5`,
+    `${ROOM} who; ${ROOM} threads; ${ROOM} list`,
+    `${ROOM} download --thread 1 --message 2`,
+    `${ROOM} --help`,
+    'grep -n "ai_room.py send" ~/.ai-room/ai_room.py',
+    'python -m py_compile ~/.ai-room/ai_room.py && echo ok',
+    'python core/ai_room.py send "x" --to y', // a copy elsewhere, a test's
+  ]
+  for (const command of fine) {
+    const got: any = await $.tool.call({ tool: 'Bash', command, agentId: 'a1' } as any)
+    expect(got.deny).toBeUndefined()
+  }
+  expect(ran).toEqual(fine)
+  const main: any = await $.tool.call({ tool: 'Bash', command: speaks[0] } as any) // the main conversation's own
+  expect(main.deny).toBeUndefined()
+})
+
 test('the four dcroom commands are in the / menu; status and the helper open their own part', async ($, on) => {
   const registered: string[] = []
   const w = world({ status: FINISHED, registered })

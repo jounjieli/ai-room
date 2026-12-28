@@ -41,3 +41,4 @@ $setup = '<外掛 lib 資料夾的完整路徑>\plugin_setup.py'
 2. 問他要拿掉哪幾項（預設全部）。他說好之前什麼都不跑。
 3. 他說好才跑：`& $py -I -B (Join-Path $room 'plugin_life.py') legacy --side codex --json --remove <項目代號…>`（代號是 `items` 裡的 `id`，用空白分開）。
 4. 回報：`removed` 拿掉了什麼、`failed` 沒拿掉的和原因；拿掉前都備份在 `backup` 寫的資料夾（共用資料夾的 `trash\<日期>\` 底下），要還原就從那裡拿回去。Codex 的 Discord 連線設定和金鑰（`kept` 裡那一項）外掛版照舊用，不拿。
+   開機捷徑那一項：程式會先確認外掛有自己的開機捷徑，沒有就先補一個；補不上時舊的會留著、寫在 `failed`，這樣重開機才不會沒有東西啟動收件程式。

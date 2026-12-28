@@ -279,6 +279,11 @@ def legacy_left_row(side):
     return [f"{pl.APP_NAME[side]} 舊裝法留下的", legacy_list(items) + f"（要清，跟 AI 說「{CLEAR_LEGACY}」）"]
 
 
+def legacy_left_said(side):
+    """The same in one short sentence, for the screen that has the list as a row of its own."""
+    return (f"{pl.APP_NAME[side]} 這邊還有舊裝法留下的東西，不影響使用；要看是哪些、要清掉，跟 AI 說「{CLEAR_LEGACY}」。")
+
+
 def check_step1(side):
     progress = load_progress(side)
     facts = step1_facts(side, progress)
@@ -7933,6 +7938,11 @@ def hook_states(reply, cwd, plugin_id, source):
     return None if details is None else {label: hook_word(d) for label, d in details.items()}
 
 
+HOOK_FIND = 15  # seconds Windows gets to say where the Codex App is: 4 on a busy computer, more when it is full
+HOOK_ASK = 15  # seconds for asking it, all questions of one look together
+HOOK_SLOW = "finding the Codex program took too long"  # the Codex panel knows this one: busy, not broken
+
+
 def codex_hook_look(home, root, cwd, shared_trust=False):
     """(hook_details of the project folder `cwd`, asked of the Codex app; why it could not be read, ""
     when it was). Every part is unknown when the app cannot be asked or its answer cannot be read,
@@ -7950,7 +7960,23 @@ def codex_hook_look(home, root, cwd, shared_trust=False):
     not trusted yet), not as unknown until the new hooks have run once. An answer whose rows name
     more than one file, or a file that is not this plugin's, leaves every part unknown."""
     unknown = {label: dict(HOOK_UNKNOWN) for label in CODEX_EVENTS.values()}
-    why = "no Codex program was found to ask"
+    none = why = "no Codex program was found to ask"
+    slow = []
+
+    def programs():
+        """The one the collector found and ran here (its own note), at once; then those looked for now,
+        which takes seconds, and longer than it may on a computer that is full."""
+        kept = pl.read_json(pl.STATE / "codex-app.json", {})
+        first = kept.get("exe") if isinstance(kept, dict) and kept.get("runs") is True else None
+        first = first if isinstance(first, str) and Path(first).is_file() else None
+        if first:
+            yield first
+        began = time.monotonic()
+        found = pl.codex_desktop(timeout=HOOK_FIND)
+        if not found and time.monotonic() - began >= HOOK_FIND:
+            slow.append(True)
+        yield from (exe for exe in found if exe != first)
+
     try:
         cache = home / "plugins" / "cache"
         try:
@@ -7964,12 +7990,13 @@ def codex_hook_look(home, root, cwd, shared_trust=False):
         gone = "" if source.is_file() else "the plugin's hooks/hooks.json is not there"  # until the app names another
         if not home.is_dir():
             return unknown, "Codex's settings folder is not there"
-        deadline = time.monotonic() + 15
-        candidates = pl.codex_desktop(timeout=5)
-        for exe in candidates:
-            left = deadline - time.monotonic()
+        spent = 0.0
+        for exe in programs():
+            left = HOOK_ASK - spent
             if left <= 0:
                 break
+            began = time.monotonic()
+            deadline = began + left
             try:
                 reply = codex_hook_query(exe, home, cwd, left)
                 seen, odd = loaded_source(reply, cwd, plugin_id, cache)
@@ -8000,9 +8027,11 @@ def codex_hook_look(home, root, cwd, shared_trust=False):
             except (OSError, ValueError, queue.Empty, subprocess.SubprocessError) as exc:
                 why = "Codex could not be asked: " + f"{type(exc).__name__}: {exc}".rstrip(": ")
                 continue
+            finally:
+                spent += time.monotonic() - began
     except (OSError, ValueError, RuntimeError) as exc:
         why = f"{type(exc).__name__}: {exc}".rstrip(": ")
-    return unknown, why
+    return unknown, HOOK_SLOW if slow and why == none else why
 
 
 def codex_hook_details(home, root, cwd):
@@ -8144,6 +8173,26 @@ KEEP_SAY = {
     "none": ("stuck", "這台不用排程（只靠登入 Windows 時的捷徑）。"),
     "error": ("stuck", "沒做成（{why}），再按一次試試。"),
 }
+
+
+def do_shortcut(side):
+    """`do shortcut`: this side's own sign-in shortcut, put in place when there is none, nothing
+    started: for a side handed over from an older install that never ran `do start` under the plugin.
+    Asked by plugin_life.legacy before it takes the old way's shortcut away."""
+    facts = {"side": side}
+    if not WINDOWS:
+        return answer(None, "stuck", "開機捷徑目前只支援 Windows。", facts)
+    if not pl.mine_of(pl.record(), side):
+        return answer(None, "stuck", "這一邊還沒用外掛裝好。", facts)
+    argv = side_argv(side)[0]
+    if not argv[0]:
+        return answer(None, "stuck", f"要用的{pl.broken_text(pl.noted_python(), pl.noted_usable() or 'failed')}", facts)
+    try:
+        with own_lock(f"start-{side}.lock", WINDOW_LOCK_WAIT, "busy"):
+            facts["made"] = write_shortcut(side, argv)
+    except (OSError, RuntimeError) as exc:
+        return answer(None, "stuck", f"開機捷徑沒放好：{write_failed(exc) if isinstance(exc, OSError) else exc}", facts)
+    return answer(None, "done", "開機捷徑放好了。", facts)
 
 
 def do_keep(side):
@@ -8339,7 +8388,7 @@ def status(side, sid=None):
         facts["legacy_left"] = old
         facts["in_use_before"] = in_use_before(side, progress)
         said = (registry_said(side) + "DC 平台設定好了。" + ("沿用這台原本的機器人和金鑰，不用再設定一次。" if facts["in_use_before"] else "")
-                + (f"{old[0]}：{old[1]}。" if old else ""))
+                + (legacy_left_said(side) if old else ""))
         behind = programs_behind(pl.record(), now)  # A RESIDENT PROGRAM STILL ON THE OLD BUILD
         noted = pl.noted_python()
         if noted is not None and pl.noted_copy() is None:  # the owner's own Python (not a copy of ours), usable now
@@ -8392,7 +8441,7 @@ def parser():
     c.add_argument("--watching", action="store_true", help=argparse.SUPPRESS)  # that background check itself
     d = sub.add_parser("do")
     d.add_argument("what", choices=("begin", "token-window", "guild", "channel", "confirm-owner", "start", "switch-bot",
-                                    "relay-ask", "relay-check", "keep", "repoint"))
+                                    "relay-ask", "relay-check", "keep", "repoint", "shortcut"))
     d.add_argument("--id", help="the relay_bots id the owner decides on (do relay-ask)")
     how = d.add_mutually_exclusive_group()
     for flag, text in (("--keep", "keep it"), ("--drop", "take it out of config.json")):
@@ -8573,6 +8622,8 @@ def run(argv):
         return do_start(side, a.with_manager)
     if a.what == "keep":  # KEEP: enrol a side handed over from an older install (nothing is started)
         return do_keep(side)
+    if a.what == "shortcut":  # before the old way's goes: setup's own in its place (nothing is started)
+        return do_shortcut(side)
     if a.what == "repoint":  # THE SWITCH of Python: the shortcut, the task and the programs follow python.txt
         return do_repoint(side)
     if a.what == "switch-bot":

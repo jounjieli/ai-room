@@ -57,6 +57,8 @@ const PROMPT_DROP = '這段文字看起來像 Discord 機器人的金鑰，所�
   '請到 Developer Portal 的 Bot 頁按 Reset Token（貼過的那個就作廢了），再用設定面板的「打開金鑰視窗」貼進小視窗。'
 const PROMPT_GUARD_FAILED = '金鑰檢查出錯，這段文字先沒有送出；再送一次試試。'
 const TOOL_DENY = '這個工具要碰 Discord 機器人的金鑰檔，設定面板擋下了。金鑰只給收件程式用：不要讀、印或搜尋它。'
+const HELPER_ACT = '子代理不能替主對話在討論室做這件事：它用的是主對話的名牌。把結果交回主對話，由主對話在 Discord 發。'
+const HELPER_READ = '子代理讀討論室，要在 read 後面加上 --peek 再跑一次：只看，不算主對話讀過。沒加的話，主對話會漏掉這些訊息。'
 const TOOL_GUARD_FAILED = '金鑰檔的檢查出錯，這次先不讓這個工具跑。'
 const JOIN_FAILED = '沒能在這個對話送出「加入 Discord」。你也可以自己在這個對話打「加入 Discord」，再按「重新檢查」。'
 const LINK_IS_TOKEN = '這看起來像機器人的金鑰，不是連結，面板沒有用它。金鑰只貼進金鑰視窗；' +
@@ -122,6 +124,23 @@ export function namesTokenFile(text: string, files: readonly string[]): boolean 
     const folder = parts[parts.length - 2] ?? ''
     return text.includes(plain(file)) || (name !== '' && text.includes(name) && (folder === '' || text.includes(folder)))
   })
+}
+
+// A helper's step (the App names its agentId) runs with the main conversation's id. So what a helper
+// reads counts as read by the main conversation, which then never sees it, and what it sends, joins or
+// leaves is signed with the main conversation's tag. A helper may look (--peek) and look things up; the
+// rest is the main conversation's. The words are namedIn's: lower case, forward slashes.
+const HELPER_MAY = new Set(['list', 'who', 'threads', 'download'])
+const ROOM_CALL = /(?:^|[\s"'=;&|(/])(?:python[\w.]*|pyw?|\$\{?\w+\}?)["']?\s+(?:-\w+\s+)*(?:"[^"\n]*ai_room\.py"|'[^'\n]*ai_room\.py'|[^\s"']*ai_room\.py)\s+([a-z-]+)([^\n;&|]*)/g
+
+export function helperDenied(command: string): string | null {
+  if (!command.includes('.ai-room')) return null // a copy elsewhere (a test's): not the room of this computer
+  for (const [, action = '', rest = ''] of command.matchAll(ROOM_CALL)) {
+    if (action.startsWith('-') || HELPER_MAY.has(action)) continue
+    if (action !== 'read') return HELPER_ACT
+    if (!/\s--peek(?=\s|$)/.test(rest)) return HELPER_READ
+  }
+  return null
 }
 
 // The session's first status, which names the token files; a guard waits for it a little.
@@ -2370,10 +2389,13 @@ export const register: Register = on => {
   on('prompt.submit', ($, e, next) => (looksLikeBotToken(e.text) ? { drop: PROMPT_DROP } : next(e)))
     .catch(($, e, next) => (next.called ? next(e) : { drop: PROMPT_GUARD_FAILED }))
 
-  // Guard: Read, Grep and the shell may not name this side's token file.
+  // Guard: Read, Grep and the shell may not name this side's token file; a helper does not speak or
+  // read for the main conversation in the room.
   on('tool.call', async ($, e, next) => {
     if (!GUARDED_TOOLS.has(String(e.tool))) return next(e)
     const named = namedIn(e as unknown as Record<string, unknown>)
+    const helper = e.agentId && (e.tool === 'Bash' || e.tool === 'PowerShell') ? helperDenied(named) : null
+    if (helper) return { deny: helper }
     return namesTokenFile(named, await knownTokenFiles($)) ? { deny: TOOL_DENY } : next(e)
   }).catch(($, e, next) => (next.called ? next(e) : { deny: TOOL_GUARD_FAILED }))
 }

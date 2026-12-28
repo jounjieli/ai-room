@@ -309,6 +309,8 @@ def room_summary(items):
 
 def registered_event(args):
     event = room.read_event()
+    if event.get("agent_id"):
+        return None  # a helper's step: it carries the id of the conversation that started the helper
     sid = session_id(event.get("session_id"))
     live_sid = os.environ.get("CODEX_THREAD_ID")
     if not sid or (args.bound_thread and sid != args.bound_thread) or (live_sid and sid != live_sid):
@@ -686,6 +688,17 @@ def session_log(sid):
     """The file Codex writes this conversation's events to, from its own thread list."""
     path = log_path(db_row("state", "select rollout_path from threads where id = ?", sid))
     return path if path is not None and path.is_file() else None
+
+
+def helper(sid):
+    """Whether Codex's own thread list says this is a helper another conversation started (a
+    subagent). False as well when the list does not say: an ordinary conversation is never refused."""
+    row = db_row("state", "select source from threads where id = ?", sid) if sid else None
+    try:
+        source = json.loads(row["source"]) if row else None
+    except (ValueError, TypeError):
+        return False  # a plain word ("vscode", "exec"): a conversation of its own
+    return isinstance(source, dict) and "subagent" in source
 
 
 def last_event(path):
@@ -1474,7 +1487,23 @@ def join_room(args):
     return room.cmd_join_room(args)
 
 
+HELPER_TAG = ("這個對話是另一個對話開的子代理，不能有自己的名牌：它做完就叫不醒，之後給它的訊息不會有人讀。"
+              "把結果交回開你的那個對話，由它在 Discord 講。要有另一個能一直參加討論的，請擁有者開一個一般的對話。")
+
+
+def listed(args):
+    """`list`, and which tags helpers got before they were refused one."""
+    result = room.cmd_roster(args)
+    for entry in room.load()["sessions"]:
+        if entry.get("side") == SIDE and helper(entry.get("session")):
+            print(f"[{entry['label']}] 是另一個對話開的子代理，叫不醒。要拿掉它的名牌，先問擁有者，再用 ai_room.py 的 "
+                  f"leave-room --session {entry['session']} --side codex。")
+    return result
+
+
 def roster(args):
+    if args.action in ("register", "join", "join-room") and helper(args.session):
+        raise ValueError(HELPER_TAG)  # before a thread is made or anything is said in Discord
     if args.action == "register" and label(args.label) == room.ALL:
         raise ValueError("「全部」是廣播，請用不同的名牌。")
     channels = []
@@ -1696,7 +1725,7 @@ def main():
     if args.action == "interrupt":
         return interrupt(args)
     if args.action == "list":
-        return room.cmd_roster(args)
+        return listed(args)
     if args.action == "who":
         return room.cmd_who(args)
     if args.action == "threads":

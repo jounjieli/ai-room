@@ -444,6 +444,41 @@ assert len(asked) == n, 'the Claude side and a blocked answer ask nothing'
 assert ps.codex_hook_states(home, root, here) == dict.fromkeys(EVENTS, 'missing')
 ''')
 
+    def test_the_program_the_collector_found_is_asked_first(self):
+        # Looking for the Codex App takes seconds on a busy computer; the collector has it written down.
+        self.exercise(r'''
+assert str(pl.STATE).startswith(str(pl.ROOM)) and 'airoom' in str(pl.ROOM), pl.ROOM  # a folder of this test's
+known = pl.ROOM.parent / 'known-codex.exe'
+known.write_bytes(b'')
+used = []
+def query2(exe, home_, cwd, timeout):
+    used.append(str(exe))
+    return query(exe, home_, cwd, timeout)
+ps.codex_hook_query = query2
+looked = []
+pl.codex_desktop = lambda timeout: looked.append(timeout) or ['synthetic.exe']
+replies[str(project)] = all_trusted
+def states(note):
+    used.clear(); looked.clear()
+    if note is None:
+        (pl.STATE / 'codex-app.json').unlink(missing_ok=True)
+    else:
+        pl.write_json(pl.STATE / 'codex-app.json', note)
+    out = ps.run(['status', '--side', 'codex', '--project-dir', str(project)])
+    return set(out['facts']['codex_hooks'].values())
+assert states({'exe': str(known), 'runs': True}) == {'trusted'} and used == [str(known)] and looked == [], (used, looked)
+for note in (None, {'exe': str(known), 'runs': False}, {'exe': str(known) + '.gone', 'runs': True}, ['x'], {'exe': 5, 'runs': True}):
+    assert states(note) == {'trusted'} and used == ['synthetic.exe'] and len(looked) == 1, (note, used, looked)
+# It no longer answers (the App was updated under it): the App is looked for as before.
+def query3(exe, home_, cwd, timeout):
+    used.append(str(exe))
+    if str(exe) == str(known):
+        raise OSError('gone')
+    return query(exe, home_, cwd, timeout)
+ps.codex_hook_query = query3
+assert states({'exe': str(known), 'runs': True}) == {'trusted'} and used == [str(known), 'synthetic.exe'], used
+''')
+
     def test_a_folder_that_cannot_be_looked_at_is_unknown_never_another_in_its_place(self):
         self.exercise(r'''
 replies[str(here)] = all_trusted  # what the folder the command runs in would say
@@ -500,6 +535,12 @@ assert look() == "Codex's answer about this folder could not be read", look()
 ps.codex_hook_query = query
 pl.codex_desktop = lambda timeout: []
 assert look() == 'no Codex program was found to ask' and asked == [], look()
+# Looking for it took all the time it had (a full computer): said so, not taken for "there is none".
+import time
+find, ps.HOOK_FIND = ps.HOOK_FIND, 0.05
+pl.codex_desktop = lambda timeout: (time.sleep(timeout + 0.02), [])[1]
+assert look() == ps.HOOK_SLOW and asked == [], look()
+ps.HOOK_FIND = find
 pl.codex_desktop = lambda timeout: ['synthetic.exe']
 source.unlink()
 # The recorded folder's hooks.json is gone (the plugin was swapped for another version, whose first hook has

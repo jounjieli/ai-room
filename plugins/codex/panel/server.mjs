@@ -64,7 +64,9 @@ const TOO_BIG = '送來的內容太長，面板沒有處理。'
 const TOKEN_REFUSED = '這看起來像機器人的金鑰，面板沒有用它，也沒有記下來。金鑰只貼進金鑰視窗；貼錯地方的金鑰，請到 Developer Portal 的 Bot 頁按 Reset Token 作廢。'
 
 // ── 紀錄：格式跟收件程式的一樣（月-日 時:分:秒 開頭）。讀取時不建任何東西；使用者確定過的動作才會建 state 資料夾 ──
-let logState = tri(null, '還沒有需要記的事'), removedHere = false, saidStart = false
+let logState = null, removedHere = false, saidStart = false
+/** 這支程式還沒寫過時，照檔案說：收件程式也寫同一個檔。 */
+const logNow = () => logState ?? (existsSync(LOG) ? tri(true) : tri(null, '還沒有需要記的事'))
 function stamp() { const d = new Date(), p = n => String(n).padStart(2, '0'); return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())} ` }
 function removedSince() { // 這一邊在這支程式啟動之後被移除了：紀錄檔不見就不再建（照收件程式的規矩）
   if (removedHere) return true
@@ -374,7 +376,8 @@ function projectOf(meta) {
 // ── 掛勾：「已信任」和「這個專案有沒有啟用」分開，各自三態 ──
 const HOOK_WORDS = { trusted: '已信任', untrusted: '還沒信任', modified: '內容變了，要重新審查', disabled: '停用中', missing: '這個專案沒有載入它（專案關掉了掛勾，或 Codex 裡沒有它）', unknown: '查不到' }
 const HOOK_NOTE = '掛勾是讓對話在回合結束後待命、被 Discord 的訊息叫醒用的：沒信任或停用時，這個專案的對話叫不醒。' +
-  '外掛更新後（例如這次加了設定面板），Codex 會要你重新信任掛勾：到 Codex 的設定 → 掛勾 → discord-ai-room 看一遍再按信任。只有你能按。'
+  '外掛更新後，Codex 會要你重新信任掛勾：到 Codex 的設定 → 掛勾 → discord-ai-room 看一遍再按信任。這要在 Codex 的設定裡按，面板不會替你按。'
+const HOOK_BUSY = /took too long|TimeoutError|TimeoutExpired/ // 設定程式的原話：不是壞了，是這次等不到回答（plugin_setup.py 的 HOOK_SLOW 和逾時）
 const HOOK_JOBS = { Stop: '回合結束後待命（被叫醒靠它）', PostToolUse: '工作中看到收件提示', Interrupt: '處理取消' } // 給人看的說法，不用程式裡的名字
 const HOOK_LATER = '掛勾要等第 1 步做完才查得到'
 const HOOK_WHERE = '要讓這個專案的對話被叫醒，到 Codex 的設定 → 掛勾 → discord-ai-room 看它們的狀態'
@@ -394,7 +397,8 @@ function hooksOf(project, facts, early = false) {
   const any = (list, t) => list.some(([, v]) => t(v)), all = (list, t) => list.length > 0 && list.every(([, v]) => t(v))
   // 資料夾看得了（found），設定程式卻問不到 Codex、或讀不懂它的回答：原因它寫在 why（程式的原話），收在「詳細」裡
   const seen = isObj(facts?.codex_hooks_project) ? facts.codex_hooks_project : null
-  const asked = typeof seen?.why === 'string' && seen.why ? { raw: seen.why.slice(0, 300) } : {}, cant = asked.raw ? '：設定程式這次問不到 Codex，原因在「詳細」' : ''
+  const asked = typeof seen?.why === 'string' && seen.why ? { raw: seen.why.slice(0, 300) } : {}, cant = !asked.raw ? '' : HOOK_BUSY.test(asked.raw)
+    ? '：這次等太久，Codex 還沒回答。電腦忙的時候會這樣，不代表掛勾壞了；等一下按「重新檢查」' : '：設定程式這次問不到 Codex，原因在「詳細」'
   const trusted = !trust.length ? tri(null, '設定程式這次沒有回報掛勾的狀態')
     : any(trust, v => v === 'untrusted' || v === 'modified') ? tri(false, '有掛勾還沒信任，或內容變了要重新審查')
       : all(trust, v => v === 'trusted') ? tri(true)
@@ -738,10 +742,12 @@ function setupScreen(ctx, a, more = {}) {
   if (isLost(a) && !notes.includes(PASTE_NOTE)) notes.push(PASTE_NOTE)
   if (!ctx.thread) notes.push(NO_THREAD_NOTE)
   if (TEST) notes.push(TEST_NOTE)
-  const second = flow === 'second', ns = second ? [1, 3, 4, 5, 6, 7, 8] : [1, 2, 3, 4, 5, 6, 7, 8]
-  const steps = ns.map(n => ({ n, title: second && n === 6 ? SECOND_STEP6 : STEP_TITLES[n - 1], mark: allDone || n < current ? 'done' : n === current ? 'now' : 'todo' }))
+  const second = flow === 'second'
+  // 第二邊沒有第 2 步要做：照樣列出來、寫明沿用，編號才不會從 1 跳到 3
+  const steps = STEP_TITLES.map((t, i) => ({ n: i + 1, title: !second ? t : i === 1 ? `${t}（沿用這台已經有的）` : i === 5 ? SECOND_STEP6 : t,
+    mark: allDone || i + 1 < current || (second && i === 1) ? 'done' : i + 1 === current ? 'now' : 'todo' }))
   const name = second && step === 6 ? SECOND_STEP6 : STEP_TITLES[(step ?? 1) - 1]
-  // 沿用這台已有設定時沒有第 2 步：不寫「共 8 步」
+  // 沿用這台已有設定時第 2 步不用做：不寫「共 8 步」
   const title = allDone ? '設定完成' : noPy ? '第 1 步：先準備 Python' : step === null ? TITLE : second ? `第 ${step} 步：${name}` : `第 ${step} 步／共 8 步：${name}`
   const poll = a.state === 'waiting' && [1, 2, 4, 5, 6, 7, 8].includes(a.step) && ctx.thread ? { tool: 'dcroom_check', args: { step: a.step === 6 && second ? 'second' : a.step }, everyMs: 5000, maxMs: 900000 } : null
   const pv = isObj(f.private) ? f.private : {}
@@ -889,7 +895,7 @@ async function toolRead(ctx, a) {
     return { view, version: VERSION, now: iso(), thread: ctx.threadSaid,
       env: { node: { version: process.version, from: NODE_FROM, path: process.execPath }, python: tri(py.ok, py.why, py.ok === true ? { version: py.version, ...(py.own ? { own: true, path: real(py.path) } : {}), ...(py.hooksBad ? { noted: { path: py.hooksBad.path, ...(py.hooksBad.raw ? { raw: py.hooksBad.raw } : {}) } } : {}) } : { ...(py.raw ? { raw: py.raw } : {}), ...(py.broken ? { broken: true } : {}), ...(py.own ? { own: true, path: py.noted } : {}) }), // own：用的（或不能用的）是 python.txt 記的、這台原本的 Python；path 是它在哪（python.txt 可能記短檔名，顯示完整的）
         pin: py.pin ? { version: py.pin.version, size: py.pin.size, source: 'python.org' } : null, codexHome: tri(CODEX_HOME.ok, CODEX_HOME.why), filled: [...FILLED],
-        log: { ...logState, path: LOG }, test: !!TEST },
+        log: { ...logNow(), path: LOG }, test: !!TEST },
       hooks: hooksNow(ctx, shown) ?? hooksOf(ctx.project, {}), screen: setupScreen(ctx, shown), job, paste: PASTE }
   }
   if (view === 'status') {

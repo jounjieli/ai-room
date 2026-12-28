@@ -70,7 +70,7 @@ UA = "DiscordBot (local-ai-room, 1.0)"
 # Read by the plugins (plugin/plugin_life.py) before they replace this shared file. Keep each on its
 # own line, as NAME = value, near the top: the plugins read them as text, without importing.
 CORE_VERSION = "2.1.3"  # the same as VERSION
-CORE_BUILD = 120  # given by tools/build_plugins.py (tools/builds.json), never by hand; counts only between equal versions
+CORE_BUILD = 121  # given by tools/build_plugins.py (tools/builds.json), never by hand; counts only between equal versions
 CORE_API = 1  # what ai_room_codex.py and the manager may use of this file; raise it when that breaks
 DATA_FORMAT = 1  # format of the shared files under ~/.ai-room; raise it when older programs would misread them
 INBOX_STAMPS = 1  # this core stamps each queued event with the registration it was queued for (THE INBOX GATE)
@@ -2248,7 +2248,7 @@ def cmd_read(args):
             break
         msgs += more
         full = len(more) == ask
-    sid = _session_quiet(args)
+    sid = "" if getattr(args, "peek", False) else _session_quiet(args)
     shown = {str(m["id"]) for m in msgs}
     back = _read_backlog(token, sid, channel, shown) if sid else \
         {"found": [], "gone": [], "failed": [], "untried": [], "cut": 0, "full": False}
@@ -5507,6 +5507,8 @@ def main():
         p.add_argument("--threads", default="")
         p.add_argument("--note", default="")
     p = sub.add_parser("read"); p.add_argument("--thread", default=MAIN); p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--peek", action="store_true", help="only look: nothing counts as read (for a helper, whose "
+                   "reading would be taken for the main conversation's)")
     p = sub.add_parser("send"); p.add_argument("text"); p.add_argument("--to", default="")
     p.add_argument("--thread", default=MAIN); p.add_argument("--file", nargs="*"); p.add_argument("--reply")
     p.add_argument("--as", dest="as_label"); p.add_argument("--raw", action="store_true")

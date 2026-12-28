@@ -8,12 +8,14 @@ say to the AI (「清掉舊裝法」); and step 1 says exactly that. Offline, is
     python -m unittest tests.test_legacy_left -v
 """
 import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_dcroom as d  # noqa: E402
+from test_plugins import PYW, make_links  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -42,11 +44,69 @@ class LegacyLeft(unittest.TestCase):
         self.assertIsNone(out["clean"]["left"])
         self.assertNotIn("Codex 舊裝法留下的", out["clean"]["rows"])
         old = out["old"]
-        self.assertIn("舊的說明檔", old["say"])
         self.assertIn("清掉舊裝法", old["say"])
+        self.assertNotIn("舊的說明檔", old["say"], "the list is its own row: not said twice on one screen")
+        self.assertIn("舊的說明檔", old["left"][1])
         self.assertEqual(old["left"][0], "Codex 舊裝法留下的")
         self.assertIn("清掉舊裝法", old["rows"]["Codex 舊裝法留下的"])
         self.assertIn(str(self.tmp / "codex-home" / "skills" / "discord-ai-room"), old["rows"]["Codex 舊裝法留下的"])
+
+    # ---- the sign-in shortcut: the old one may not go before the plugin has its own (build 121)
+
+    def handed_over(self):
+        """The Codex side set up under the plugin while the old way's program ran: the plugin never made
+        a sign-in shortcut of its own, and the old one is the only one."""
+        roots = self.install(("codex",))
+        manifest = self.tmp / "codex-home" / "plugins" / "cache" / "ai-room" / "discord-ai-room" / "2.0.0" / ".codex-plugin"
+        manifest.mkdir(parents=True)
+        (manifest / "plugin.json").write_text("{}", "utf-8")
+        self.startup = self.tmp / "appdata" / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+        make_links(self.startup, {"AI Room Codex Collector.lnk": (PYW, f'-B "{self.room.as_posix()}/ai_room_codex.py" serve')})
+        return roots["codex"]
+
+    def legacy(self, *more):
+        """As the guide has the AI run it: the copy in the shared folder."""
+        r = subprocess.run([d.PY, "-I", "-B", str(self.room / "plugin_life.py"), "legacy", "--side", "codex", "--json", *more],
+                           capture_output=True, text=True, encoding="utf-8", env=self.env, timeout=180)
+        self.assertEqual(r.stderr, "", r.stderr)
+        return r.returncode, json.loads(r.stdout)
+
+    def links(self):
+        return sorted(p.name for p in self.startup.glob("*.lnk"))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows shortcuts")
+    def test_the_old_shortcut_goes_only_after_the_plugins_own_is_in_place(self):
+        root = self.handed_over()
+        said = next(i for i in self.legacy()[1]["items"] if i["id"] == "shortcut")["what"]
+        self.assertIn("現在靠它開機啟動", said)
+        rc, rep = self.legacy("--remove", "shortcut", "--dry-run")
+        self.assertEqual((rc, self.links()), (0, ["AI Room Codex Collector.lnk"]), "a dry run makes nothing either")
+        rc, rep = self.legacy("--remove", "shortcut")
+        self.assertEqual((rc, rep["failed"]), (0, []), rep)
+        self.assertEqual(self.links(), ["AI Room Codex (plugin).lnk"])
+        self.assertTrue((Path(rep["backup"]) / "AI Room Codex Collector.lnk").is_file())
+        own = self.run_py(root, "import sys, json; sys.path.insert(0, sys.argv[1]); import plugin_life as pl; "
+                                "print(json.dumps(pl.our_shortcut('codex')))")
+        self.assertIn("ai_room_codex.py", own["args"])
+        self.assertIn("serve", own["args"])
+        self.assertEqual(self.legacy()[1]["items"], [], "and the plugin's own is not taken for the old way's")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows shortcuts")
+    def test_when_the_plugins_own_cannot_be_made_the_old_one_stays(self):
+        root = self.handed_over()
+        (root / "lib" / "plugin_setup.py").rename(root / "lib" / "gone.py")
+        rc, rep = self.legacy("--remove", "all")
+        self.assertEqual((rc, self.links()), (1, ["AI Room Codex Collector.lnk"]), rep)
+        self.assertTrue(any("開機還要靠它，先留著" in f for f in rep["failed"]), rep["failed"])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows shortcuts")
+    def test_with_the_plugins_own_there_the_list_says_the_old_one_is_not_needed(self):
+        root = self.handed_over()
+        self.assertEqual(self.setup_cmd(root, "do", "shortcut", "--side", "codex")["state"], "done")
+        self.assertEqual(self.links(), ["AI Room Codex (plugin).lnk", "AI Room Codex Collector.lnk"])
+        said = next(i for i in self.legacy()[1]["items"] if i["id"] == "shortcut")["what"]
+        self.assertIn("外掛已經有自己的", said)
+        self.assertEqual(self.setup_cmd(root, "do", "shortcut", "--side", "codex")["facts"]["made"], False, "there: left alone")
 
     def test_step_one_says_what_really_happens(self):
         text = (REPO / "plugin" / "plugin_setup.py").read_text("utf-8")

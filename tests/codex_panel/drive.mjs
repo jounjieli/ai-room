@@ -772,7 +772,8 @@ try {
     const second = ['check', '--flow', 'second', '--side', 'codex']
     setSc({ answers: { status: status(6, [second], { flow: 'second' }), 'check second': ans('todo', '這一邊的機器人還看不到 #ai-room。請 Claude 那一邊幫忙加，或自己到頻道設定加。', { sees_channel: false, added_by: null }, 6, btn('check-second', '再檢查', ...second)) } })
     r = await n.call('dcroom_read')
-    check('第二邊的第 6 步：「要做的事」是讓機器人看得到頻道（不是從頭建頻道那一句），標題不寫「共 8 步」，列出「機器人看得到頻道：還沒」', r.screen.flow === 'second' && card(r).step === 6 && card(r).todo.includes('看得到 #ai-room') && !card(r).todo.includes('建 #ai-room 頻道') && !card(r).title.includes('共 8 步') && rowOf(card(r), '機器人看得到頻道') === '還沒' && r.screen.steps.map(x => x.n).join() === '1,3,4,5,6,7,8' && button(r, 'check-second')?.call.args.step === 'second', card(r))
+    check('第二邊的第 6 步：「要做的事」是讓機器人看得到頻道（不是從頭建頻道那一句），標題不寫「共 8 步」，列出「機器人看得到頻道：還沒」', r.screen.flow === 'second' && card(r).step === 6 && card(r).todo.includes('看得到 #ai-room') && !card(r).todo.includes('建 #ai-room 頻道') && !card(r).title.includes('共 8 步') && rowOf(card(r), '機器人看得到頻道') === '還沒' && r.screen.steps.map(x => x.n).join() === '1,2,3,4,5,6,7,8' && button(r, 'check-second')?.call.args.step === 'second', card(r))
+    check('第二邊的步驟清單：第 2 步也列出來，寫明沿用、算做完（編號不從 1 跳到 3）', r.screen.steps[1].title.includes('沿用') && r.screen.steps[1].mark === 'done' && r.screen.steps[5].mark === 'now', r.screen.steps)
     // 做完一步：往下走到新的步驟
     setSc({ answers: { status: [status(1, [C(1)]), status(2, [C(2)])], 'check 1': beginAns, 'check 2': guildTodo, 'do begin': ans('done', '放好了。', {}, 1) } })
     r = await n.call('dcroom_read'); let x = await act(n, r, 'begin')
@@ -1119,6 +1120,10 @@ try {
     const W2 = 'no Codex program was found to ask'
     h = await look(hk('unknown', 'unknown', W2))
     check('專案資料夾看得了、Codex 卻問不到：兩格都是「沒查到」，白話說問不到 Codex，設定程式說的原因收在「詳細」（不是什麼都沒寫）', h.enabled.ok === null && h.enabled.why.includes('問不到 Codex') && h.enabled.raw === W2 && h.trusted.ok === null && h.trusted.raw === W2 && h.project.ok === true, h)
+    for (const slow of ['finding the Codex program took too long', 'Codex could not be asked: TimeoutError', 'Codex could not be asked: TimeoutExpired: x']) {
+      h = await look(hk('unknown', 'unknown', slow))
+      check(`等太久沒有回答（${slow}）：說是電腦忙、不代表壞了、等一下重新檢查，不說成問不到 Codex`, h.enabled.ok === null && h.trusted.ok === null && [h.enabled.why, h.trusted.why].every(w => w.includes('不代表掛勾壞了') && w.includes('重新檢查') && !w.includes('問不到 Codex')) && h.trusted.raw === slow, h)
+    }
     h = await look(hk('yes', 'trusted'))
     check('都讀到了：兩格都是「是」，沒有多出來的「詳細」', h.enabled.ok === true && h.trusted.ok === true && !('raw' in h.enabled) && !('raw' in h.trusted), h)
     h = await look({ ...hk('yes', 'trusted'), codex_hooks_enabled: { PostToolUse: 'yes', Stop: 'no', Interrupt: 'missing' }, codex_hooks: { PostToolUse: 'trusted', Stop: 'disabled', Interrupt: 'missing' } })
