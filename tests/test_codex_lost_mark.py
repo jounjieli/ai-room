@@ -22,6 +22,7 @@ class Lost(Fixture):
         self.log = APP / "rollout-1.jsonl"
         self.threads()
         bridge.LOOKED.clear()
+        bridge.HELD.clear()
         self.logs = []
         # its hooks have run before, and hooks run in Codex now (another conversation's, at least)
         room.write_json(bridge.window_path(SID), {"turn_id": "turn-0", "notified": {}})
@@ -134,6 +135,10 @@ class Found(Lost):
         for change in ({"status": "inProgress"}, {"status": "failed"}, {"error_json": "{}"}, {"completed_at": None}):
             with_db(APP / "thread_history_1.sqlite", "thread_turns", [turns[0], {**turns[1], **change}])
             self.assertIsNone(bridge.ended_turn(SID), change)
+        twin = {**turns[1], "turn_id": "turn-10", "rollout_ordinal": 6, "status": "interrupted"}
+        for rows in ([*turns, twin], [turns[0], twin, turns[1]]):  # which of the two is the last?
+            with_db(APP / "thread_history_1.sqlite", "thread_turns", rows)
+            self.assertIsNone(bridge.ended_turn(SID), "two turns began in the same second")
         with_db(APP / "thread_history_1.sqlite", "thread_turns", turns)
         self.mail()
         self.round()
@@ -251,6 +256,226 @@ class Settled(Lost):
         self.mail(MID3)
         self.round()
         self.assertEqual(self.linked, [SID])
+
+
+class UnknownAndLost(Lost):
+    """codex.exe timed out (the notice may be in the app's queue or not) and the idle mark, which said
+    so, is gone: a step of the turn that ran meanwhile took it, and that turn's end left none."""
+
+    def setUp(self):
+        super().setUp()
+        bridge.app_queue_has = self.saved["app_queue_has"]  # the real one, on the file made here
+        self.in_queue()
+        self.says(("task_started", "turn-1"), ("task_complete", "turn-1"))
+        self.mail()
+
+    def in_queue(self, *texts):
+        with_db(APP / "queue_1.sqlite", "queued_items", [
+            {"thread_id": SID if text else "another", "created_at_ms": int(time.time() * 1000),
+             "payload_json": json.dumps({"message": text})} for text in texts or [""]])
+
+    def times_out(self, reads=False, arrives=True):
+        """The round in which it happens: queued once, no mark left."""
+        def slow(exe, sid, text):
+            self.queued.append(text)
+            if arrives:
+                self.in_queue(text)
+            self.says(("task_started", "turn-2"))
+            self.event("turn-2")
+            bridge.check(Args())  # a step of the turn that runs meanwhile
+            if reads:
+                room.take_inbox(SID)
+            self.says(("task_complete", "turn-2"))
+            raise bridge.QueueUnknown("codex queue TimeoutExpired")
+        bridge.queue_notice = slow
+        self.round()
+        bridge.queue_notice = lambda exe, sid, text: self.queued.append(text)
+        self.assertEqual((len(self.queued), self.linked, self.idle()), (1, [], None))
+
+    def attempt(self):
+        return room.read_json(bridge.window_path(SID), {}).get("queuing")
+
+    def later(self):
+        """As if SETTLE_SECONDS had passed, wherever the attempt is written."""
+        for path in (bridge.window_path(SID), room.idle_path(SID)):
+            note = room.read_json(path, {})
+            if "queuing" in note:
+                room.write_json(path, {**note, "queuing": {**note["queuing"], "at": time.time() - 150}})
+
+    def test_a_notice_waiting_in_the_app_queue_is_not_queued_a_second_time(self):
+        self.times_out()
+        self.round()
+        self.assertEqual((len(self.queued), self.linked), (1, [SID]))
+        self.assertIsNone(self.attempt())
+        window = room.read_json(bridge.window_path(SID), {})
+        self.assertEqual((window["pending"], window["after"], window["notified"][CHANNEL]), (True, "turn-2", int(MID)))
+        [woke] = room.read_json(room.STATE / "woke" / f"{SID}.json", {})["wakes"]
+        self.assertEqual(woke["ids"], [f"{CHANNEL}:{MID}"])
+
+    def test_losing_the_mark_twice_does_not_lose_the_attempt(self):
+        self.times_out(arrives=False)
+        self.round()  # not in the app's queue, but it may be on its way
+        self.assertIn("queuing", self.idle())
+        self.says(("task_started", "turn-3"))
+        self.event("turn-3")
+        bridge.check(Args())
+        self.says(("task_complete", "turn-3"))
+        self.assertIsNone(self.idle())
+        self.in_queue(self.queued[0])
+        self.round()
+        self.assertEqual((len(self.queued), self.linked), (1, [SID]))
+
+    def test_one_that_never_arrived_is_queued_again_once_that_is_settled(self):
+        self.times_out(arrives=False)
+        self.round()
+        self.assertEqual((len(self.queued), self.linked), (1, []))
+        self.later()
+        self.round()
+        self.assertEqual((len(self.queued), self.linked), (2, [SID]))
+        self.assertIsNone(self.attempt())
+
+    def test_mail_that_was_read_leaves_nothing_to_settle(self):
+        """The next message makes a notice of the very same words, and is told at once."""
+        self.times_out(reads=True, arrives=False)
+        self.mail(MID2)
+        self.round()
+        self.assertEqual((len(self.queued), self.linked), (2, [SID]))
+        self.assertEqual(self.queued[0], self.queued[1])
+        self.assertIsNone(self.attempt())
+
+    def test_a_refusal_and_the_end_of_a_turn_settle_it(self):
+        def refused(exe, sid, text):
+            raise bridge.QueueRefused("codex queue 1: no such thread")
+        self.times_out(arrives=False)
+        self.assertIsNotNone(self.attempt())
+        self.round()
+        self.later()
+        bridge.queue_notice = refused
+        self.round()
+        self.assertIsNone(self.attempt())
+        self.assertNotIn("queuing", self.idle())
+        room.write_json(bridge.window_path(SID), {"turn_id": "turn-2", "notified": {}, "queuing": {
+            "at": 1, "told": {CHANNEL: int(MID)}, "digest": "0", "ids": []}})
+        self.event("turn-3")
+        bridge.wait(Args())  # it says the mail itself
+        self.assertIsNone(self.attempt())
+
+
+class NotAnyMore(Lost):
+    """The mark is there, but what happened since speaks against waking: neither queued nor opened."""
+
+    def setUp(self):
+        super().setUp()
+        self.says(("task_started", "turn-1"), ("task_complete", "turn-1"))
+        self.mail()
+        self.queue = bridge.queue_notice
+
+    def events(self):
+        yield "archived", lambda: self.threads(archived=1)
+        yield "waiting", lambda: setattr(room, "waiter_alive", lambda sid: True)
+        yield "stopped", lambda: self.says(("task_started", "turn-2"), ("turn_aborted", "turn-2"))
+
+    def each(self, check):
+        """Every one of them from the same beginning: check(name, what makes it happen)."""
+        for name, happens in self.events():
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                check(name, happens)
+
+    def test_before_a_failed_attempt_is_tried_again(self):
+        def refused(exe, sid, text):
+            raise bridge.QueueRefused("codex queue 1: not now")
+
+        def check(name, happens):
+            bridge.queue_notice = refused
+            self.round()
+            room.write_json(room.idle_path(SID), {**self.idle(), "retry_after": 0})
+            bridge.queue_notice = self.queue
+            happens()
+            self.round()
+            self.round()
+            self.assertEqual((self.queued, self.linked), ([], []))
+            self.assertEqual(self.idle() is None, name == "stopped")  # as after the Interrupt hook
+            self.assertEqual(len([x for x in self.logs if bridge.HELD_WORDS[name] in x]), 1, self.logs)
+        self.each(check)
+
+    def test_a_turn_that_failed_since_leaves_an_existing_mark_good(self):
+        """No network or no quota for one turn: the next message wakes it, as before this build."""
+        room.write_json(bridge.window_path(SID), {"turn_id": "turn-1", "notified": {}})
+        room.write_json(room.idle_path(SID), {"side": "codex", "turn_id": "turn-1", "since": 1})
+        self.says(("task_started", "turn-2"), ("task_complete", "turn-2", {"error": {"message": "502"}}))
+        self.round()
+        self.assertEqual((len(self.queued), self.linked), (1, [SID]))
+
+    def test_between_finding_the_mark_and_taking_its_turn(self):
+        real = bridge.wake_lock
+
+        def check(name, happens):
+            def lock(sid, tries=50):
+                if self.idle():
+                    happens()
+                return real(sid, tries)
+            bridge.wake_lock = lock
+            self.round()
+            self.assertEqual((self.queued, self.linked), ([], []))
+        self.each(check)
+
+    def test_while_the_notice_is_being_queued(self):
+        def check(name, happens):
+            def slow(exe, sid, text):
+                self.queued.append(text)
+                happens()
+            bridge.queue_notice = slow
+            self.round()
+            self.round()
+            self.assertEqual((len(self.queued), self.linked), (1, []))
+            self.assertEqual(room.read_json(bridge.window_path(SID), {})["notified"][CHANNEL], int(MID))
+        self.each(check)
+
+    def test_before_the_link_is_tried_again_and_after_it_is_over(self):
+        def no_link(sid):
+            raise OSError("no handler for the link")
+        bridge.wake_link = no_link
+        self.round()
+        room.write_json(room.idle_path(SID), {**self.idle(), "retry_after": 0})
+        bridge.wake_link = lambda sid: self.linked.append(sid)
+        self.threads(archived=1)
+        self.round()
+        self.assertEqual((len(self.queued), self.linked), (1, []))
+        self.threads()  # out of the archive: only the link is left
+        self.round()
+        self.assertEqual((len(self.queued), self.linked), (1, [SID]))
+
+    def test_a_turn_after_the_stopped_one_makes_it_wakeable_again(self):
+        self.says(("task_started", "turn-2"))
+        room.write_json(room.idle_path(SID), {"side": "codex", "turn_id": "turn-1", "since": 1})
+        self.says(("turn_aborted", "turn-2"))
+        self.nothing("stopped by hand, and its Interrupt hook did not run")
+        self.says(("task_started", "turn-3"), ("task_complete", "turn-3"))
+        self.round()
+        self.assertEqual((len(self.queued), self.linked), (1, [SID]))
+
+    def test_when_the_records_do_not_say_a_mark_is_enough(self):
+        """As before build 117: only what is plain holds a wake back."""
+        now = int(time.time())
+        row = {"thread_id": SID, "turn_id": "turn-1", "rollout_ordinal": 1, "status": "interrupted",
+               "error_json": None, "started_at": now - 200, "completed_at": now - 100}
+
+        def packed():
+            self.log.rename(self.log.with_name(self.log.name + ".zst"))
+            with_db(APP / "thread_history_1.sqlite", "thread_turns", [row])
+        for name, unknown in (("no event file", lambda: self.log.unlink()),
+                              ("no thread list", lambda: (APP / "state_5.sqlite").unlink()),
+                              ("another program's", lambda: self.threads(source="cli")),
+                              ("a packed file, whose list of turns is often behind", packed)):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                room.write_json(room.idle_path(SID), {"side": "codex", "turn_id": "turn-1", "since": 1})
+                unknown()
+                self.round()
+                self.assertEqual((len(self.queued), self.linked), (1, [SID]))
 
 
 if __name__ == "__main__":
