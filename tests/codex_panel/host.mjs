@@ -758,7 +758,7 @@ if (SERVE) {
       const SECOND = ['check', '--flow', 'second', '--side', 'codex']
       shell.thread = T(16); setSc({ answers: { status: status(6, [SECOND], { flow: 'second' }), 'check second': ans('todo', '這一邊的機器人還看不到 #ai-room。請 Claude 那一邊幫忙加，或自己到頻道設定加。', { sees_channel: false, added_by: null }, 6, btn('check-second', '再檢查', ...SECOND)) } })
       s = await openPanel()
-      check('沿用這台已有設定（第二邊）的第 6 步：標題不寫「共 8 步」，「要做的事」是讓機器人看得到頻道，步驟列沒有第 2 步', s.h1.includes('沿用這台已經設定好的') && s.card.title === '第 6 步：讓機器人看得到 #ai-room' && s.card.todo.includes('看得到 #ai-room') && !s.card.todo.includes('建 #ai-room 頻道') && row(s, '機器人看得到頻道') === '還沒' && s.steps.length === 7 && has(s, '再檢查'), { h1: s.h1, card: s.card, steps: s.steps.length })
+      check('沿用這台已有設定（第二邊）的第 6 步：標題不寫「共 8 步」，「要做的事」是讓機器人看得到頻道，步驟列的第 2 步寫明沿用、算做完', s.h1.includes('沿用這台已經設定好的') && s.card.title === '第 6 步：讓機器人看得到 #ai-room' && s.card.todo.includes('看得到 #ai-room') && !s.card.todo.includes('建 #ai-room 頻道') && row(s, '機器人看得到頻道') === '還沒' && s.steps.length === 8 && s.steps[1].text.includes('沿用') && s.steps[1].mark === 'done' && s.steps[5].mark === 'now' && has(s, '再檢查'), { h1: s.h1, card: s.card, steps: s.steps })
 
       // ── U. 工作在跑時按「重新檢查」；問不到進度；工作做完時分頁關著（移除那一格）──
       shell.thread = T(17); setSc(at(1, A1))
