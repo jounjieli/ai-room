@@ -295,12 +295,12 @@ class UnknownAndLost(Lost):
     def attempt(self):
         return room.read_json(bridge.window_path(SID), {}).get("queuing")
 
-    def later(self):
-        """As if SETTLE_SECONDS had passed, wherever the attempt is written."""
+    def later(self, seconds=150):
+        """As if so many seconds had passed (more than SETTLE_SECONDS), wherever the attempt is written."""
         for path in (bridge.window_path(SID), room.idle_path(SID)):
             note = room.read_json(path, {})
             if "queuing" in note:
-                room.write_json(path, {**note, "queuing": {**note["queuing"], "at": time.time() - 150}})
+                room.write_json(path, {**note, "queuing": {**note["queuing"], "at": time.time() - seconds}})
 
     def test_a_notice_waiting_in_the_app_queue_is_not_queued_a_second_time(self):
         self.times_out()
@@ -351,6 +351,51 @@ class UnknownAndLost(Lost):
         self.assertEqual((len(self.queued), self.linked), (1, []))  # not known: looked at again later
         self.round()
         self.assertEqual((len(self.queued), self.linked), (1, [SID]))  # it was there all along
+
+    def never_known(self):
+        """Every try times out, no turn begins, and the app's queue cannot be read."""
+        def lost(exe, sid, text):
+            self.queued.append(text)
+            raise bridge.QueueUnknown("codex queue TimeoutExpired")
+        bridge.queue_notice, bridge.app_queue_has = lost, lambda sid, digest, since: None
+        self.round()
+        counts = [len(self.queued)]
+        for seconds in (121, 599, 601, 601, 601, 90000):
+            self.later(seconds)
+            self.round()
+            counts.append(len(self.queued))
+        self.assertEqual(counts, [1, 1, 1, 2, 2, 2, 2])
+        self.assertEqual(len([x for x in self.logs if "not known whether" in x]), 1, self.logs)
+
+    def test_the_same_mail_is_queued_twice_at_the_most_when_nothing_can_be_known(self):
+        self.never_known()
+        bridge.app_queue_has = lambda sid, digest, since: True  # it can be read again: it was there
+        self.round()
+        self.assertEqual((len(self.queued), self.linked), (2, [SID]))
+
+    def test_new_mail_does_not_wait_for_what_cannot_be_known(self):
+        self.never_known()
+        self.mail(MID2)
+        self.later(100)
+        self.round()
+        self.assertEqual(len(self.queued), 2)  # as always, a notice gets its two minutes
+        self.later(121)
+        self.round()
+        self.assertEqual(len(self.queued), 3)
+        self.later(601)
+        self.round()
+        self.later(601)
+        self.round()
+        self.assertEqual(len(self.queued), 4)  # the new mail has its own second try
+
+    def test_mail_read_after_all_ends_it(self):
+        self.never_known()
+        room.take_inbox(SID)
+        self.later(601)
+        self.round()
+        self.assertEqual(len(self.queued), 2)
+        self.assertNotIn("queuing", self.idle())
+        self.assertIsNone(self.attempt())
 
     def test_mail_that_was_read_leaves_nothing_to_settle(self):
         """The next message makes a notice of the very same words, and is told at once."""

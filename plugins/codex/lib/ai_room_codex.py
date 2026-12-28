@@ -40,6 +40,7 @@ TASK_EVENT = re.compile(rb'"type":"(task_started|task_complete|turn_aborted)"')
 SETTLE_SECONDS = 120
 # The same while the app's queue cannot be read: a lock on it passes, so "not known" is not taken for
 # "not there" at once; nor for ever, or a queue this program cannot read at all would lose the notice.
+# Queued again so once for the same mail ("blind"); after that only new mail, or an answer, goes on.
 BLIND_SECONDS = 600
 LOST_AFTER, LOST_EVERY = 15, 30  # THE LOST MARK: seconds since the turn ended; between looks at one log
 LOOKED = {}  # conversation -> when its last turn was last looked up (time.monotonic)
@@ -1057,7 +1058,7 @@ def wake_idle(log=None):
         note = room.read_json(mark, None)
         if not isinstance(note, dict):
             return
-        turn, again = str(note.get("turn_id") or ""), ""
+        turn, again, blind = str(note.get("turn_id") or ""), "", False
         if turn and cancellation(sid, turn).exists():
             forget(mark)  # that turn was stopped by hand: not woken until a turn of it ends
             ACCEPTED.pop(sid, None)
@@ -1070,13 +1071,21 @@ def wake_idle(log=None):
                 note = accepted(note, ACCEPTED[sid])  # codex.exe said yes; writing that down failed
             else:
                 waiting = app_queue_has(sid, str(attempt.get("digest") or ""), float(attempt.get("at") or 0))
+                told = attempt.get("told") if isinstance(attempt.get("told"), dict) else {}
+                blind = waiting is None and not pending_items(sid, told)  # not known, and no newer mail
                 if waiting:
                     note = accepted(note, attempt.get("told"))
                     ACCEPTED[sid] = note["told"]
                     say(f"{sid[:8]}: the notice whose result was unknown is in the app's queue")
                 elif thread_busy(sid) or time.time() - float(attempt.get("at") or 0) < (
-                        BLIND_SECONDS if waiting is None else SETTLE_SECONDS):
+                        BLIND_SECONDS if blind else SETTLE_SECONDS):
                     return  # it may be on its way; a turn that starts ends through the Stop hook
+                elif blind and attempt.get("blind") and unsettled(sid, {"queuing": attempt}):
+                    if HELD.get(sid) != "unsure":
+                        say(f"{sid[:8]}: not known whether its notice arrived (the app's queue cannot be read);"
+                            " queued twice already, so not again for the same mail")
+                    HELD[sid] = "unsure"
+                    return
                 else:
                     note = without(note, "queuing")
                     again = (f"{sid[:8]}: the notice whose result was unknown is not in the app's queue"
@@ -1112,7 +1121,8 @@ def wake_idle(log=None):
             # which messages the notice tells of, kept with the mark until the link has opened
             ids = [f"{item['channel']}:{item['id']}" for item in items if "n" not in item]
             note = {**without(note, "queuing"), "ids": ids,
-                    "queuing": {"at": time.time(), "told": said["notified"], "digest": notice_digest(text)}}
+                    "queuing": {"at": time.time(), "told": said["notified"], "digest": notice_digest(text),
+                                **({"blind": True} if blind else {})}}
             if not save_state(mark, note):
                 say(f"could not write {sid[:8]}'s idle mark; nothing queued, next round")
                 return
