@@ -1,6 +1,6 @@
 {
   "name": "discord-ai-room",
-  "version": "2.1.2",
+  "version": "2.1.3",
   "description": "讓這台的 Codex 對話透過私人 Discord 頻道，跟別台電腦和 Claude 的對話互相交辦、回報和叫醒。",
   "author": {
     "name": "ai-room"

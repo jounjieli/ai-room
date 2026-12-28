@@ -38,6 +38,8 @@ WAKE_LINK = "codex://threads/wake/{}"
 QUEUED_REPLY = re.compile(r"Queued message [0-9a-f-]{36} for thread ")
 TASK_EVENT = re.compile(rb'"type":"(task_started|task_complete|turn_aborted)"')
 SETTLE_SECONDS = 120
+LOST_AFTER, LOST_EVERY = 15, 30  # THE LOST MARK: seconds since the turn ended; between looks at one log
+LOOKED = {}  # conversation -> when its last turn was last looked up (time.monotonic)
 ACCEPTED = {}  # conversation -> what a notice codex.exe accepted told, until its idle mark says so
 POWERSHELL = (Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" /
               "v1.0" / "powershell.exe")
@@ -493,7 +495,17 @@ def adopt_window(sid, turn):
     with lock:
         window = room.read_json(path, {})
         if window.get("pending"):
-            room.write_json(path, {**window, "turn_id": turn, "pending": False})
+            room.write_json(path, {**without(window, "after"), "turn_id": turn, "pending": False})
+
+
+def ended_window(sid, turn):
+    """The record of what was said, as the end of this turn takes it over: what a wake told stays
+    said, what an earlier turn was told and left unread is said again."""
+    window = room.read_json(window_path(sid), {})
+    if window.get("pending") or window.get("turn_id") != turn or not isinstance(window.get("notified"), dict):
+        window = ({**without(window, "after"), "turn_id": turn, "pending": False} if window.get("pending")
+                  and isinstance(window.get("notified"), dict) else new_window(turn))
+    return window
 
 
 def note_told(window, items):
@@ -640,23 +652,50 @@ def codex_dbs(name):
     return list(reversed(dbs))
 
 
-def session_log(sid):
-    """The file Codex writes this conversation's events to, from its own thread list."""
+def db_row(kind, query, sid, newest=False):
+    """The first row Codex's own databases of this kind give for this conversation, as a dict by
+    column name, or None. `newest`: only the one it uses now (an older one says how things were).
+    Read-only."""
     import sqlite3
-    for db in codex_dbs("state"):
+    for db in codex_dbs(kind)[:1 if newest else None]:
         try:
             con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=2)
             try:
-                row = con.execute("select rollout_path from threads where id = ?", (sid,)).fetchone()
+                con.row_factory = sqlite3.Row
+                row = con.execute(query, (sid,)).fetchone()
             finally:
                 con.close()
         except sqlite3.Error:
             continue
-        if row and row[0]:
-            path = Path(str(row[0]).removeprefix("\\\\?\\"))
-            if path.is_file():
-                return path
+        if row is not None:
+            return dict(row)
     return None
+
+
+def log_path(row):
+    return Path(str(row["rollout_path"]).removeprefix("\\\\?\\")) if row and row.get("rollout_path") else None
+
+
+def session_log(sid):
+    """The file Codex writes this conversation's events to, from its own thread list."""
+    path = log_path(db_row("state", "select rollout_path from threads where id = ?", sid))
+    return path if path is not None and path.is_file() else None
+
+
+def last_event(path):
+    """The last turn event in this event file: (its kind, its line), or None when there is none in
+    the last 4 MB (a long turn still running, as a rule). Raises OSError."""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        f.seek(max(0, f.tell() - 4 * 1024 * 1024))
+        tail = f.read()
+    last = None
+    for last in TASK_EVENT.finditer(tail):
+        pass
+    if last is None:
+        return None
+    end = tail.find(b"\n", last.start())
+    return last.group(1), tail[tail.rfind(b"\n", 0, last.start()) + 1:end if end >= 0 else len(tail)]
 
 
 def thread_busy(sid):
@@ -664,18 +703,48 @@ def thread_busy(sid):
     its event file). None when that cannot be told."""
     try:
         path = session_log(sid)
-        if path is None:
-            return None
-        with open(path, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            f.seek(max(0, f.tell() - 4 * 1024 * 1024))
-            tail = f.read()
+        last = None if path is None else last_event(path)
     except OSError:
         return None
-    last = None
-    for found in TASK_EVENT.finditer(tail):
-        last = found.group(1)
-    return None if last is None else last == b"task_started"
+    return None if last is None else last[0] == b"task_started"
+
+
+def ended_turn(sid):
+    """The last turn of this conversation, when Codex's own records say plainly that it ended by
+    itself: (turn id, when it began, when it ended). None for one still running, stopped by hand or
+    failed, when the records do not say, and for a conversation the wake link is not for: put in the
+    archive, another program's, or a helper another conversation started.
+
+    The event file is what counts. Codex packs the file of a conversation left alone for some days
+    (.zst); then its list of turns is asked, by when they began (its own numbering starts over in
+    some conversations), and only when it is not behind the thread list (it stops following some)."""
+    row = db_row("state", "select * from threads where id = ?", sid, newest=True)
+    path = log_path(row)
+    if (path is None or row.get("archived") or row.get("source") != "vscode"
+            or row.get("originator") not in (None, "", "Codex Desktop")):
+        return None
+    try:
+        if path.is_file():
+            kind, line = last_event(path) or (None, b"")
+            event = json.loads(line) if kind == b"task_complete" else {}
+            said = event.get("payload") if event.get("type") == "event_msg" else None
+            if not isinstance(said, dict) or said.get("type") != "task_complete" or said.get("error"):
+                return None
+            ended = said.get("completed_at") or path.stat().st_mtime
+        elif path.with_name(path.name + ".zst").is_file():
+            said = db_row("thread_history", "select * from thread_turns where thread_id = ? "
+                          "order by coalesce(started_at, 0) desc limit 1", sid, newest=True)
+            if not said or said.get("status") != "completed" or said.get("error_json"):
+                return None
+            ended = said.get("completed_at")
+            if float(row.get("updated_at") or 0) > float(ended or 0) + 60:
+                return None
+        else:
+            return None
+        turn = said.get("turn_id")
+        return (turn, float(said.get("started_at") or ended), float(ended)) if turn and isinstance(turn, str) else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
 
 
 class QueueRefused(RuntimeError):
@@ -807,6 +876,72 @@ def note_woke(sid, ids, turn):
         pass
 
 
+def woken_after(sid, window):
+    """The turn that had ended when this conversation was last woken, while no turn has taken over
+    what that wake told; "" when it is not known, None when nothing is left to take over."""
+    if not window.get("pending"):
+        return None
+    if isinstance(window.get("after"), str):
+        return window["after"]
+    data = room.read_json(room.STATE / "woke" / f"{sid}.json", {})  # written by a build before 117
+    wakes = data.get("wakes") if isinstance(data, dict) else None
+    last = wakes[-1] if isinstance(wakes, list) and wakes and isinstance(wakes[-1], dict) else {}
+    return str(last.get("turn") or "")
+
+
+def hooks_run_since(when):
+    """Has a hook of this plugin run in Codex since then (hook.cmd notes each run)? Not on a computer
+    where they were never trusted: there mail waits until they are, as setup's last step tells."""
+    try:
+        return (room.STATE / f"hook-seen-{SIDE}.txt").stat().st_mtime >= when
+    except OSError:
+        return False
+
+
+def find_lost_marks(say):
+    """THE LOST MARK (build 117). A conversation is woken by its idle mark, and only its Stop hook
+    writes one. A turn can end without it: a new version of the plugin is installed and its hooks are
+    not trusted yet, so none runs; or this computer is so busy that queuing the notice outlasts the
+    turn it started, and the hook does not get the conversation's lock in time. Before this, such a
+    conversation was not woken again until somebody opened it.
+
+    So for a registered conversation with mail and no mark, Codex's own records are asked
+    (ended_turn). Only when they say that its last turn ended by itself is the mark written, as the
+    hook would have; the round that follows wakes it. Never for a turn stopped by hand, for one that
+    waits by itself, nor between a wake and the turn it starts (that turn is on its way). And only
+    where the hooks are at work: they have run for this conversation before (its window), and
+    somewhere in Codex since this turn began."""
+    try:
+        entries = room.registry_now().get("sessions")
+    except (OSError, AttributeError):
+        return
+    for entry in entries if isinstance(entries, list) else []:
+        sid = session_id(entry.get("session")) if isinstance(entry, dict) and entry.get("side") == SIDE else ""
+        if (not sid or room.idle_path(sid).exists() or not room.inbox_path(sid).is_file()
+                or time.monotonic() - LOOKED.get(sid, -LOST_EVERY) < LOST_EVERY
+                or not pending_items(sid, {}) or room.waiter_alive(sid)):
+            continue
+        LOOKED[sid] = time.monotonic()
+        last = ended_turn(sid)
+
+        def lost():
+            return (last is not None and time.time() - last[2] >= LOST_AFTER
+                    and window_path(sid).is_file() and hooks_run_since(last[1])
+                    and not cancellation(sid, last[0]).exists() and not room.idle_path(sid).exists()
+                    and woken_after(sid, room.read_json(window_path(sid), {})) not in (last[0], ""))
+        if not lost():
+            continue
+        lock = wake_lock(sid, tries=1)
+        if lock is None:
+            continue
+        with lock:  # everything again: a turn may have begun or ended since
+            if ended_turn(sid) != last or not lost() or room.find(SIDE, sid) is None:
+                continue
+            if (save_state(window_path(sid), ended_window(sid, last[0]))
+                    and save_state(room.idle_path(sid), {"side": SIDE, "turn_id": last[0], "since": last[2]})):
+                say(f"{sid[:8]}: its last turn ended without leaving its idle mark; written now")
+
+
 def wake_idle(log=None):
     """For each conversation that ended its turn and has mail it has not been told about: queue a
     wake notice in the app and wake it. Runs after every round of the collector.
@@ -821,8 +956,6 @@ def wake_idle(log=None):
             log(text)
 
     folder = room.STATE / "idle"
-    if not folder.is_dir():
-        return
     try:
         off = config().get("codex_wake", True) is False
     except (ValueError, OSError, KeyError, TypeError):
@@ -836,13 +969,19 @@ def wake_idle(log=None):
             check_app(log)  # looked at again every 10 minutes; otherwise only read
         except Exception as exc:
             say(f"could not look for a codex.exe that runs: {type(exc).__name__}: {str(exc)[:120]}")
+        try:
+            find_lost_marks(say)
+        except Exception as exc:  # the marks that are there are looked at all the same
+            say(f"could not look for lost idle marks: {type(exc).__name__}: {str(exc)[:120]}")
+    if not folder.is_dir():
+        return
 
     def wake_one(sid, mark):
         nonlocal exe
         note = room.read_json(mark, None)
         if not isinstance(note, dict):
             return
-        turn = str(note.get("turn_id") or "")
+        turn, again = str(note.get("turn_id") or ""), ""
         if turn and cancellation(sid, turn).exists():
             forget(mark)  # that turn was stopped by hand: not woken until a turn of it ends
             ACCEPTED.pop(sid, None)
@@ -863,9 +1002,9 @@ def wake_idle(log=None):
                     return  # it may be on its way; a turn that starts ends through the Stop hook
                 else:
                     note = without(note, "queuing")
-                    say(f"{sid[:8]}: the notice whose result was unknown is not in the app's queue"
-                        f"{' (the queue could not be read)' if waiting is None else ''}"
-                        " and no turn ran; queuing it again")
+                    again = (f"{sid[:8]}: the notice whose result was unknown is not in the app's queue"
+                             f"{' (the queue could not be read)' if waiting is None else ''}"
+                             " and no turn is running; ")
             if note.get("queued") and save_state(mark, note):
                 ACCEPTED.pop(sid, None)
         told = 0
@@ -873,8 +1012,12 @@ def wake_idle(log=None):
             window = room.read_json(window_path(sid), {})
             window = window if isinstance(window.get("notified"), dict) else new_window(turn)
             items = pending_items(sid, window["notified"])
+            if not items and again and save_state(mark, note):
+                say(again + "its mail has been read, so nothing is left to queue")
             if not items or thread_busy(sid):
                 return  # nothing new, or it is working: told between its steps or when it ends
+            if again:
+                say(again + "queuing it again")
             exe = exe or app_codex()
             if exe is None:
                 save_state(mark, retry_later(note, "Codex app not found"))
@@ -933,7 +1076,7 @@ def wake_idle(log=None):
             window["notified"][key] = max(position, window["notified"].get(key, 0))
         if not window.get("pending") or window["notified"] != before:
             # what the notice told, and that the turn it starts takes this record over
-            if not save_state(window_path(sid), {**window, "turn_id": "", "pending": True}):
+            if not save_state(window_path(sid), {**window, "turn_id": "", "pending": True, "after": turn}):
                 save_state(mark, retry_later(note, "could not write what the notice told"))
                 say(f"queued for {sid[:8]} but could not write what it told; trying again later")
                 return
@@ -1088,10 +1231,7 @@ def wait(args):
     with lock:
         if cancelled is not None and cancelled.exists():
             return 0  # stopped by hand while this hook was starting: no mark, nothing said
-        window = room.read_json(window_path(sid), {})
-        if window.get("pending") or window.get("turn_id") != turn or not isinstance(window.get("notified"), dict):
-            window = ({**window, "turn_id": turn, "pending": False} if window.get("pending")
-                      and isinstance(window.get("notified"), dict) else new_window(turn))
+        window = ended_window(sid, turn)
         items = pending_items(sid, window["notified"])
         if items:
             note_told(window, items)

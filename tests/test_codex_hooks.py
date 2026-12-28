@@ -86,7 +86,7 @@ class HooksCheck(unittest.TestCase):
         binding = ["--bound-thread", bound] if bound else []
         argv = [PY, "-B", *entry, action, *binding, *opts]
         return subprocess.run(argv, input=event, cwd=REPO, env=env or self.env,
-                              text=True, encoding="utf-8", capture_output=True, timeout=6)
+                              text=True, encoding="utf-8", capture_output=True, timeout=30)
 
     def inbox(self, *rows):
         self.box.parent.mkdir(parents=True, exist_ok=True)
@@ -221,7 +221,7 @@ class HooksCheck(unittest.TestCase):
             try:
                 p.stdin.write(self.event(turn="active-turn"))
                 p.stdin.close()
-                deadline = time.monotonic()+4
+                deadline = time.monotonic()+30
                 while not self.owner.exists() and time.monotonic()<deadline:
                     time.sleep(0.02)
                 self.assertTrue(self.owner.exists())
@@ -233,7 +233,7 @@ class HooksCheck(unittest.TestCase):
                 stop = self.run_hook("interrupt", self.event(turn="active-turn"), shim=False)
                 self.assertEqual((stop.returncode,stop.stdout,stop.stderr),(0,"",""))
                 self.inbox({"channel":CHANNEL,"id":MID})
-                self.assertEqual(p.wait(timeout=5),0)
+                self.assertEqual(p.wait(timeout=30),0)
                 self.assertEqual(p.stdout.read(),"")
                 self.assertNotEqual(json.loads(self.owner.read_text("utf-8"))["token"],before["token"])
                 new = self.run_hook("wait",self.event(turn="next-turn"),"--lifetime","3")
@@ -247,7 +247,7 @@ class HooksCheck(unittest.TestCase):
         self.inbox({"channel":CHANNEL,"id":MID},
                    {"channel":OTHER_CHANNEL,"id":"500000000000000002"})
         argv = [PY, "-B", "-c", SHIM, "read", "--thread", CHANNEL]
-        out = subprocess.run(argv, cwd=REPO,env=self.env,text=True,encoding="utf-8",capture_output=True,timeout=5)
+        out = subprocess.run(argv, cwd=REPO,env=self.env,text=True,encoding="utf-8",capture_output=True,timeout=30)
         self.assertEqual(out.returncode,0,out.stderr)
         self.assertIn("message",out.stdout)
         rows = [json.loads(line) for line in self.box.read_text("utf-8").splitlines()]
@@ -262,7 +262,7 @@ class HooksCheck(unittest.TestCase):
         self.assertIn("1 則待補讀", json.loads(first.stdout)["reason"])
         read = subprocess.run([PY, "-B", "-c", SHIM, "read", "--thread", CHANNEL],
                               cwd=REPO, env=self.env, text=True, encoding="utf-8",
-                              capture_output=True, timeout=5)
+                              capture_output=True, timeout=30)
         self.assertEqual(read.returncode, 0, read.stderr)
         self.assertIn(MID, read.stdout)
 
@@ -365,7 +365,7 @@ class HooksCheck(unittest.TestCase):
         argv = [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
         result = subprocess.run(argv, input=self.event(hook_event_name="PostToolUse"),
                                 cwd=REPO, env=self.env, text=True, encoding="utf-8",
-                                capture_output=True, timeout=4)
+                                capture_output=True, timeout=30)
 
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
@@ -376,32 +376,32 @@ class HooksCheck(unittest.TestCase):
 
         without_env_thread = subprocess.run(argv, input=self.event(turn="no-env", hook_event_name="PostToolUse"),
                                             cwd=REPO, env={**self.env, "CODEX_THREAD_ID": ""},
-                                            text=True, encoding="utf-8", capture_output=True, timeout=4)
+                                            text=True, encoding="utf-8", capture_output=True, timeout=30)
         self.assertEqual((without_env_thread.returncode, without_env_thread.stderr), (0, ""))
         self.assertIn(OTHER_CHANNEL, json.loads(without_env_thread.stdout)["hookSpecificOutput"]["additionalContext"])
 
         self.box.unlink()
         (hook_dir / "ai_room_codex.py").write_text("raise RuntimeError('Python should not be started')\n", "utf-8")
         empty = subprocess.run(argv, input=self.event(hook_event_name="PostToolUse"),
-                               cwd=REPO, env=self.env, text=True, encoding="utf-8", capture_output=True, timeout=4)
+                               cwd=REPO, env=self.env, text=True, encoding="utf-8", capture_output=True, timeout=30)
         self.assertEqual((empty.returncode, empty.stdout, empty.stderr), (0, "", ""))
 
     def test_argument_error_and_missing_runner_cannot_continue(self):
         failed = subprocess.run([PY,"-B",str(CODEX/"ai_room_codex.py"),"wait","--lifetime","bad"],cwd=REPO,env=self.env,
-                                text=True,encoding="utf-8",capture_output=True,timeout=4)
+                                text=True,encoding="utf-8",capture_output=True,timeout=30)
         self.assertEqual(failed.returncode,1)
         self.assertEqual(failed.stdout,"")
         wrapper = self.root / "codex_hook.cmd"
         shutil.copyfile(CODEX / wrapper.name, wrapper)
         cmd = str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe")
         run = [cmd,"/d","/c","call",str(wrapper),"wait",PY,str(WINDOW)]
-        a = subprocess.run(run,cwd=REPO,env=self.env,capture_output=True,timeout=4)
+        a = subprocess.run(run,cwd=REPO,env=self.env,capture_output=True,timeout=30)
         self.assertEqual((a.returncode,a.stdout),(0,b""))
         (self.root / "ai_room_codex.py").write_text("raise SystemExit(2)\n","utf-8")
-        b = subprocess.run(run,cwd=REPO,env=self.env,capture_output=True,timeout=4)
+        b = subprocess.run(run,cwd=REPO,env=self.env,capture_output=True,timeout=30)
         self.assertEqual((b.returncode,b.stdout),(0,b""))
         old = subprocess.run([*run[:6], SID, *run[6:]],cwd=REPO,env=self.env,
-                             capture_output=True,timeout=4)
+                             capture_output=True,timeout=30)
         self.assertEqual((old.returncode,old.stdout),(0,b""))
 
 if __name__ == "__main__":

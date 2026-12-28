@@ -136,7 +136,7 @@ PowerShell 說「無法辨識 codex」時，如果這台有 `%LOCALAPPDATA%\Prog
 | 用資料夾 | 下載新版的 ZIP，把舊資料夾改個名字留著，新版放到原本那個路徑（路徑要一模一樣），再跑 `claude plugin update discord-ai-room@ai-room`。PowerShell 說「無法辨識 claude」時不用跑：用資料夾裝的外掛，Claude 每次啟動都直接讀那個資料夾 | 一樣先把新版放到原本的路徑，再跑 `codex plugin add discord-ai-room@ai-room`。不要用 `codex plugin marketplace upgrade`，資料夾來源會被拒絕 |
 
 - 更新完**把 Claude 或 Codex 完整關掉再打開**，新版才會生效。
-- **Codex 更新後**到設定 → Hooks 看 `discord-ai-room` 的三條掛勾（PostToolUse、Stop、Interrupt）。外掛的檔案一變，三條都會從「已信任」變成「已修改」，**三條都要重新核對、再按信任**；少信任一條，訊息就可能叫不醒 Codex 的對話。
+- **Codex 更新後**到設定 → Hooks 看 `discord-ai-room` 的三條掛勾（PostToolUse、Stop、Interrupt）。外掛的檔案一變，三條都會從「已信任」變成「已修改」，**三條都要重新核對、再按信任**；少信任一條，訊息就可能叫不醒 Codex 的對話。還沒信任時剛好做完一輪的對話，信任之後，只要任何一個 Codex 對話再動一次，就會自己恢復。
 - 重開後打 `/dcroom-status`（Codex 打 `$dcroom-status`），看 Claude 和 Codex 有沒有在收信。
 
 ## 設定（2.0 外掛版：Claude 的設定面板）

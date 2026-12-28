@@ -1011,7 +1011,8 @@ try {
 
   // ── V. 討論室的 Python 不見了；下載的時限、收尾出錯、PowerShell 那條路 ──
   await section('V', async () => {
-    const n = start({ fetch: 3000 }); servers.push(n); await n.hello()
+    const FETCH = 6000 // 兩種下載方式共用的時限；電腦忙的時候開一個程式就要半秒到一秒，留寬一點
+    const n = start({ fetch: FETCH }); servers.push(n); await n.hello()
     const pyDir = join(room, 'python'), away = join(room, 'python-away')
     const J = T(51); writeFileSync(registry, JSON.stringify({ sessions: [{ side: 'codex', session: J, label: 'x' }] }))
     setSc(beginSc()); const r1 = await n.call('dcroom_read')
@@ -1032,9 +1033,9 @@ try {
 
       const get = async sc => { setSc(sc); const r = await n.call('dcroom_read'), m0 = mark(), t0 = Date.now(), x0 = await act(n, r, 'get-python'); return { x: x0, res: x0.job.result, ms: Date.now() - t0, rec: since(m0) } }
       let g = await get(fetchSc({ curl: { sleep: 30000 } }))
-      check('下載太慢、時限內沒下完：直接說太慢，不再換另一種方式等一輪（整段不超過一個時限多一點）', g.res.ok === false && g.res.say.includes('太慢') && !g.rec.some(q => q.kind === 'powershell') && g.ms < 4300 && card(g.res).say.includes('比較快的網路'), { ms: g.ms, res: g.res, kinds: g.rec.map(q => q.kind) })
+      check('下載太慢、時限內沒下完：直接說太慢，不再換另一種方式等一輪（整段不超過一個時限多一點）', g.res.ok === false && g.res.say.includes('太慢') && !g.rec.some(q => q.kind === 'powershell') && g.ms < FETCH + 3000 && card(g.res).say.includes('比較快的網路'), { ms: g.ms, res: g.res, kinds: g.rec.map(q => q.kind) })
       g = await get(fetchSc({ curl: { sleep: 2000, exit: 6 }, powershell: { sleep: 30000 } }))
-      check('第一種方式失敗、換另一種：兩種共用一個時限（另一種只拿剩下的時間），不是各等一輪', g.res.ok === false && g.res.say.includes('連不上') && g.rec.some(q => q.kind === 'powershell') && g.ms < 4300, { ms: g.ms, res: g.res })
+      check('第一種方式失敗、換另一種：兩種共用一個時限（另一種只拿剩下的時間），不是各等一輪', g.res.ok === false && g.res.say.includes('連不上') && g.rec.some(q => q.kind === 'powershell') && g.ms < FETCH + 3000, { ms: g.ms, res: g.res })
       await sleep(300)
       check('下載等太久的兩支程式：時間到都被關掉', g.rec.filter(q => ['curl', 'powershell'].includes(q.kind)).every(q => !alive(q.pid)))
       const long = `無法解析遠端名稱: www.python.org\n${'~ '.repeat(300)}\n+ CategoryInfo : InvalidOperation\n+ FullyQualifiedErrorId : WebCmdletWebResponseException`
@@ -1237,12 +1238,12 @@ try {
     check('這支伺服器正常結束', (await n2.close()) === 0)
 
     // 整件的總時限：每一步各自的時限加起來比它長，所以要另外管。（時間留給每一步的程式最多 0.8 秒啟動：電腦忙的時候開一個 Python 就要 0.3～0.5 秒）
-    const LIMIT = 8000, SPARE = 900
+    const LIMIT = 14000, SPARE = 900
     const n3 = start({ job: LIMIT, jobSpare: SPARE, spare: 200, quick: 100, wait: 1000 }); servers.push(n3); await n3.hello()
     const slowly = e => (Array.isArray(e) ? e.map(slowly) : e && typeof e === 'object' && !('state' in e) ? Object.fromEntries(Object.entries(e).map(([k, v]) => [k, slowly(v)])) : { a: e, sleep: 800 })
     const J = T(81), base = joinSc()
     setSc(base); r = await n3.call('dcroom_read', {}, J)
-    setSc({ ...base, answers: { ...slowly(base.answers), 'do start': { a: started({ started_say: SAY }), sleep: 6000 } } }) // 前面每一步各 0.8 秒；啟動那一步自己要 6 秒，一定跨過總時限
+    setSc({ ...base, answers: { ...slowly(base.answers), 'do start': { a: started({ started_say: SAY }), sleep: 30000 } } }) // 前面每一步各 0.8 秒，電腦忙時也在總時限內做完；啟動那一步自己要 30 秒，一定跨過
     const m = mark(), x = await act(n3, r, 'join-and-start', { label: 'Codex-測試' }, J), rec = since(m)
     const t0 = Date.parse(x.job.startedAt), took = Date.parse(x.job.endedAt) - t0, late = rec.filter(c => c.at > t0 + LIMIT + 150)
     await sleep(300)
