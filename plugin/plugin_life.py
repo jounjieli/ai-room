@@ -84,7 +84,7 @@ LEGACY_OWN = {"claude": ("ai_room_manager.py",), "codex": ("ai_room_codex.py", "
 LEGACY_NEEDS = [0, 1]  # programs of 1.9.x work with the core they came with and with core API 1
 CONSTANT = re.compile(r'^(CORE_VERSION|CORE_BUILD|CORE_API|DATA_FORMAT)\s*=\s*("?)([0-9.]+)\2', re.M)
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-REMOVAL = 26  # what `uninstall` here does: 2 = also the startup shortcut, the removal note, Discord and
+REMOVAL = 27  # what `uninstall` here does: 2 = also the startup shortcut, the removal note, Discord and
 # the conversations (none written = 1, the first build); 3 = also checks the look confirmed
 # (`--expect`); 4 = every record that decides what is whose read by its shape (THE SHAPES), "cannot
 # read now" stops it; 5 = the nested field table and its checker (misfit), and THE ONE SOURCE: a path
@@ -148,7 +148,8 @@ REMOVAL = 26  # what `uninstall` here does: 2 = also the startup shortcut, the r
 # makes the plugin's own (own_shortcut): without one the old one stays and is reported; 25 = and one
 # of our own counts only while what it starts is there (own_starts), the very one setup's program just
 # passed, with no removal, update, start or move of the helper under way (do shortcut); 26 = and the
-# old one is judged again, the very file listed, right before it is moved. RAISE IT
+# old one is judged again, the very file listed, right before it is moved; 27 = before each try at
+# moving it, as the old hooks' start file is (retry's rule). RAISE IT
 # whenever the removal gains or changes a safety check: tools/build_plugins.py keeps a fingerprint
 # of all the code a removal reaches (from its entry points, REMOVAL_CODE there) next to this number
 # (tools/builds.json) and will not build while that code changed and this did not.
@@ -6735,6 +6736,7 @@ def legacy(side, remove=(), dry_run=False):
     What was listed is taken only if this side was not set up again meanwhile (its settings folder
     and install generation, read again in the install lock, are as they were when it was listed)."""
     scope = legacy_scope(side)  # before the list: a change after this is seen in the lock
+    as_listed = {str(p): file_sha(p) for p in STARTUP.glob("*.lnk")} if remove and not dry_run else {}  # and so here
     ok, why = taken_over(side)
     report = {"side": side, "items": legacy_items(side), "removed": [], "failed": [], "backup": None,
               "kept": [], "set_up": ok, "not_yet": why or None, "unsure": legacy_unsure(side)}
@@ -6751,15 +6753,29 @@ def legacy(side, remove=(), dry_run=False):
     if dry_run:
         report["removed"] = [p for r in remove if r in there for p in there[r].get("paths", [there[r]["where"]])]
         return report
-    as_listed = {p: file_sha(p) for p in there.get("shortcut", {}).get("paths", [])}  # before the wait below
     own, no_own = own_shortcut(side) if "shortcut" in remove and "shortcut" in there else (None, "")
     bin_ = TRASH / time.strftime("%Y%m%d") / f"legacy-{side}-{time.strftime('%H%M%S')}"
 
-    def to_trash(path, name=None):
-        bin_.mkdir(parents=True, exist_ok=True)
-        dest = bin_ / (name or path.name)
-        retry(lambda: shutil.move(str(path), str(dest)))
-        return dest
+    def to_trash(path, name=None, check=None):
+        def move():
+            bin_.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(bin_ / (name or path.name)))
+        retry(move, check=check)
+
+    def still_called():
+        """Why the old hooks' start file may not go: a hook left (unsure, or the owner's own) names it."""
+        callers = sorted({e for e, h in _each_hook(read_json(_hook_file(side), {})) if _calls(h, "codex_hook.cmd")})
+        return f"{_hook_file(side)} 還有掛勾（{'、'.join(callers)}）叫這個檔，先留著" if callers else ""
+
+    def still_needed(p):
+        """Why an old shortcut may not go: nothing else would start this side at sign-in, or the file is
+        no longer the very one listed, or no longer the old way's (the wait may have been long)."""
+        ours = our_shortcut(side)
+        if not own_starts(ours) or ours["lnk"] != own:
+            return "外掛自己的開機捷徑剛才變了，開機還要靠它，先留著"
+        if p not in map(str, legacy_shortcuts(side)[0]) or not as_listed.get(p) or file_sha(p) != as_listed[p]:
+            return "這個捷徑在清的途中變了，或現在讀不到，不確定還是舊裝法的，留著沒動"
+        return ""
 
     with install_lock():
         ok, why = taken_over(side)  # again, under the lock: the other side may have just changed things
@@ -6774,12 +6790,6 @@ def legacy(side, remove=(), dry_run=False):
             if item == "hook_script" and "hooks" in there and there["hooks"]["where"] not in report["removed"]:
                 report["failed"].append(f"{path}：舊掛勾沒拿掉，它們還會叫這個檔，先留著")
                 continue
-            if item == "hook_script":
-                callers = sorted({e for e, h in _each_hook(read_json(_hook_file(side), {}))
-                                  if _calls(h, "codex_hook.cmd")})
-                if callers:  # a hook left (unsure, or the owner's own) still names it
-                    report["failed"].append(f"{path}：{_hook_file(side)} 還有掛勾（{'、'.join(callers)}）叫這個檔，先留著")
-                    continue
             try:
                 if item == "hooks":
                     bin_.mkdir(parents=True, exist_ok=True)
@@ -6791,22 +6801,22 @@ def legacy(side, remove=(), dry_run=False):
                     data["sides"].pop(side, None)
                     write_json(path, data)
                 elif item == "shortcut":
-                    ours = our_shortcut(side)
-                    if no_own or not own_starts(ours) or ours["lnk"] != own:  # nothing else would start this side at sign-in
-                        report["failed"].append(f"{path}：{no_own or '外掛自己的開機捷徑剛才變了'}，開機還要靠它，先留著")
+                    if no_own:
+                        report["failed"].append(f"{path}：{no_own}，開機還要靠它，先留著")
                         continue
-                    still = {str(p) for p in legacy_shortcuts(side)[0]}  # judged again: the wait may have been long
                     for p in there[item]["paths"]:
-                        if p not in still or as_listed[p] is None or file_sha(p) != as_listed[p]:
-                            report["failed"].append(f"{p}：這個捷徑在清的途中變了，或現在讀不到，不確定還是舊裝法的，留著沒動")
-                            continue
-                        to_trash(Path(p))
-                        report["removed"].append(p)
+                        try:
+                            to_trash(Path(p), check=lambda: still_needed(p))
+                            report["removed"].append(p)
+                        except (CheckFailed, OSError) as exc:
+                            report["failed"].append(f"{p}：{exc}")
                     continue
+                elif item == "hook_script":
+                    to_trash(path, check=still_called)
                 else:
                     to_trash(path, "skill-discord-ai-room" if item == "skill" else None)
                 report["removed"].append(str(path))
-            except (OSError, RuntimeError, ValueError) as exc:
+            except (CheckFailed, OSError, RuntimeError, ValueError) as exc:
                 report["failed"].append(f"{path}：{exc}")
     report["backup"] = str(bin_) if bin_.exists() else None
     report["items"] = legacy_items(side)

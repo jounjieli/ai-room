@@ -138,16 +138,27 @@ class LegacyLeft(unittest.TestCase):
         first = old.read_bytes()
         run = ("import sys, json, shutil; sys.path.insert(0, sys.argv[1]); import plugin_life as pl; made = pl.own_shortcut; "
                "plan = json.load(sys.stdin)\n"
+               "move, busy = shutil.move, []\n"
                "def then(side):\n    said = made(side); shutil.copyfile(*plan['copy']); return said\n"
-               "pl.own_shortcut = then; print(json.dumps(pl.legacy('codex', ['shortcut'])))")
+               "def held(*a):\n"  # the first try finds the file held by another program, and what changes changes then
+               "    if busy: return move(*a)\n"
+               "    busy.append(1); plan['copy'] and shutil.copyfile(*plan['copy']); raise PermissionError(13, 'held')\n"
+               "if plan['held']: shutil.move = held\n"
+               "else: pl.own_shortcut = then\n"
+               "print(json.dumps(pl.legacy('codex', ['shortcut'])))")
         for swap, over, why in ((his / "other.lnk", old, "在清的途中變了"), (his / "same.lnk", old, "在清的途中變了"),
                                 (his / "other.lnk", own, "外掛自己的開機捷徑剛才變了")):
-            with self.subTest(swap=swap.name, over=over.name):
-                old.write_bytes(first)
-                rep = self.run_py(root, run, {"copy": [str(swap), str(over)]})
-                self.assertEqual((rep["removed"], rep["backup"], len(rep["failed"])), ([], None, 1), rep)
-                self.assertIn(why, rep["failed"][0])
-                self.assertEqual(old.read_bytes(), swap.read_bytes() if over == old else first)
+            for held in (False, True):
+                with self.subTest(swap=swap.name, over=over.name, held=held):
+                    own.unlink(missing_ok=True)  # the one changed in the case before is the owner's: ours would take "… 2"
+                    old.write_bytes(first)
+                    rep = self.run_py(root, run, {"copy": [str(swap), str(over)], "held": held})
+                    self.assertEqual((rep["removed"], len(rep["failed"])), ([], 1), rep)
+                    self.assertIn(why, rep["failed"][0])
+                    self.assertEqual(old.read_bytes(), swap.read_bytes() if over == old else first)
+        old.write_bytes(first)  # held for a moment and nothing changed: the next try takes it
+        rep = self.run_py(root, run, {"copy": None, "held": True})
+        self.assertEqual((rep["removed"], rep["failed"]), ([str(old)], []), rep)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows shortcuts")
     def test_it_waits_for_a_move_of_the_helper(self):
