@@ -38,6 +38,9 @@ WAKE_LINK = "codex://threads/wake/{}"
 QUEUED_REPLY = re.compile(r"Queued message [0-9a-f-]{36} for thread ")
 TASK_EVENT = re.compile(rb'"type":"(task_started|task_complete|turn_aborted)"')
 SETTLE_SECONDS = 120
+# The same while the app's queue cannot be read: a lock on it passes, so "not known" is not taken for
+# "not there" at once; nor for ever, or a queue this program cannot read at all would lose the notice.
+BLIND_SECONDS = 600
 LOST_AFTER, LOST_EVERY = 15, 30  # THE LOST MARK: seconds since the turn ended; between looks at one log
 LOOKED = {}  # conversation -> when its last turn was last looked up (time.monotonic)
 HELD = {}  # conversation -> why it was not woken in the last round (said in the log once)
@@ -1071,7 +1074,8 @@ def wake_idle(log=None):
                     note = accepted(note, attempt.get("told"))
                     ACCEPTED[sid] = note["told"]
                     say(f"{sid[:8]}: the notice whose result was unknown is in the app's queue")
-                elif thread_busy(sid) or time.time() - float(attempt.get("at") or 0) < SETTLE_SECONDS:
+                elif thread_busy(sid) or time.time() - float(attempt.get("at") or 0) < (
+                        BLIND_SECONDS if waiting is None else SETTLE_SECONDS):
                     return  # it may be on its way; a turn that starts ends through the Stop hook
                 else:
                     note = without(note, "queuing")
@@ -1125,6 +1129,10 @@ def wake_idle(log=None):
                         say(f"could not look for a codex.exe that runs: {type(again).__name__}")
                     if exe is None or exe == failed:
                         raise  # the rest of this round reads what check_app wrote down
+                    if not go_on(sid, turn, mark):  # looking for it took its time
+                        if mark.exists():
+                            save_state(mark, without(note, "queuing"))
+                        return
                     say(f"{sid[:8]}: {failed} did not start; trying {exe} once")
                     queue_notice(exe, sid, text)  # it never started: nothing was queued the first time
             except QueueUnknown as exc:

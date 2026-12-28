@@ -334,6 +334,24 @@ class UnknownAndLost(Lost):
         self.assertEqual((len(self.queued), self.linked), (2, [SID]))
         self.assertIsNone(self.attempt())
 
+    def test_a_queue_that_cannot_be_read_for_a_moment_is_not_an_empty_one(self):
+        self.times_out()
+        self.later()
+        db = sqlite3.connect(APP / "queue_1.sqlite", isolation_level=None)
+        db.execute("pragma locking_mode = exclusive")
+        db.execute("begin exclusive")
+        connect = sqlite3.connect
+        sqlite3.connect = lambda *a, **k: connect(*a, **{**k, "timeout": 0.05})
+        try:
+            self.assertIsNone(bridge.app_queue_has(SID, "0", 0))
+            self.round()
+        finally:
+            sqlite3.connect = connect
+            db.close()
+        self.assertEqual((len(self.queued), self.linked), (1, []))  # not known: looked at again later
+        self.round()
+        self.assertEqual((len(self.queued), self.linked), (1, [SID]))  # it was there all along
+
     def test_mail_that_was_read_leaves_nothing_to_settle(self):
         """The next message makes a notice of the very same words, and is told at once."""
         self.times_out(reads=True, arrives=False)
@@ -419,6 +437,23 @@ class NotAnyMore(Lost):
             bridge.wake_lock = lock
             self.round()
             self.assertEqual((self.queued, self.linked), ([], []))
+        self.each(check)
+
+    def test_while_another_copy_of_codex_is_looked_for(self):
+        def check(name, happens):
+            def gone(exe, sid, text):
+                self.queued.append(exe)
+                raise bridge.QueueRefused("codex queue did not start: OSError: gone")
+
+            def look(log=None, force=False):
+                if force:  # the first copy did not start
+                    happens()
+                return "another codex.exe" if force else "codex.exe"
+            bridge.queue_notice, bridge.check_app = gone, look
+            self.round()
+            self.assertEqual((len(self.queued), self.linked), (1, []))
+            self.assertEqual(self.idle() is None, name == "stopped")
+            self.assertNotIn("queuing", self.idle() or {})
         self.each(check)
 
     def test_while_the_notice_is_being_queued(self):
