@@ -84,7 +84,7 @@ LEGACY_OWN = {"claude": ("ai_room_manager.py",), "codex": ("ai_room_codex.py", "
 LEGACY_NEEDS = [0, 1]  # programs of 1.9.x work with the core they came with and with core API 1
 CONSTANT = re.compile(r'^(CORE_VERSION|CORE_BUILD|CORE_API|DATA_FORMAT)\s*=\s*("?)([0-9.]+)\2', re.M)
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-REMOVAL = 25  # what `uninstall` here does: 2 = also the startup shortcut, the removal note, Discord and
+REMOVAL = 26  # what `uninstall` here does: 2 = also the startup shortcut, the removal note, Discord and
 # the conversations (none written = 1, the first build); 3 = also checks the look confirmed
 # (`--expect`); 4 = every record that decides what is whose read by its shape (THE SHAPES), "cannot
 # read now" stops it; 5 = the nested field table and its checker (misfit), and THE ONE SOURCE: a path
@@ -147,7 +147,8 @@ REMOVAL = 25  # what `uninstall` here does: 2 = also the startup shortcut, the r
 # stays and is reported for the owner; 24 = clearing the old way's sign-in shortcut (legacy) first
 # makes the plugin's own (own_shortcut): without one the old one stays and is reported; 25 = and one
 # of our own counts only while what it starts is there (own_starts), the very one setup's program just
-# passed, with no removal, update, start or move of the helper under way (do shortcut). RAISE IT
+# passed, with no removal, update, start or move of the helper under way (do shortcut); 26 = and the
+# old one is judged again, the very file listed, right before it is moved. RAISE IT
 # whenever the removal gains or changes a safety check: tools/build_plugins.py keeps a fingerprint
 # of all the code a removal reaches (from its entry points, REMOVAL_CODE there) next to this number
 # (tools/builds.json) and will not build while that code changed and this did not.
@@ -6750,6 +6751,7 @@ def legacy(side, remove=(), dry_run=False):
     if dry_run:
         report["removed"] = [p for r in remove if r in there for p in there[r].get("paths", [there[r]["where"]])]
         return report
+    as_listed = {p: file_sha(p) for p in there.get("shortcut", {}).get("paths", [])}  # before the wait below
     own, no_own = own_shortcut(side) if "shortcut" in remove and "shortcut" in there else (None, "")
     bin_ = TRASH / time.strftime("%Y%m%d") / f"legacy-{side}-{time.strftime('%H%M%S')}"
 
@@ -6793,7 +6795,11 @@ def legacy(side, remove=(), dry_run=False):
                     if no_own or not own_starts(ours) or ours["lnk"] != own:  # nothing else would start this side at sign-in
                         report["failed"].append(f"{path}：{no_own or '外掛自己的開機捷徑剛才變了'}，開機還要靠它，先留著")
                         continue
+                    still = {str(p) for p in legacy_shortcuts(side)[0]}  # judged again: the wait may have been long
                     for p in there[item]["paths"]:
+                        if p not in still or as_listed[p] is None or file_sha(p) != as_listed[p]:
+                            report["failed"].append(f"{p}：這個捷徑在清的途中變了，或現在讀不到，不確定還是舊裝法的，留著沒動")
+                            continue
                         to_trash(Path(p))
                         report["removed"].append(p)
                     continue

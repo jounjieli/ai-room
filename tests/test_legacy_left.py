@@ -127,6 +127,29 @@ class LegacyLeft(unittest.TestCase):
         self.assertTrue(Path(target).is_file() and "py-before" not in target, target)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows shortcuts")
+    def test_a_shortcut_changed_while_ours_is_made_stays_where_it_is(self):
+        """After the list, before the old one is moved: the owner points the old file at something of
+        their own, or the plugin's own one is changed. Either way nothing is moved, and it is said."""
+        root = self.handed_over()
+        old, own = self.startup / "AI Room Codex Collector.lnk", self.startup / "AI Room Codex (plugin).lnk"
+        his = self.tmp / "his"
+        make_links(his, {"other.lnk": (PYW, "--version"),
+                         "same.lnk": (PYW, f'-B "{self.room.as_posix()}/ai_room_codex.py" serve --quiet')})
+        first = old.read_bytes()
+        run = ("import sys, json, shutil; sys.path.insert(0, sys.argv[1]); import plugin_life as pl; made = pl.own_shortcut; "
+               "plan = json.load(sys.stdin)\n"
+               "def then(side):\n    said = made(side); shutil.copyfile(*plan['copy']); return said\n"
+               "pl.own_shortcut = then; print(json.dumps(pl.legacy('codex', ['shortcut'])))")
+        for swap, over, why in ((his / "other.lnk", old, "在清的途中變了"), (his / "same.lnk", old, "在清的途中變了"),
+                                (his / "other.lnk", own, "外掛自己的開機捷徑剛才變了")):
+            with self.subTest(swap=swap.name, over=over.name):
+                old.write_bytes(first)
+                rep = self.run_py(root, run, {"copy": [str(swap), str(over)]})
+                self.assertEqual((rep["removed"], rep["backup"], len(rep["failed"])), ([], None, 1), rep)
+                self.assertIn(why, rep["failed"][0])
+                self.assertEqual(old.read_bytes(), swap.read_bytes() if over == old else first)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows shortcuts")
     def test_it_waits_for_a_move_of_the_helper(self):
         """A move changes which program the Claude side starts at sign-in, in its own lock."""
         import msvcrt
