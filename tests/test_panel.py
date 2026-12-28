@@ -195,6 +195,24 @@ class Panel(unittest.TestCase):
         hooks = {g["pattern"]: g["hasCatch"] for c in out["contents"] for g in c["gatingHooks"]}
         self.assertEqual(hooks, {"command.run": True, "prompt.submit": True, "tool.call": True})
 
+    def test_the_guard_for_helpers_knows_the_guides_commands_and_every_action(self):
+        """Codex's review of build 121: the guard knew the guide's Bash way and not its PowerShell way."""
+        guide = (REPO / "claude" / "skill" / "discord-ai-room" / "SKILL.md").read_text("utf-8")
+        test = (REPO / "tests" / "mod" / "panel.test.tsx").read_text("utf-8")
+        for lang, name in (("bash", "BASH_WAY"), ("powershell", "POWERSHELL_WAY")):
+            shown = re.search(rf"```{lang}\n(.*?)<動作> …\n```", guide, re.S).group(1)
+            tried = re.search(rf"const {name} = String\.raw`(.*?)`", test, re.S).group(1)
+            self.assertEqual(tried, shown, f"the mod test tries another {lang} command than the guide shows")
+        code = (PANEL / "register.tsx").read_text("utf-8")
+        known = set()
+        for name in ("HELPER_MAY", "HELPER_MAY_NOT"):
+            known |= set(re.findall(r"'([a-z-]+)'", re.search(rf"const {name} = new Set\(\[(.*?)\]\)", code, re.S).group(1)))
+        core = (REPO / "core" / "ai_room.py").read_text("utf-8")
+        main = core[core.index("\ndef main("):]
+        actions = set(re.findall(r'sub\.add_parser\("([a-z-]+)"', main))
+        actions |= set(re.findall(r'"([a-z-]+)"', re.search(r"for name in \((.*?)\):\n\s+p = sub\.add_parser\(name\)", main, re.S).group(1)))
+        self.assertEqual(known | {"read"}, actions, "an action the guard does not know is let through")
+
     @unittest.skipUnless(CLAUDE, "the claude command is not installed")
     def test_the_mod_tests_pass_on_a_copy_of_the_plugin(self):
         with tempfile.TemporaryDirectory(prefix="airoom-panel-") as tmp:

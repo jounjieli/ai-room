@@ -272,10 +272,57 @@ test('a helper does not read or speak for the main conversation in the room', as
   })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   const ROOM = 'python ~/.ai-room/ai_room.py'
+  // THE GUIDE'S TWO WAYS (test_panel.py holds them to claude/skill/discord-ai-room/SKILL.md)
+  const BASH_WAY = String.raw`py=$(head -n 1 ~/.ai-room/python.txt | tr -d '\r' | tr '\\' '/'); case "$py" in python/*) py=~/.ai-room/$py;; esac
+"$py" ~/.ai-room/ai_room.py `
+  const POWERSHELL_WAY = String.raw`$room = Join-Path $env:USERPROFILE '.ai-room'
+$noted = Get-Content -LiteralPath (Join-Path $room 'python.txt') -TotalCount 1
+$py = if ($noted -like 'python\*') { Join-Path $room $noted } else { $noted }
+& $py (Join-Path $room 'ai_room.py') `
+  const asks = async (tool: string, command: string) => {
+    const before = ran.length
+    const got: any = await $.tool.call({ tool, command, agentId: 'a1' } as any)
+    expect(ran.length - before).toBe(got.deny ? 0 : 1)
+    return got.deny ? (/--peek 再跑/.test(got.deny) ? 'read' : /看不出/.test(got.deny) ? 'unclear' : 'act') : 'ran'
+  }
+  for (const [tool, way] of [['Bash', BASH_WAY], ['PowerShell', POWERSHELL_WAY]] as const) {
+    for (const [rest, want] of [
+      ['send "好" --to JJ', 'act'], ['join-room --label Claude-x', 'act'], ['leave-room', 'act'], ['react --message 1', 'act'],
+      ['read --thread 1 --limit 5', 'read'], ['read --thread 1 --peek', 'ran'], ['read --thread 1 --peek 2>&1 | head -5', 'ran'],
+      ['list', 'ran'], ['who', 'ran'], ['threads', 'ran'], ['download --thread 1 --message 2', 'ran'],
+      ['read --help', 'ran'], ['send -h', 'ran'], ['--help', 'ran'],
+    ] as const) expect([tool, rest, await asks(tool, way + rest)]).toEqual([tool, rest, want])
+  }
+  const more: [string, string, string][] = [
+    ['Bash', `python "C:\\Users\\u\\.ai-room\\ai_room.py" read --thread 1`, 'read'],
+    ['Bash', `cd ~/.ai-room && python ./ai_room.py read --thread 1`, 'read'],
+    ['Bash', `S=~/.ai-room/ai_room.py; timeout 60 python "$S" read --thread 1`, 'read'],
+    ['Bash', `R="${ROOM}"; $R send hi`, 'act'],
+    ['Bash', `out="$(${ROOM} read --thread 1 --limit "5")"; echo "$out"`, 'read'],
+    ['Bash', `bash -c "${ROOM} read --thread 1"`, 'read'],
+    ['Bash', `for t in 1 2; do ${ROOM} read --thread $t; done`, 'read'],
+    ['Bash', `${ROOM} read --thread 1 # --peek`, 'read'],
+    ['Bash', `ai() { ${ROOM} "$@"; }; ai read`, 'unclear'],
+    ['PowerShell', `$s = Join-Path $room 'ai_room.py' # .ai-room\n& $py $s read --thread 1`, 'read'],
+    ['PowerShell', `$out = (& ${ROOM} read --thread 1); $out`, 'read'],
+    ['PowerShell', `if ($true) { ${ROOM} send @'\n他說 "好"，it's --peek\n'@ --to JJ }`, 'act'],
+    // these only name one
+    ['Bash', `grep -rn "${ROOM} send" docs`, 'ran'],
+    ['Bash', `git commit -m 'say ${ROOM} read --thread 1'`, 'ran'],
+    ['Bash', `cat > note.md <<'EOF'\nit's ${ROOM} send x\nEOF\nls`, 'ran'],
+    ['Bash', `# ${ROOM} send x\nls ~/.ai-room`, 'ran'],
+    ['Bash', `grep "$pat" ~/.ai-room/ai_room.py core/ai_room.py`, 'ran'],
+    ['PowerShell', `Select-String -Path a.md -Pattern "${ROOM} send"`, 'ran'],
+    ['PowerShell', `Set-Content x.md @"\n${ROOM} send "x"\n"@`, 'ran'],
+    ['PowerShell', `Get-Content (Join-Path $room 'ai_room.py') -TotalCount 5; ls ~/.ai-room`, 'ran'],
+    // and after such a text, what does run still counts
+    ['Bash', `cat > note.md <<EOF\nit's a note\nEOF\n${ROOM} read --thread 1`, 'read'],
+  ]
+  for (const [tool, command, want] of more) expect([command, await asks(tool, command)]).toEqual([command, want])
+  ran.length = 0
   const speaks = [
     `${ROOM} send "好" --to JJ --thread 1`,
     `cd /tmp && PYTHONIOENCODING=utf-8 "/c/Program Files/Python/python.exe" -I -B "C:/Users/a b/.ai-room/ai_room.py" leave-room`,
-    `& "$py" -B 'C:\\Users\\u\\.ai-room\\ai_room.py' join-room --label Claude-x`,
     `${ROOM} list; ${ROOM} react --message 1`,
     `${ROOM} read --thread 1 --peek\n${ROOM} register --label x`,
   ]

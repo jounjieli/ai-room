@@ -60,6 +60,9 @@ class CodexHelper(Lost):
                                ("{broken", False), ("[]", False), ('{"custom": 1}', False)):
             self.threads(source=source)
             self.assertIs(bridge.helper(SID), is_one, source)
+        for kind, is_one in (("subagent", True), ("user", False), (None, False)):  # newer versions say it here
+            self.threads(source="vscode", thread_source=kind)
+            self.assertIs(bridge.helper(SID), is_one, kind)
         self.threads(source=SPAWNED, id="another")
         self.assertFalse(bridge.helper(SID), "not in the list: not known, never refused")
         self.assertFalse(bridge.helper(""))

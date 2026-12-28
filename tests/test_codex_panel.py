@@ -526,6 +526,12 @@ ps.codex_hook_query = raises(TimeoutError())
 assert look() == 'Codex could not be asked: TimeoutError', look()
 ps.codex_hook_query = raises(ValueError('closed'))
 assert look() == 'Codex could not be asked: ValueError: closed', look()
+# Codex started and never answered: that is "too slow" as well, not an empty word of ours.
+popen = ps.subprocess.Popen
+ps.subprocess.Popen = lambda argv, **kw: popen([sys.executable, '-I', '-c', 'import sys; sys.stdin.read()'], **kw)
+ps.codex_hook_query = lambda exe, home_, cwd, timeout: real_query(exe, home_, cwd, 0.5)
+assert look() == 'Codex could not be asked: TimeoutError', look()
+ps.subprocess.Popen = popen
 ps.codex_hook_query = raises(NotADirectoryError(20, 'The directory name is invalid'))
 assert 'NotADirectoryError' in look() and 'The directory name is invalid' in look()
 ps.codex_hook_query = lambda exe, home_, cwd, timeout: {'data': [{'cwd': str(cwd), 'hooks': [], 'errors': ['oops']}]}

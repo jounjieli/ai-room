@@ -84,7 +84,7 @@ LEGACY_OWN = {"claude": ("ai_room_manager.py",), "codex": ("ai_room_codex.py", "
 LEGACY_NEEDS = [0, 1]  # programs of 1.9.x work with the core they came with and with core API 1
 CONSTANT = re.compile(r'^(CORE_VERSION|CORE_BUILD|CORE_API|DATA_FORMAT)\s*=\s*("?)([0-9.]+)\2', re.M)
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-REMOVAL = 24  # what `uninstall` here does: 2 = also the startup shortcut, the removal note, Discord and
+REMOVAL = 25  # what `uninstall` here does: 2 = also the startup shortcut, the removal note, Discord and
 # the conversations (none written = 1, the first build); 3 = also checks the look confirmed
 # (`--expect`); 4 = every record that decides what is whose read by its shape (THE SHAPES), "cannot
 # read now" stops it; 5 = the nested field table and its checker (misfit), and THE ONE SOURCE: a path
@@ -145,7 +145,9 @@ REMOVAL = 24  # what `uninstall` here does: 2 = also the startup shortcut, the r
 # only once Discord shows that message, in the roster thread, by this side's Bot (side_bot), under
 # this computer's and side's header (roster_note_ours); another's, or one that cannot be checked,
 # stays and is reported for the owner; 24 = clearing the old way's sign-in shortcut (legacy) first
-# makes the plugin's own (own_shortcut): without one the old one stays and is reported. RAISE IT
+# makes the plugin's own (own_shortcut): without one the old one stays and is reported; 25 = and one
+# of our own counts only while what it starts is there (own_starts), the very one setup's program just
+# passed, with no removal, update, start or move of the helper under way (do shortcut). RAISE IT
 # whenever the removal gains or changes a safety check: tools/build_plugins.py keeps a fingerprint
 # of all the code a removal reaches (from its entry points, REMOVAL_CODE there) next to this number
 # (tools/builds.json) and will not build while that code changed and this did not.
@@ -6598,7 +6600,7 @@ def legacy_items(side):
     if shortcuts:
         items.append({"id": "shortcut", "where": "、".join(str(p) for p in shortcuts),
                       "paths": [str(p) for p in shortcuts],
-                      "what": "舊的開機捷徑（外掛已經有自己的，這個用不到了）" if our_shortcut(side) else
+                      "what": "舊的開機捷徑（外掛已經有自己的，這個用不到了）" if own_starts(our_shortcut(side)) else
                               "舊的開機捷徑（現在靠它開機啟動；清的時候會先補好外掛自己的，補不上就留著它）"})
     if side == "codex" and (ROOM / "codex_hook.cmd").is_file():
         items.append({"id": "hook_script", "where": str(ROOM / "codex_hook.cmd"),
@@ -6684,20 +6686,24 @@ def without_old_hooks(path, backup, tries=3, held_tries=5):
             time.sleep(0.2)
 
 
+def own_starts(ours):
+    """What a shortcut of setup's own (our_shortcut's answer) starts is there: its Python and program."""
+    return bool(ours) and all(Path(p).is_file() for p in [
+        ours["target"], *(a or b for a, b in re.findall(r'"([^"]+\.py)"|(\S+\.py)', ours["args"]))])
+
+
 def own_shortcut(side):
-    """Setup's own sign-in shortcut of a side is there, made now when it is not: "", or why it is not.
-    A side handed over from the old way whose program was already running never got one: the old way's
-    shortcut is then what starts it at sign-in, and may not go before this. Made by setup's own
-    program (`do shortcut`: its lock, its note), so the install lock must not be held here."""
-    if our_shortcut(side):
-        return ""
-    if held_shortcut(side):
-        return "外掛自己的開機捷徑正被別的程式用著，現在看不出好不好"
+    """(its fingerprint, "") once setup's own sign-in shortcut of a side is there and starts what is
+    installed now, made or made anew for it; (None, why) when it is not. A side handed over from the
+    old way whose program was already running never got one, and one made for a Python that is gone
+    starts nothing: the old way's shortcut is then what starts it at sign-in, and may not go before
+    this. Judged and made by setup's own program (`do shortcut`: its locks, its note), so the install
+    lock must not be held here."""
     root = mine_of(record(), side).get("root")
     places = [HERE / "plugin_setup.py"] + ([Path(root) / "lib" / "plugin_setup.py"] if root else [])
     setup = next((p for p in places if p.is_file()), None)
     if setup is None:
-        return "找不到外掛的設定程式"
+        return None, "找不到外掛的設定程式"
     import subprocess
     try:
         r = subprocess.run([sys.executable, "-I", "-B", str(setup), "do", "shortcut", "--side", side],
@@ -6705,14 +6711,14 @@ def own_shortcut(side):
                            env=dict(os.environ, PYTHONIOENCODING="utf-8"), stdin=subprocess.DEVNULL,
                            creationflags=NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"外掛自己的開機捷徑沒放好（{type(exc).__name__}）"
-    if our_shortcut(side):
-        return ""
+        return None, f"外掛自己的開機捷徑沒放好（{type(exc).__name__}）"
     try:
-        said = json.loads(r.stdout).get("say")
-    except (ValueError, AttributeError):
-        said = None
-    return str(said or f"外掛自己的開機捷徑沒放好（結束碼 {r.returncode}）").rstrip("。")
+        said = json.loads(r.stdout)
+        lnk = said["facts"].get("lnk") if said["state"] == "done" else None
+        why = str(said["say"]).rstrip("。")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        lnk, why = None, ""
+    return (lnk, "") if lnk else (None, why or f"外掛自己的開機捷徑沒放好（結束碼 {r.returncode}）")
 
 
 def legacy_scope(side):
@@ -6744,7 +6750,7 @@ def legacy(side, remove=(), dry_run=False):
     if dry_run:
         report["removed"] = [p for r in remove if r in there for p in there[r].get("paths", [there[r]["where"]])]
         return report
-    no_own = own_shortcut(side) if "shortcut" in remove and "shortcut" in there else ""
+    own, no_own = own_shortcut(side) if "shortcut" in remove and "shortcut" in there else (None, "")
     bin_ = TRASH / time.strftime("%Y%m%d") / f"legacy-{side}-{time.strftime('%H%M%S')}"
 
     def to_trash(path, name=None):
@@ -6783,8 +6789,9 @@ def legacy(side, remove=(), dry_run=False):
                     data["sides"].pop(side, None)
                     write_json(path, data)
                 elif item == "shortcut":
-                    if no_own or not our_shortcut(side):  # nothing else would start this side at sign-in
-                        report["failed"].append(f"{path}：{no_own or '外掛自己的開機捷徑剛才不見了'}，開機還要靠它，先留著")
+                    ours = our_shortcut(side)
+                    if no_own or not own_starts(ours) or ours["lnk"] != own:  # nothing else would start this side at sign-in
+                        report["failed"].append(f"{path}：{no_own or '外掛自己的開機捷徑剛才變了'}，開機還要靠它，先留著")
                         continue
                     for p in there[item]["paths"]:
                         to_trash(Path(p))

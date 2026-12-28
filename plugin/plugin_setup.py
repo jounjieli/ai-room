@@ -7808,7 +7808,10 @@ def codex_hook_query(exe, home, cwd, timeout):
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise TimeoutError
-                message = received.get(timeout=left)
+                try:
+                    message = received.get(timeout=left)
+                except queue.Empty:
+                    raise TimeoutError from None  # started, and never answered: too slow, not broken
                 if message is None:
                     raise ValueError("closed")
                 if message["id"] == fields["id"]:
@@ -8176,20 +8179,32 @@ KEEP_SAY = {
 
 
 def do_shortcut(side):
-    """`do shortcut`: this side's own sign-in shortcut, put in place when there is none, nothing
-    started: for a side handed over from an older install that never ran `do start` under the plugin.
-    Asked by plugin_life.legacy before it takes the old way's shortcut away."""
+    """`do shortcut`: this side's own sign-in shortcut, there and starting what is installed now: put
+    in place when there is none, made anew when it starts something else (a Python that is gone).
+    Nothing is started. For a side handed over from an older install that never ran `do start` under
+    the plugin. Asked by plugin_life.legacy before it takes the old way's shortcut away: `lnk` is the
+    fingerprint of the one that passed. What it starts is read with three locks held, in the order the
+    others take them: the helper's move (claude_signin changes which program this side starts), this
+    side's start, the install. So a move, a start, an update or a removal is over before, or waits."""
     facts = {"side": side}
     if not WINDOWS:
         return answer(None, "stuck", "開機捷徑目前只支援 Windows。", facts)
-    if not pl.mine_of(pl.record(), side):
-        return answer(None, "stuck", "這一邊還沒用外掛裝好。", facts)
-    argv = side_argv(side)[0]
-    if not argv[0]:
-        return answer(None, "stuck", f"要用的{pl.broken_text(pl.noted_python(), pl.noted_usable() or 'failed')}", facts)
     try:
-        with own_lock(f"start-{side}.lock", WINDOW_LOCK_WAIT, "busy"):
+        with own_lock("helper-move.lock", WINDOW_LOCK_WAIT, "busy"), \
+                own_lock(f"start-{side}.lock", WINDOW_LOCK_WAIT, "busy"), pl.install_lock(WINDOW_LOCK_WAIT):
+            if not pl.mine_of(pl.record(), side):
+                return answer(None, "stuck", "這一邊還沒用外掛裝好。", facts)
+            if pl.held_shortcut(side):  # a second one beside it would start this side twice
+                return answer(None, "stuck", "外掛自己的開機捷徑正被別的程式用著，現在看不出好不好。", facts)
+            argv = side_argv(side)[0]
+            if not argv[0]:
+                return answer(None, "stuck", f"要用的{pl.broken_text(pl.noted_python(), pl.noted_usable() or 'failed')}", facts)
+            if not all(Path(a).is_file() for a in argv if str(a).endswith(".py")):
+                return answer(None, "stuck", "收件程式的檔案不在。", facts)
             facts["made"] = write_shortcut(side, argv)
+            facts["lnk"] = (pl.our_shortcut(side) or {}).get("lnk")
+    except TimeoutError:
+        return answer(None, "waiting", "另一個安裝、移除或啟動還在進行，等一下再試。", facts)
     except (OSError, RuntimeError) as exc:
         return answer(None, "stuck", f"開機捷徑沒放好：{write_failed(exc) if isinstance(exc, OSError) else exc}", facts)
     return answer(None, "done", "開機捷徑放好了。", facts)

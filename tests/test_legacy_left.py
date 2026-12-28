@@ -10,6 +10,7 @@ say to the AI (「清掉舊裝法」); and step 1 says exactly that. Offline, is
 import json
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -98,6 +99,76 @@ class LegacyLeft(unittest.TestCase):
         rc, rep = self.legacy("--remove", "all")
         self.assertEqual((rc, self.links()), (1, ["AI Room Codex Collector.lnk"]), rep)
         self.assertTrue(any("開機還要靠它，先留著" in f for f in rep["failed"]), rep["failed"])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows shortcuts")
+    def test_one_of_the_plugins_own_that_starts_a_python_that_is_gone_does_not_count(self):
+        """Its file is as setup made it, and it starts nothing: made anew first, or the old one stays."""
+        root = self.handed_over()
+        gone = self.tmp / "py-before" / "pythonw.exe"
+        aim = ("import sys, json; sys.path.insert(0, sys.argv[1]); import plugin_setup as ps, plugin_life as pl; "
+               "argv = ps.side_argv('codex')[0]; "
+               f"print(json.dumps([ps.write_shortcut('codex', [{str(gone)!r}] + argv[1:]), bool(pl.our_shortcut('codex'))]))")
+        self.assertEqual(self.run_py(root, aim), [True, True], "setup's own, by its fingerprint")
+        said = next(i for i in self.legacy()[1]["items"] if i["id"] == "shortcut")["what"]
+        self.assertIn("現在靠它開機啟動", said)
+
+        note = self.room / "python.txt"  # no Python to make it anew for: the old one is all there is
+        noted = note.read_bytes()
+        note.write_text(str(self.tmp / "nowhere" / "python.exe"), "ascii")
+        rc, rep = self.legacy("--remove", "shortcut")
+        self.assertEqual((rc, self.links()), (1, ["AI Room Codex (plugin).lnk", "AI Room Codex Collector.lnk"]), rep)
+        self.assertTrue(any("現在不能用" in f and "先留著" in f for f in rep["failed"]), rep["failed"])
+
+        note.write_bytes(noted)
+        rc, rep = self.legacy("--remove", "shortcut")
+        self.assertEqual((rc, rep["failed"], self.links()), (0, [], ["AI Room Codex (plugin).lnk"]))
+        target = self.run_py(root, "import sys, json; sys.path.insert(0, sys.argv[1]); import plugin_life as pl; "
+                                   "print(json.dumps(pl.our_shortcut('codex')['target']))")
+        self.assertTrue(Path(target).is_file() and "py-before" not in target, target)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows shortcuts")
+    def test_it_waits_for_a_move_of_the_helper(self):
+        """A move changes which program the Claude side starts at sign-in, in its own lock."""
+        import msvcrt
+        root = self.handed_over()
+        with open(self.room / "state" / "helper-move.lock", "a+") as lock:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            run = subprocess.Popen([d.PY, "-I", "-B", str(root / "lib" / "plugin_setup.py"), "do", "shortcut", "--side", "codex"],
+                                   stdout=subprocess.PIPE, text=True, encoding="utf-8", env=self.env)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run.wait(5)
+            self.assertEqual(self.links(), ["AI Room Codex Collector.lnk"])
+        out = json.loads(run.communicate(timeout=60)[0])
+        self.assertEqual((out["state"], self.links()), ("done", ["AI Room Codex (plugin).lnk", "AI Room Codex Collector.lnk"]), out)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows shortcuts")
+    def test_a_removal_that_ends_first_leaves_no_shortcut_behind(self):
+        """`do shortcut` begins while a removal has the install lock; that ends with this side gone."""
+        import msvcrt
+        root = self.handed_over()
+
+        def held(name):
+            with open(self.room / "state" / name, "a+") as f:
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    return True
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                return False
+        with open(self.room / "state" / "install.lock", "a+") as lock:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            run = subprocess.Popen([d.PY, "-I", "-B", str(root / "lib" / "plugin_setup.py"), "do", "shortcut", "--side", "codex"],
+                                   stdout=subprocess.PIPE, text=True, encoding="utf-8", env=self.env)
+            until = time.time() + 60
+            while run.poll() is None and not held("start-codex.lock") and time.time() < until:
+                time.sleep(0.05)
+            record = json.loads((self.room / "plugins.json").read_text("utf-8"))
+            record["sides"].pop("codex")
+            (self.room / "plugins.json").write_text(json.dumps(record), "utf-8")
+        out = json.loads(run.communicate(timeout=60)[0])
+        self.assertEqual((out["state"], self.links()), ("stuck", ["AI Room Codex Collector.lnk"]), out)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows shortcuts")
     def test_with_the_plugins_own_there_the_list_says_the_old_one_is_not_needed(self):

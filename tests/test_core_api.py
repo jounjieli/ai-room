@@ -38,8 +38,8 @@ API = {
         "api", "check_channel", "codex_app_candidates", "cmd_join_room", "cmd_leave_room", "cmd_read", "cmd_roster", "cmd_serve",
         "cmd_sync", "cmd_threads", "cmd_wait", "cmd_who", "collector_log", "config", "find", "idle_path",
         "inbox_gate", "inbox_path", "load", "loaded_core", "lookup", "message_files", "plugin_check", "poke", "poll_once", "read_event",
-        "read_json", "read_token_file", "receiver_alive", "resolve_channel", "serve", "settle_kept", "side_removed",
-        "summary", "sync_roles", "take_inbox", "token_for", "try_lock", "unjoined_lines", "write_json",
+        "read_json", "read_token_file", "receiver_alive", "registry_now", "resolve_channel", "serve", "settle_kept", "side_removed",
+        "summary", "sync_roles", "take_inbox", "token_for", "try_lock", "unjoined_lines", "waiter_alive", "write_json",
     },
 }
 USERS = ("codex/ai_room_codex.py", "manager/ai_room_manager.py")  # both import the core as `room`

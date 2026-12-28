@@ -59,6 +59,7 @@ const PROMPT_GUARD_FAILED = '金鑰檢查出錯，這段文字先沒有送出；
 const TOOL_DENY = '這個工具要碰 Discord 機器人的金鑰檔，設定面板擋下了。金鑰只給收件程式用：不要讀、印或搜尋它。'
 const HELPER_ACT = '子代理不能替主對話在討論室做這件事：它用的是主對話的名牌。把結果交回主對話，由主對話在 Discord 發。'
 const HELPER_READ = '子代理讀討論室，要在 read 後面加上 --peek 再跑一次：只看，不算主對話讀過。沒加的話，主對話會漏掉這些訊息。'
+const HELPER_UNCLEAR = '看不出這個指令要在討論室做什麼，先不讓它跑。子代理只能看：把動作直接寫在指令裡，例如 list、who、threads，或 read --thread <編號> --peek。'
 const TOOL_GUARD_FAILED = '金鑰檔的檢查出錯，這次先不讓這個工具跑。'
 const JOIN_FAILED = '沒能在這個對話送出「加入 Discord」。你也可以自己在這個對話打「加入 Discord」，再按「重新檢查」。'
 const LINK_IS_TOKEN = '這看起來像機器人的金鑰，不是連結，面板沒有用它。金鑰只貼進金鑰視窗；' +
@@ -126,21 +127,155 @@ export function namesTokenFile(text: string, files: readonly string[]): boolean 
   })
 }
 
-// A helper's step (the App names its agentId) runs with the main conversation's id. So what a helper
-// reads counts as read by the main conversation, which then never sees it, and what it sends, joins or
-// leaves is signed with the main conversation's tag. A helper may look (--peek) and look things up; the
-// rest is the main conversation's. The words are namedIn's: lower case, forward slashes.
-const HELPER_MAY = new Set(['list', 'who', 'threads', 'download'])
-const ROOM_CALL = /(?:^|[\s"'=;&|(/])(?:python[\w.]*|pyw?|\$\{?\w+\}?)["']?\s+(?:-\w+\s+)*(?:"[^"\n]*ai_room\.py"|'[^'\n]*ai_room\.py'|[^\s"']*ai_room\.py)\s+([a-z-]+)([^\n;&|]*)/g
+// WHAT A HELPER MAY DO. A helper's step (the App names its agentId) runs with the main conversation's
+// id: what it reads counts as read by the main conversation, which then never sees it, and what it
+// sends, joins or leaves is signed with the main conversation's tag. So a helper may look (--peek) and
+// look things up; the rest is the main conversation's. The command is taken apart as the shell would,
+// so both ways the guide shows count and a text that only names one (a search, a file written) does not.
+// It keeps a helper from slipping, it is no lock: a program started some other way is not seen.
+const HELPER_MAY = new Set(['list', 'who', 'threads', 'download']) // and `read --peek`
+const HELPER_MAY_NOT = new Set(['send', 'react', 'register', 'join', 'join-room', 'part', 'leave', 'leave-room',
+  'new-thread', 'sync', 'roles', 'wait', 'serve', 'check'])
+const PYTHON = /^(?:(?:.*\/)?(?:python[\w.]*|pyw?(?:\.exe)?)|\$\{?\w*py\w*\}?)$/ // a program, or a variable named for one
+const SHELL = /^(?:.*\/)?(?:(?:ba|z|da)?sh|cmd|eval|(powershell|pwsh|iex|invoke-expression))(?:\.exe)?$/
 
-export function helperDenied(command: string): string | null {
-  if (!command.includes('.ai-room')) return null // a copy elsewhere (a test's): not the room of this computer
-  for (const [, action = '', rest = ''] of command.matchAll(ROOM_CALL)) {
-    if (action.startsWith('-') || HELPER_MAY.has(action)) continue
-    if (action !== 'read') return HELPER_ACT
-    if (!/\s--peek(?=\s|$)/.test(rest)) return HELPER_READ
+// The words of each statement, their quotes taken off; what $(…), (…) and {…} run are statements too.
+function statements(text: string, ps: boolean): string[][] {
+  const out: string[][] = []
+  const escape = ps ? '`' : '\\'
+  let words: string[] = []
+  let word: string | null = null
+  let heredoc = ''
+  const put = (s: string) => { word = (word ?? '') + s }
+  const endWord = () => {
+    if (word !== null) words.push(word)
+    word = null
+  }
+  const endStatement = () => {
+    endWord()
+    if (words.length) out.push(words)
+    words = []
+  }
+  const group = (at: number): [string, number] => { // what is in the bracket at `at`, and where that ends
+    let depth = 0
+    let quote = ''
+    for (let i = at; i < text.length; i++) {
+      const c = text[i] ?? ''
+      if (c === escape && quote !== "'") i++
+      else if (quote) quote = c === quote ? '' : quote
+      else if (c === '"' || c === "'") quote = c
+      else if (c === '(') depth++
+      else if (c === ')' && --depth === 0) return [text.slice(at + 1, i), i]
+    }
+    return [text.slice(at + 1), text.length]
+  }
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i] ?? ''
+    const next = text[i + 1] ?? ''
+    if (c === escape) {
+      if (next === '\r' || next === '\n') i += next === '\r' && text[i + 2] === '\n' ? 2 : 1 // goes on on the next line
+      else if (!ps && /[\w.]/.test(next)) put('/') // a Windows path written bare
+      else {
+        put(next)
+        i++
+      }
+    } else if (ps && word === '@' && (c === '"' || c === "'")) { // a here-string
+      const stop = text.indexOf(`\n${c}@`, i)
+      word = text.slice(i + 1, stop < 0 ? text.length : stop)
+      i = stop < 0 ? text.length : stop + 2
+    } else if (c === '"' || c === "'") {
+      put('')
+      for (i++; i < text.length && (text[i] !== c || (ps && text[i + 1] === c)); i++) {
+        if (c === '"' && text[i] === '$' && text[i + 1] === '(') {
+          const [inside, stop] = group(i + 1)
+          out.push(...statements(inside, ps))
+          put('$()')
+          i = stop
+          continue
+        }
+        if (ps ? text[i] === c || (c === '"' && text[i] === escape) : c === '"' && text[i] === escape && '"$`\\\n'.includes(text[i + 1] ?? ' ')) i++
+        put(text[i] ?? '')
+      }
+    } else if (c === '(' || (c === '$' && next === '(')) {
+      const [inside, stop] = group(c === '(' ? i : i + 1)
+      out.push(...statements(inside, ps))
+      if (ps) put(inside) // (Join-Path $room 'ai_room.py') is a word as well
+      else if (c === '$') put('$()')
+      else endStatement()
+      i = stop
+    } else if (c === '$' && next === '{') {
+      const stop = text.indexOf('}', i)
+      put(text.slice(i, stop < 0 ? text.length : stop + 1))
+      i = stop < 0 ? text.length : stop
+    } else if (!ps && c === '<' && next === '<' && text[i + 2] !== '<' && text[i - 1] !== '<') {
+      const mark = /^<<-?[ \t]*(['"]?)([\w.-]+)\1/.exec(text.slice(i, i + 80))
+      endWord()
+      heredoc = mark?.[2] ?? ''
+      i += (mark?.[0].length ?? 2) - 1
+    } else if (c === '\n' && heredoc) { // its text is a file's, unless a shell is what reads it
+      endStatement()
+      const body = text.slice(i + 1).split('\n')
+      const last = body.findIndex(line => line.trim() === heredoc)
+      const lines = last < 0 ? body : body.slice(0, last)
+      if (out[out.length - 1]?.some(w => SHELL.test(w))) out.push(...statements(lines.join('\n'), ps))
+      i += lines.join('\n').length + (lines.length ? 1 : 0) + (last < 0 ? 0 : (body[last] ?? '').length)
+      heredoc = ''
+    } else if (c === '#' && word === null) {
+      const stop = text.indexOf('\n', i)
+      i = (stop < 0 ? text.length : stop) - 1
+    } else if (';|\r\n)'.includes(c) || (c === '&' && text[i - 1] !== '>' && next !== '>') || (ps && (c === '{' || c === '}'))) endStatement()
+    else if (/\s/.test(c)) endWord()
+    else put(c)
+  }
+  endStatement()
+  return out
+}
+
+// A word that is this computer's room program: not one of the same name in another folder (a test's copy).
+function isRoomProgram(word: string): boolean {
+  const path = word.replace(/['"()\s]+$/, '').replace(/^\.\//, '')
+  if (!/(?:^|[\s/'"])ai_room\.py$/.test(path)) return false
+  return !path.includes('/') || /\$|join-path|(?:^|\/)\.ai-room\/(?:\.\/)?ai_room\.py$/.test(path)
+}
+
+function deniedIn(text: string, ps: boolean): string | null {
+  const all = statements(text, ps).map(words => words.map(plain))
+  const held = new Map<string, string[]>() // variables that hold the program's path, or python and the path
+  for (const words of all) {
+    const sets = words.map(w => /^\$?(\w+)=([^]+)$/.exec(w)).map(m => [m?.[1], m?.[2]])
+    if (words[1] === '=') sets.push([/^\$(\w+)$/.exec(words[0] ?? '')?.[1], words.slice(2).join(' ')])
+    for (const [name, value] of sets) {
+      if (!name || !value?.includes('ai_room.py')) continue
+      const parts = value.split(/\s+/)
+      held.set(name, PYTHON.test(parts[0] ?? '') ? parts : [value])
+    }
+  }
+  for (const written of all) {
+    const words = written.flatMap(w => held.get(/^\$\{?(\w+)\}?$/.exec(w)?.[1] ?? '') ?? [w])
+    const shell = words.findIndex(w => SHELL.test(w))
+    for (const w of shell < 0 ? [] : words.slice(shell + 1)) { // bash -c "…"
+      const why = /\s/.test(w) && w.includes('ai_room.py') ? deniedIn(w, !!SHELL.exec(words[shell] ?? '')?.[1]) : null
+      if (why) return why
+    }
+    for (const [k, w] of words.entries()) {
+      if (!isRoomProgram(w)) continue
+      let by = k - 1 // what runs it: the word before it and before Python's own options
+      while (by >= 0 && ((words[by] ?? '').startsWith('-') || /^-[xw]$/.test(words[by - 1] ?? ''))) by--
+      const runs = by < 0 || PYTHON.test(words[by] ?? '')
+      if (!runs && !(words[by] ?? '').startsWith('$')) continue // grep … ai_room.py
+      const [action = '', ...rest] = words.slice(k + 1)
+      const options = rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest
+      if (options.includes('--help') || options.includes('-h')) continue
+      if (HELPER_MAY_NOT.has(action)) return HELPER_ACT
+      if (action === 'read' && !options.includes('--peek')) return HELPER_READ
+      if (runs && action.startsWith('$')) return HELPER_UNCLEAR
+    }
   }
   return null
+}
+
+export function helperDenied(command: string, powershell: boolean): string | null {
+  return /\.ai-room/i.test(command) ? deniedIn(command, powershell) : null
 }
 
 // The session's first status, which names the token files; a guard waits for it a little.
@@ -2394,7 +2529,7 @@ export const register: Register = on => {
   on('tool.call', async ($, e, next) => {
     if (!GUARDED_TOOLS.has(String(e.tool))) return next(e)
     const named = namedIn(e as unknown as Record<string, unknown>)
-    const helper = e.agentId && (e.tool === 'Bash' || e.tool === 'PowerShell') ? helperDenied(named) : null
+    const helper = e.agentId && (e.tool === 'Bash' || e.tool === 'PowerShell') ? helperDenied(String(e.command ?? ''), e.tool === 'PowerShell') : null
     if (helper) return { deny: helper }
     return namesTokenFile(named, await knownTokenFiles($)) ? { deny: TOOL_DENY } : next(e)
   }).catch(($, e, next) => (next.called ? next(e) : { deny: TOOL_GUARD_FAILED }))

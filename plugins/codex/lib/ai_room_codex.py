@@ -692,11 +692,16 @@ def session_log(sid):
 
 def helper(sid):
     """Whether Codex's own thread list says this is a helper another conversation started (a
-    subagent). False as well when the list does not say: an ordinary conversation is never refused."""
-    row = db_row("state", "select source from threads where id = ?", sid) if sid else None
+    subagent): in `source` ({"subagent": …}), or in `thread_source`, a column newer versions have.
+    False as well when the list does not say: an ordinary conversation is never refused."""
+    row = db_row("state", "select * from threads where id = ?", sid) if sid else None
+    if not row:
+        return False
+    if row.get("thread_source") == "subagent":
+        return True
     try:
-        source = json.loads(row["source"]) if row else None
-    except (ValueError, TypeError):
+        source = json.loads(row["source"])
+    except (ValueError, TypeError, KeyError):
         return False  # a plain word ("vscode", "exec"): a conversation of its own
     return isinstance(source, dict) and "subagent" in source
 
