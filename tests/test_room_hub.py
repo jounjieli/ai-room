@@ -26,7 +26,7 @@ class Hub(unittest.TestCase):
         mod = importlib.util.spec_from_file_location("private_hub", ROOT / "tools/room_hub.py")
         h = self.h = importlib.util.module_from_spec(mod)
         with patch.dict(os.environ, AI_ROOM_HOME=str(self.room)), patch.dict(sys.modules), patch.object(sys, "path", sys.path[:]):
-            for name in ("ai_room", "room_control", "plugin_life"):
+            for name in ("ai_room", "room_control", "plugin_life", "plugin_setup"):
                 sys.modules.pop(name, None)
             mod.loader.exec_module(h)
         self.assertEqual(self.room, h.ctl.life.ROOM)
@@ -155,6 +155,78 @@ for argv in json.load(sys.stdin):
             with patch.object(h.ctl.life,"app_presence",return_value="disabled"), self.assertRaises(h.Problem):
                 h.handle(self.req("progress"))
         call.assert_not_called()
+
+    def test_empty_install_and_stale_cache_are_not_version_errors(self):
+        h = self.h
+        for side in ("codex", "claude"):
+            for presence, root in [("absent", None), ("absent", ROOT / "plugins" / side), ("unknown", None)]:
+                with self.subTest(side=side, presence=presence, root=root), \
+                        patch.object(h.ctl, "installed", return_value=root), \
+                        patch.object(h.ctl, "home", return_value=self.room / side), \
+                        patch.object(h.ctl.life, "app_presence", return_value=presence), patch.object(h, "call") as execute:
+                    for op in ("progress", "compare"):
+                        out = h.handle(self.req(op, side=side))
+                        self.assertEqual(out["state"], "todo")
+                        self.assertIn("安裝或更新", out["message"])
+                        self.assertIn(h.APP[side], out["message"])
+                        self.assertNotIn("版本", out["message"])
+                        self.assertFalse(out.get("can_activate"))
+                    with self.assertRaises(h.Problem):
+                        h.handle(self.req("begin", side=side, confirmed=True))
+                    execute.assert_not_called()
+
+    def test_compare_distinguishes_disabled_mismatch_and_unfinished(self):
+        h = self.h
+        for state, match, text in [("disabled", True, "已停用"), ("installed", False, "內容與安裝包不同"),
+                                   ("unknown", True, "未能確認"), ("installed", True, "一致")]:
+            with self.subTest(state=state, match=match), patch.object(h.ctl.life, "app_presence", return_value=state), \
+                    patch.object(h.ctl, "same_package", return_value=match):
+                out = h.handle(self.req("compare"))
+                self.assertIn(text, out["message"])
+                self.assertFalse(out["can_activate"])
+
+    def test_first_step_shows_next_action_and_preserves_blocked_message(self):
+        h = self.h
+        data = dict(state="todo", facts=dict(side="codex", finished=False, step=1, flow="first"),
+                    say="DC 平台還沒設定好：做到第 1 步。")
+        out = h.display(data, self.req("progress"))
+        self.assertIn("檢查環境", out["message"])
+        self.assertIn("開始設定", out["message"])
+        data.update(say="請先處理原有設定")
+        self.assertEqual(h.display(data, self.req("progress"))["message"],data["say"])
+        data.update(state="blocked")
+        self.assertEqual(h.display(data, self.req("progress"))["message"],data["say"])
+
+    def test_manual_portal_step_is_visible_after_guild_and_on_resume(self):
+        for op, state, step in [("guild","done",2), ("check2","done",2), ("progress","todo",4)]:
+            f = dict(side="claude", finished=False, flow="first", step=step)
+            out = self.h.display(dict(say="下一步", state=state, facts=f), self.req(op,side="claude"))
+            self.assertIn("第 3 步", str(out["rows"]))
+        out = self.h.display(dict(say="請先處理",state="stuck",facts=f), self.req("progress",side="claude"))
+        self.assertNotIn("第 3 步", str(out["rows"]))
+
+    def test_token_window_distinguishes_pending_from_saved_and_keeps_errors(self):
+        for op, side in (("check4","codex"), ("token","claude")):
+            req = self.req(op, side=side)
+            facts = dict(side=side, window_open=True, token_saved=False)
+            data = dict(say="原有提示", facts=facts, state="waiting")
+            self.assertIn("尚未存入", self.h.display(data,req)["message"])
+            with patch.object(self.h.ctl.wizard, "load_result", return_value={"pairing":True}):
+                msg = self.h.display(data,req)["message"]
+                self.assertIn("背景配對",msg)
+                self.assertNotIn("按「確定」",msg)
+            facts.update(token_saved=True)
+            msg = self.h.display(data,req)["message"]
+            self.assertIn(self.h.APP[side],msg)
+            self.assertIn("核對金鑰",msg)
+            facts.update(problems=["timeout"])
+            self.assertEqual(self.h.display(data,req)["message"],data["say"])
+            facts.update(problems=[],window_open=False)
+            self.assertEqual(self.h.display(data,req)["message"],data["say"])
+            facts.update(window_open=True,window_python="python.exe")
+            self.assertEqual(self.h.display(data,req)["message"],data["say"])
+            data.update(state="stuck",say="已逾時，按「打開金鑰視窗」。")
+            self.assertEqual(self.h.display(data,req)["message"],"已逾時，按「開啟金鑰專用視窗」。")
 
     def test_private_python_only_after_successful_digest(self):
         h=self.h

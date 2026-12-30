@@ -27,7 +27,7 @@ function Update-Room($data) {
     (Find-Control Device).Text="$env:COMPUTERNAME   /   安裝包 $($data.package)   /   $(Get-Date -Format 'HH:mm:ss') 更新"
     foreach($key in 'Codex','Claude'){
         $r=$data.$key
-        $app=if($r.installed){"$($r.version) · 建置 $($r.build)"}elseif($r.presence -eq 'disabled'){'已停用'}elseif($r.version){'待確認安裝狀態'}else{'未偵測到安裝'}
+        $app=if($r.installed){"$($r.version) · 建置 $($r.build)"}elseif($r.presence -eq 'disabled'){'已停用'}elseif($r.presence -eq 'absent'){'未安裝'}elseif($r.version){'待確認安裝狀態'}else{'未偵測到安裝'}
         $live=Find-Control ($key+'Live')
         $live.Text=if($r.registry_warning){'名冊異常，暫停收件'}elseif($r.manual){'已手動暫停'}elseif($r.paused){ "$($r.paused) 個對話暫停" }elseif($r.failed){'部分收件異常'}elseif($r.receiving){'收件中'}elseif($r.active){'待確認輪詢'}else{'未收件'}
         $live.Foreground=if($live.Text -eq '收件中'){'#06755F'}else{'#986023'}
@@ -35,21 +35,25 @@ function Update-Room($data) {
         (Find-Control ($key+'Version')).Text="$app   /   $count"
         (Find-Control ($key+'Stats')).Text=if($r.active){"收件建置 $($r.active)    上次輪詢 $($r.last)"}else{'尚未確認收件程式運行'}
         $action=Find-Control ($key+'Install')
-        $action.Content=if($r.installed){'核對並更新'}else{'安裝插件'}
-        (Find-Control ($key+'Start')).IsEnabled=$r.installed -and $data.ready
+        $action.Content=if($r.installed){'核對並更新'}else{'安裝外掛'}
+        (Find-Control ($key+'Start')).IsEnabled=$r.installed -and $r.can_activate
         $setup=if($key -eq 'Codex'){'$dcroom-setup'}else{'/dcroom-setup'}
         $help=Find-Control ($key+'Help')
         $help.Foreground=if($r.registry_warning){'#A33924'}else{'#506479'}
         $help.Text=if($r.registry_warning){
             $r.registry_warning + $(if($r.manual){' 手動暫停仍有效。'}else{''})
-        }elseif($r.installed -and $r.active -and !$r.effective){"更新或啟用新版後再確認模式。"}else{"對話設定入口   $setup"}
+        }elseif($r.presence -eq 'disabled'){"請先在 $key 啟用外掛，再按「重新整理」。"}
+        elseif(!$r.installed){'首次使用請按「查看設定」，從第 1 步安裝外掛。'}
+        elseif(!$r.matches){'請按「管理版本」比對外掛與安裝包。'}
+        elseif(!$r.can_activate){'請按「查看設定」確認進度，依提示繼續。'}
+        elseif($r.active -and !$r.effective){"更新或啟用新版後再確認模式。"}else{"對話設定入口   $setup"}
     }
     (Find-Control Settings).IsEnabled=$data.ready
     (Find-Control Saved).Text=if(!$data.ready){'尚未設定討論室'}elseif($data.mode -eq 'notify'){'已儲存 · 只提醒'}else{'已儲存 · 自動暫停'}
     (Find-Control ModeInfo).Text=(Find-Control Saved).Text+'　　　30 分鐘 '+$data.thresholds[0]+' 則　／　24 小時 '+$data.thresholds[1]+'、'+$data.thresholds[2]+' 則'
     Set-Values $data.mode $data.thresholds
     if($data.message){Set-Notice $data.message}
-    elseif(!$data.ready){Set-Notice '請安裝插件，再到對話完成首次設定。'}
+    elseif(!$data.ready){Set-Notice '先選一個平台按「查看設定」，依右欄提示繼續。'}
     else{Set-Notice '只管理這台電腦。原本的對話設定面板仍可使用。'}
 }
 function Find-PythonRuntime {
@@ -82,10 +86,22 @@ $timer.Add_Tick({
         $answer=$script:outputTask.GetAwaiter().GetResult() | ConvertFrom-Json
         if(!$answer){throw '沒有收到狀態。請確認 Python 版本及設定檔。'}
         if($script:pendingHub){Show-HubResult $answer}
-        elseif(!$answer.ok){Set-Notice $answer.message $true}
-        else{Update-Room $answer}
+        elseif(!$answer.ok){
+            if($script:operation -in 'install','activate'){
+                Reset-Results '外掛管理' $answer.message
+                (Find-Control Summary).Foreground='#9B3922'
+            }
+            Set-Notice $answer.message $true
+        }
+        else{
+            Update-Room $answer
+            if($script:operation -in 'install','activate'){
+                Reset-Results '外掛管理' $answer.message
+            }
+        }
     }catch{
         if($script:pendingHub){Reset-Results '未取得結果' '請先重新檢查目前狀態。'}
+        elseif($script:operation -in 'install','activate'){Reset-Results '未取得結果' '請重新整理，核對安裝狀態。'}
         Set-Notice $_.Exception.Message $true
     }
     finally {
@@ -101,6 +117,7 @@ function Invoke-RoomAction([string]$command,$request=$null){
     if($script:job -or $ui.job){return}
     $script:pendingHub=[bool]$request
     $script:hubOp=$request.op
+    $script:operation=$command.Split(' ')[0]
     try{
         $info=[Diagnostics.ProcessStartInfo]::new()
         $info.FileName=Find-PythonRuntime
@@ -126,6 +143,7 @@ function Invoke-RoomAction([string]$command,$request=$null){
         if($script:job){$script:job.Dispose();$script:job=$null}
         $script:reloadWake=$false
         if($request){Reset-Results '未取得結果' '請先重新檢查目前狀態。'}
+        elseif($script:operation -in 'install','activate'){Reset-Results '未能啟動' $_.Exception.Message}
         Set-Working $false; Set-Notice $_.Exception.Message $true
     }
 }
@@ -134,7 +152,7 @@ function Confirm-Operation([string]$verb,[string]$client) {
     $q=if($verb -eq 'install'){"為 $client 安裝或更新 Discord AI 討論室？將透過應用程式的市集執行，更新後可能要重新審查掛勾。"}
        else{"要同步 $client 的已安裝版本並啟用收件嗎？共用核心也會同步，這一邊的收件可能短暫中斷。"}
     if([Windows.MessageBox]::Show($window,$q,'Discord AI 討論室','OKCancel','Question','Cancel') -eq 'OK'){
-        Reset-Results '外掛管理' '執行後請按「比對外掛與安裝包」或讀取進度，以最新結果為準。'
+        Reset-Results '外掛管理' '處理中，請稍候…'
         Invoke-RoomAction "$verb --side $client"
     }
 }
@@ -213,6 +231,9 @@ function Show-HubResult($answer){
     $summary.Text=$answer.message
     if(!$answer.ok -or $answer.state -in 'stuck','blocked'){$summary.Foreground='#9B3922'}
     elseif($answer.state -eq 'done'){$summary.Foreground='#076E62'}
+    if($script:hubOp -eq 'compare'){
+        (Find-Control ($script:appName+'Start')).IsEnabled=$answer.ok -and [bool]$answer.can_activate
+    }
     if(!$answer.ok){Set-Notice $answer.message $true;return}
     if($script:hubOp -eq 'progress'){(Find-Control WithManager).IsChecked=[bool]$answer.managerDefault}
     if($null -ne $answer.finished){

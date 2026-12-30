@@ -8,7 +8,7 @@ $dir=(Resolve-Path -LiteralPath $OutputDir).Path
 function Invoke-RoomAction { throw 'Unexpected live request' }
 function Start-RosterReadWrite { }
 function Request-HubAction($req,$caption) { Reset-Results $caption '' }
-$installed=@{installed=$true;version='2.1.3';build=124;active=124;receiving=$true;effective=$true;last='10:15:18'}
+$installed=@{installed=$true;matches=$true;can_activate=$true;version='2.1.3';build=124;active=124;receiving=$true;effective=$true;last='10:15:18'}
 Update-Room @{
     package=124;ready=$true;mode='auto';thresholds=@(40,300,600)
     Codex=($installed+@{sessions=3});Claude=($installed+@{sessions=2})

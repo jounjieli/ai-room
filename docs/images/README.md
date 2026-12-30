@@ -28,9 +28,11 @@ powershell.exe -NoProfile -STA -File docs/images/src/manager.ps1
 
 ## 首次安裝與 Discord
 
-[安裝前的 Codex](first-empty.png) 與[安裝後的 Claude](first-installed.png) 是 Windows 在獨立空白使用者設定目錄下，從建置 124 的 WPF 畫面直接輸出。電腦名稱使用 DEMO。先開啟尚未安裝的平台，再以管理中心的安裝流程安裝外掛、重新讀取設定進度。兩張圖均未接入 Discord，請勿用日常使用的名冊或金鑰重製。
+[安裝前的 Codex](first-empty.png) 與[安裝後的 Claude](first-installed.png) 是 Windows 在獨立空白使用者設定目錄下，以本版管理中心搭配建置 124 外掛，從 WPF 畫面直接輸出。電腦名稱使用 DEMO。先開啟尚未安裝的平台，再以管理中心的安裝流程安裝外掛、重新讀取設定進度。兩張圖均未接入 Discord。[金鑰專用視窗](first-keybox.png)只拍攝尚未填入任何內容的第 4 步。請勿用日常使用的名冊或金鑰重製。
 
-[Discord 截圖教學](../discord.md)的截圖與動圖透過原站網址載入，來源為 Discord 說明中心、Discord 開發者支援和 discord.py 文件。各段附原文連結。更新時請用 GitHub 頁面核對圖片、說明和現行按鈕位置，也請檢查 README 和安裝指南中重複引用的圖片。下方的重製工具只處理本庫自製的圖。
+[Discord 截圖教學](../discord.md)裡的 `discord-*.jpg` 是在 Discord 網頁版與開發者後台實際操作時擷取的局部畫面。只保留測試資料。更新時請避開個人帳號、私訊、識別碼、授權網址和權杖，不要擷取顯示金鑰的畫面。
+
+其他附外部連結的截圖與動圖透過原站網址載入，來源為 Discord 說明中心、Discord 開發者支援和 discord.py 文件。各段附原文連結。更新時請用 GitHub 頁面核對圖片、說明和現行按鈕位置，也請檢查 README 和安裝指南中重複引用的圖片。下方的重製工具只處理本庫自製的圖。
 
 ## 說明圖
 

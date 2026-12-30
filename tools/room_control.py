@@ -11,8 +11,10 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "core"))
 sys.path.insert(0, str(ROOT / "plugin"))
 import plugin_life as life
+import plugin_setup as wizard
 
 ID = "discord-ai-room@ai-room"
 DEFAULT = dict(per_30min=40, day_warn=300, day_pause=600)
@@ -103,6 +105,41 @@ def registry_warning(report):
     return "共用名冊中「" + "」、「".join(labels) + "」的登記資料有誤。" + help_text
 
 
+def setup_finished(side):
+    """Use the wizard's per-platform marks, including its pre-wizard migration rule.
+
+    Merely beginning setup writes plugins.json, and the other platform may have
+    created the shared room. Neither fact alone enables a collector update.
+    """
+    try:
+        if not CONFIG.is_file():
+            return False
+        config = read_config()[0]
+        if not config.get("guild") or not config.get("main"):
+            return False
+        record = life.mine_of(life.record(), side)
+        if not record or not life.side_bot(side):
+            return False
+        progress = wizard.progress_now(side)
+        progress = wizard.own_room(progress, progress.get("guild"))
+        return wizard.status_from(side, progress, record) is None
+    except Exception:
+        # A failed read must not suggest resetting the current bot or keys.
+        return False
+
+
+def install_message(side, unchanged=False):
+    platform = "Codex" if side == "codex" else "Claude"
+    checked = "外掛與安裝包一致。" if unchanged else "外掛已安裝並核對。"
+    reload = ("請重開 Codex，到「設定 → 掛勾」核對信任。" if side == "codex"
+              else "請在 Claude Code 輸入 /reload-plugins 並核對掛勾。")
+    if setup_finished(side):
+        next_step = "若要切換收件版本，到「更新與移除」按「啟用新版收件」。"
+    else:
+        next_step = "回「安裝與設定」按「讀取設定進度」，依右欄提示繼續。"
+    return platform + " " + checked + reload + next_step
+
+
 def state(side, sessions):
     p = installed(side)
     b = bundle(p)
@@ -122,7 +159,10 @@ def state(side, sessions):
                 and whole.get("t") == ts and last.get("read")
                 and not any(last.get(key) for key in ("held", "failed", "skipped")))
     warning = registry_warning(last) if current else ""
-    return dict(installed=bool(b and presence == "installed"), presence=presence,
+    enabled = bool(b and presence == "installed")
+    current_package = enabled and same_package(ROOT / "plugins" / side, p)
+    return dict(installed=enabled, presence=presence, matches=current_package,
+                can_activate=current_package and setup_finished(side),
                 version=b.get("version"), build=b.get("build"),
                 sessions=(None if sessions is None or warning else
                           sum(s.get("side") == side for s in sessions if isinstance(s, dict))),
@@ -170,7 +210,7 @@ def install(side):
     if presence == "disabled":
         raise ValueError("外掛已停用，請先在應用程式開啟外掛。")
     if presence == "installed" and same_package(source, existing):
-        return "已安裝的外掛與這份安裝包一致。"
+        return install_message(side, unchanged=True)
     exe, detail = life.app_cli(side, where, (ID,) if before and presence == "installed" else ())
     if not exe and side == "codex" and not before:
         exe = next((path for path in life.codex_desktop()
@@ -186,14 +226,14 @@ def install(side):
         origin = (sources.get("ai-room") or {}).get("source") or {}
         if origin.get("source") in ("github", "git") and not call("marketplace", "update", "ai-room"):
             raise ValueError("Claude 無法更新 ai-room 市集，尚未執行外掛更新。請核對市集連線。")
-        ok = call("update" if before else "install", ID, "--scope", "user")
+        ok = call("update" if before and presence != "absent" else "install", ID, "--scope", "user")
     else:
         ok = call("add", ID)
     if not ok or life.app_presence(side, where) != "installed":
         raise ValueError("應用程式未確認安裝成功。請檢查外掛啟用狀態及 ai-room 市集來源。")
     if not same_package(source, installed(side)):
         raise ValueError("沒有讀回相同版本。請核對 ai-room 市集來源與此安裝包，然後重新整理。")
-    return "已核對安裝檔。請在應用程式重新載入插件，核對掛勾後按「啟用新版收件」。"
+    return install_message(side)
 
 
 def activate(side):
@@ -203,11 +243,12 @@ def activate(side):
         raise ValueError("無法確認外掛已啟用。請先在應用程式檢查外掛。")
     if not same_package(ROOT / "plugins" / side, target):
         raise ValueError("請先安裝與此管理工具相同版本的外掛。")
-    if not CONFIG.is_file() or not configured(read_config()[0]) or not life.read_json(life.ROOM / "plugins.json", {}).get("sides", {}).get(side):
-        raise ValueError("第一次使用，請先在該對話開啟設定面板。")
+    if not setup_finished(side):
+        raise ValueError("尚未確認這一邊已完成設定。請到「安裝與設定」按「讀取設定進度」，依提示繼續。")
     sys.path.insert(0, str(target / "lib"))
     # Import the installed copy, not the standalone manager's source copy.
     sys.modules.pop("plugin_life", None)
+    sys.modules.pop("plugin_setup", None)
     import plugin_setup as setup
     pl = setup.pl
     if not pl.PLUGIN.samefile(target) or not pl.ROOM.samefile(life.ROOM):

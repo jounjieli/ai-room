@@ -20,6 +20,7 @@ class Control(unittest.TestCase):
         m = self.m = importlib.util.module_from_spec(spec)
         with patch.dict(os.environ, {"AI_ROOM_HOME": str(root)}), patch.dict(sys.modules), patch.object(sys, "path", sys.path[:]):
             sys.modules.pop("plugin_life", None)
+            sys.modules.pop("plugin_setup", None)
             spec.loader.exec_module(m)
         self.assertEqual(root, m.CONFIG.parent)
         self.data = dict(main="1", guild="2", sides={}, extra=[1], limits={"other": 99})
@@ -143,6 +144,48 @@ class Control(unittest.TestCase):
                 if not code:
                     expected.append(["plugin", "update", m.ID, "--scope", "user"])
                 self.assertEqual(expected, [call.args[3] for call in cli.call_args_list])
+
+    def test_first_install_and_second_check_show_platform_next_step(self):
+        m = self.m
+        for side, hint in (("codex", "掛勾"), ("claude", "/reload-plugins")):
+            for again in (True, False):
+                present = ["installed"] if again else ["absent", "installed"]
+                with self.subTest(side=side, again=again), patch.object(m, "installed", return_value=self.root), \
+                        patch.object(m, "same_package", return_value=True), \
+                        patch.object(m.life, "app_presence", side_effect=present), \
+                        patch.object(m.life, "app_cli", return_value=("tool","")), \
+                        patch.object(m.life, "_app_run", return_value=(0,"")):
+                    message = m.install(side)
+                    self.assertIn("讀取設定進度", message)
+                    self.assertIn(hint, message)
+                    self.assertNotIn("啟用新版收件", message)
+
+    def test_enable_requires_selected_platform_to_have_finished(self):
+        m = self.m
+        with patch.object(m, "installed", side_effect=lambda s: m.ROOT / "plugins" / s), \
+                patch.object(m.life, "app_presence", return_value="installed"), \
+                patch.object(m.life, "side_bot", return_value="1234"), \
+                patch.object(m.life, "record", return_value={"sides":{s:{"path":"ok"} for s in ("claude","codex")}}), \
+                patch.object(m.wizard, "progress_now", side_effect=lambda s: {"joined":True,"wake_ok":s=="codex"}), \
+                patch.object(m.wizard, "status_from", side_effect=lambda s,p,r: None if p["wake_ok"] else 8):
+            view = m.overview()
+            self.assertTrue(view["ready"])
+            self.assertTrue(view["codex"]["can_activate"])
+            self.assertFalse(view["claude"]["can_activate"])
+            self.assertIn("啟用新版收件", m.install("codex"))
+            self.assertNotIn("啟用新版收件", m.install("claude"))
+            with self.assertRaisesRegex(ValueError,"讀取設定進度"):
+                m.activate("claude")
+            with patch.object(m.wizard, "progress_now", side_effect=OSError()):
+                self.assertFalse(m.setup_finished("codex"))
+            with patch.object(m.wizard, "status_from", side_effect=RuntimeError()):
+                self.assertFalse(m.overview()["codex"]["can_activate"])
+            with patch.object(m.life, "side_bot", return_value=""):
+                self.assertFalse(m.setup_finished("codex"))
+            # Existing Codex connector may own the bot outside either room config.
+            m.CONFIG.write_text(json.dumps(dict(guild="1", main="2")), encoding="utf8")
+            self.assertFalse(m.configured(m.read_config()[0]))
+            self.assertTrue(m.setup_finished("codex"))
 
     def test_failed_cli_is_never_success(self):
         m = self.m

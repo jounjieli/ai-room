@@ -202,6 +202,28 @@ def display(data, req):
         out["managerDefault"]=True
     if req["op"]=="progress":
         out["message"]=out["message"].replace("跟 AI 說「清掉舊裝法」","到「診斷與修復」檢查舊版殘留")
+        if (data.get("state") == "todo" and f.get("step") == 1 and f.get("finished") is False
+                and not f.get("removal_left") and data.get("say") == "DC 平台還沒設定好：做到第 1 步。"):
+            out["message"] = ("已找到外掛。請按「檢查環境」，確認後按「開始設定」。"
+                              if f.get("flow") == "first" else
+                              "可沿用這台電腦的討論室。請按「檢查環境」，再按「開始設定」。")
+        if data.get("state") == "todo" and f.get("step") == 4 and f.get("finished") is False:
+            add(out, "第 3 步", "若還沒有這個平台專用的機器人，先開啟 Discord 開發者頁面建立。已在使用的金鑰請勿重設。")
+    if req["op"] in ("guild", "check2") and data.get("state") == "done":
+        add(out, "下一步", "第 3 步建立這個平台專用的機器人，再到第 4 步用專用視窗輸入金鑰。")
+    if req["op"] in ("token", "check4"):
+        out["message"] = out["message"].replace("「打開金鑰視窗」", "「開啟金鑰專用視窗」")
+    if (req["op"] in ("token", "check4") and data.get("state") == "waiting"
+            and f.get("window_open") is True and not f.get("problems") and not f.get("window_python")):
+        if f.get("token_saved") is False and ctl.wizard.load_result(req["side"]).get("pairing") is True:
+            out["message"] = (f"{APP[req['side']]} 正在背景配對。若 Discord 要求本人驗證，請在瀏覽器完成，"
+                              "看到「複製」後留在該頁，告訴助手可以繼續。不要傳送金鑰或截圖。")
+        elif f.get("token_saved") is False:
+            out["message"] = (f"{APP[req['side']]} 金鑰視窗開著，尚未存入金鑰。"
+                              "請在 Discord 完成驗證，只將機器人的權杖貼到專用視窗，看到星號後按「確定」。")
+        elif f.get("token_saved") is True:
+            out["message"] = (f"已找到 {APP[req['side']]} 的金鑰紀錄。"
+                              "請等專用視窗關閉後按「核對金鑰」，不必再按「重設權杖」。")
     if "finished" in f:
         out.update(finished=f["finished"], step=f.get("step"), flow=f.get("flow"))
         add(out,"設定流程","沿用這台的討論室" if f.get("flow")=="second" else "首次設定")
@@ -354,24 +376,43 @@ def start_target(side):
     return clean(label),hashlib.sha256(json.dumps([side,sid,label]).encode()).hexdigest()
 
 
+def installation_issue(side, root, presence, matches):
+    name = APP[side]
+    if presence == "disabled":
+        return f"{name} 外掛已停用。請先在應用程式啟用，再按「重新整理」。"
+    if presence == "absent" or (not root and presence == "unknown" and not (ctl.home(side) / "plugins").exists()):
+        return f"尚未安裝 {name} 外掛。請在「安裝與設定」第 1 步按「安裝或更新」。"
+    if presence != "installed" or root is None:
+        return f"未能確認 {name} 的安裝狀態。首次使用請按「安裝或更新」，已裝過請先在應用程式核對外掛。"
+    if not matches:
+        return f"{name} 外掛內容與安裝包不同。請到「更新與移除」比對外掛與安裝包。"
+    return ""
+
+
 def handle(req):
     op, side=req["op"], req["side"]
     require(side in APP)
     if op=="wake":return wake(side)
     source=ctl.ROOT/"plugins"/side
     root=ctl.installed(side)
-    matches=ctl.same_package(source,root)
+    presence=ctl.life.app_presence(side,ctl.home(side))
+    matches=presence=="installed" and ctl.same_package(source,root)
+    issue=installation_issue(side,root,presence,matches)
     if op=="compare":
-        out=result("外掛內容與安裝包一致。" if matches else "已安裝內容不同或尚未安裝。","done" if matches else "todo")
+        out=result(issue or "外掛內容與安裝包一致。","todo" if issue else "done")
+        out["can_activate"]=matches and ctl.setup_finished(side)
+        if matches and not out["can_activate"]:
+            add(out, "收件設定", "請到「安裝與設定」讀取設定進度，完成後再切換收件版本。")
         for label,folder in (("管理中心安裝包",source),("App 安裝位置",root)):
             b=ctl.bundle(folder)
             add(out,label,f"{b.get('version')} · 建置 {b.get('build')}　{folder}" if b else "未偵測到")
-        add(out,"應用程式",{"installed":"已啟用","disabled":"已停用","absent":"未安裝"}.get(ctl.life.app_presence(side,ctl.home(side)),"待確認"))
+        add(out,"應用程式",{"installed":"已啟用","disabled":"已停用","absent":"未安裝"}.get(presence,"待確認"))
         return out
     if op=="watchRemoval":root=source
     else:
-        require(matches, "未找到對應版本，請先在「更新與移除」比對外掛和安裝包。")
-        require(ctl.life.app_presence(side,ctl.home(side))=="installed","請先在 App 核對並啟用這一側外掛。")
+        if issue and op == "progress" and (presence == "absent" or (presence == "unknown" and root is None)):
+            return result(issue, "todo")
+        require(not issue, issue)
     if op in ("legacy","legacyApply"):return legacy(root,req)
     if op in ("startPlan","start","check8"):
         label,mark=start_target(side)

@@ -104,9 +104,10 @@
        <TextBox x:Name="GuildId" MaxLength="128" FontSize="13" AutomationProperties.Name="頻道連結或伺服器編號" Margin="0,6,0,6"/>
        <WrapPanel><Button x:Name="Guild" Content="指定伺服器"/><Button x:Name="Check2" Content="核對伺服器"/></WrapPanel>
        <TextBlock Style="{StaticResource section}" Text="3　建立機器人"/>
-       <TextBlock Style="{StaticResource muted}" Text="在 Discord 開發者頁面建立應用程式，於 Bot 開啟 Message Content Intent。兩個外掛各用自己的機器人。"/>
+       <TextBlock Style="{StaticResource muted}" Text="兩個平台各用自己的機器人。先在「安裝」將安裝連結（Install Link）設為「無」（None）並儲存。再到「機器人」關閉公開機器人（Public Bot），開啟 Message Content Intent 並儲存。"/>
        <Button x:Name="Portal" Content="開啟 Discord 開發者頁面 ↗" HorizontalAlignment="Left" Margin="0,6,0,0"/>
        <TextBlock Style="{StaticResource section}" Text="4　輸入機器人金鑰"/>
+       <TextBlock Style="{StaticResource muted}" Text="手動設定時先開啟下方視窗，確認平台。新機器人的「重設權杖」在 Discord 的「機器人」頁。只貼進專用視窗，看到星號後按「確定」。若助手已開啟背景配對，請勿另開視窗。"/>
        <WrapPanel><Button x:Name="Token" Content="開啟金鑰專用視窗"/><Button x:Name="Check4" Content="核對金鑰"/></WrapPanel>
        <TextBlock Style="{StaticResource section}" Text="5　邀請機器人加入伺服器"/>
        <WrapPanel><Button x:Name="Invite" Content="取得邀請連結"/><Button x:Name="Check5" Content="核對邀請"/></WrapPanel>
