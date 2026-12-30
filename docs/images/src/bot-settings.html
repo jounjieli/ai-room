@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>機器人設定核對圖</title>
+<link rel="stylesheet" href="fig.css">
+<style>
+.fig { width:1076px; padding:16px; background:#f4f6f9; }
+.sheet { border:1px solid #d5e0ea; border-radius:15px; overflow:hidden; background:#fff; }
+header,footer,.field,.heading { display:flex; align-items:center; }
+header { background:#162f45; color:white; padding:20px 26px; gap:14px; }
+header b { font-size:25px; }
+header span { color:#cde0eb; font-size:17px; margin-left:auto; }
+main { display:grid; grid-template-columns: 1fr 1.24fr; }
+section { padding:24px 30px; }
+section + section { border-left:1px solid #dce3eb; }
+.heading { gap:12px; font-size:24px; font-weight:bold; color:#162f45; margin-bottom:16px; }
+.num { background:#ffca65; color:#162f45; font-size:18px; height:32px; width:32px; }
+.field { font:600 20px/1.4 "Segoe UI",sans-serif; border-bottom:1px solid #dce3eb; padding:14px 0; }
+.value { margin-left:auto; display:flex; gap:9px; align-items:center; font-size:18px; color:#394e64; }
+.choice { border:1px solid #b3c4d5; padding:3px 13px; border-radius:5px; }
+.toggle { display:flex; border-radius:30px; width:46px; padding:4px; background:#607387; }
+.toggle::after { content:""; width:18px; height:18px; border-radius:50%; background:#fff; }
+.on { color:#08685c; }
+.on .toggle { background:#0b7167; justify-content:flex-end; }
+p { font-size:18px; line-height:1.6; margin:16px 0 0; color:#43596d; }
+footer { padding:17px 28px; background:#e0f4ef; color:#084f47; font-size:19px; gap:14px; }
+</style>
+</head>
+<body>
+<div class="fig">
+  <div class="sheet">
+    <header><b>建立 Discord 機器人</b><span>第 3 步　／　設定值示意</span></header>
+    <main>
+      <section>
+        <div class="heading"><span class="num">1</span>Installation</div>
+        <div class="field">Install Link <span class="value choice">None</span></div>
+        <p>先把安裝連結設為 <b>None</b>，按 <b>Save Changes</b>。再前往 Bot 頁關閉公開邀請。</p>
+      </section>
+      <section>
+        <div class="heading"><span class="num">2</span>Bot</div>
+        <div class="field">Public Bot <span class="value">關閉<i class="toggle"></i></span></div>
+        <div class="field">Message Content Intent <span class="value on">開啟<i class="toggle"></i></span></div>
+        <p>按 <b>Save Changes</b>，讓機器人能讀取訊息內容。</p>
+      </section>
+    </main>
+    <footer><b>下一步</b> 回到管理中心第 4 步，只在「金鑰專用視窗」貼上 Token。</footer>
+  </div>
+</div>
+</body>
+</html>

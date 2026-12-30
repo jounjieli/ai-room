@@ -1,26 +1,47 @@
-# 說明用的圖
+# 教學圖與重製方式
 
-| 圖 | 用在 | 原始檔 |
-|---|---|---|
-| `overview.png` | README 開頭：整體怎麼運作 | `src/overview.html` |
-| `discord-example.png` | README「怎麼用」：Discord 討論串裡的樣子 | `src/discord-example.html` |
-| `install-paths.png` | README「安裝」：有 git 和沒有 git 兩條路 | `src/install-paths.html` |
-| `setup-steps.png` | README「設定」：8 個步驟 | `src/setup-steps.html` |
+[回首頁](../../README.md) · [安裝指南](../setup.md) · [管理中心](../manager.md)
 
-這四張都是畫出來的說明圖和示意圖，不是真的畫面截圖；裡面的名牌、串名、檔名都是虛構的。
+## 管理中心實際介面
 
-## 怎麼改
+[src/manager.ps1](src/manager.ps1) 載入管理中心原有的 WPF 介面與名冊事件處理函式，使用虛構的資料，在記憶體中排版並加上步驟編號。程式不開啟使用者的視窗，不送出 Discord 訊息，也不寫入本機名冊。畫面呈現操作前後的範例，無法用來證明實機已收件。
 
-1. 改 `src/` 裡對應的 `.html`。四張共用的樣式在 `src/fig.css`。
-2. 重新輸出（需要 Google Chrome 和 Python 的 Pillow）：
+從儲存庫根目錄用 Windows PowerShell 執行，會覆寫本目錄中下表的九張 PNG。若要先看成品，可加 `-OutputDir` 指定另一個已存在的資料夾。
 
-   ```powershell
-   python docs/images/src/render.py docs/images/src/overview.html docs/images/overview.png
-   ```
+```powershell
+powershell.exe -NoProfile -STA -File docs/images/src/manager.ps1
+```
 
-   Chrome 不在預設位置時，先把環境變數 `CHROME` 設成它的路徑。
-3. 打開輸出的 PNG 看一遍：有沒有跑版、字有沒有被切掉。
+| 畫面 | 圖檔 |
+|---|---|
+| 總覽 | [manager-home.png](manager-home.png) |
+| 安裝與設定 | [manager-setup.png](manager-setup.png) |
+| 依討論串看全部名牌 | [roster-thread.png](roster-thread.png) |
+| 依名牌看未加入 | [roster-person.png](roster-person.png) |
+| 加入後反查 | [roster-joined.png](roster-joined.png) |
+| 建立討論串 | [roster-create.png](roster-create.png) |
+| 訊息與喚醒 | [manager-wake.png](manager-wake.png) |
+| 診斷與修復 | [manager-check.png](manager-check.png) |
+| 更新與移除 | [manager-update.png](manager-update.png) |
 
-## 加真的畫面截圖時
+重新產圖時，先核對範例版號、操作名稱和實際程式相符。`manager.ps1` 以帶 BOM 的 UTF-8 儲存，讓 Windows PowerShell 能正確讀取中文。版面變更後請逐張檢查標記位置，尤其是捲動區域。請勿以真實工作階段截圖覆蓋示範資料。
 
-公開前逐張確認圖裡沒有：真的帳號名稱和頭像、伺服器名、電腦名、名牌、串名、任何編號、路徑裡的使用者名稱、金鑰。有就塗掉或重拍；塗不乾淨的那張不要放。圖檔的中繼資料（拍攝程式、電腦名）也要清掉。
+## 說明圖
+
+以下五張是 HTML 繪製的示意圖，採用 [fig.css](src/fig.css) 共用樣式。產圖使用 [render.py](src/render.py)、Chrome 和 Python 的 Pillow。Chrome 不在預設位置時，設定 `CHROME` 環境變數。
+
+| 圖檔 | 原始檔 |
+|---|---|
+| [整體運作](overview.png) | [overview.html](src/overview.html) |
+| [Discord 交辦](discord-example.png) | [discord-example.html](src/discord-example.html) |
+| [市集與資料夾安裝](install-paths.png) | [install-paths.html](src/install-paths.html) |
+| [八步設定](setup-steps.png) | [setup-steps.html](src/setup-steps.html) |
+| [機器人選項](bot-settings.png) | [bot-settings.html](src/bot-settings.html) |
+
+只改一張圖時，將下面兩個檔名換成該圖的檔名。
+
+```powershell
+python docs/images/src/render.py docs/images/src/bot-settings.html docs/images/bot-settings.png
+```
+
+發布前請檢查文字可讀、圖文相符、連結有效。勿帶入真實帳號、頭像、伺服器或電腦名稱、專案、名牌、編號、金鑰、使用者路徑及可識別環境的中繼資料。
