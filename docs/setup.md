@@ -1,10 +1,30 @@
 # 從安裝到第一次 Discord 回覆
 
-[回首頁](../README.md) · [管理中心](manager.md) · [第二個平台或電腦](#加入另一個平台或電腦)
+[回首頁](../README.md) · **[Discord 截圖教學](discord.md)** · [管理中心](manager.md) · [第二個平台或電腦](#加入另一個平台或電腦)
 
 先讓一個對話回覆一則測試訊息，再加其他對話。準備好 Windows、Discord 帳號和一個你能管理的私人伺服器。還沒有伺服器，可以在第 2 步建立。Codex 和 Claude Code 選一種就能開始。
 
 ![每台電腦自行查收同一個私人頻道，依名牌把訊息送到各自的原對話。](images/overview.png)
+
+## 安裝前檢查
+
+先選一個平台，依官方指南安裝、登入並確認原對話能收到一般回覆。請準備可使用該平台的帳號或組織授權。Discord 與 AI 平台分開登入。
+
+| 平台 | 安裝與登入 | 在 Windows PowerShell 檢查 |
+|---|---|---|
+| Codex | [Windows 桌面版](https://developers.openai.com/codex/app/windows) 和 [Codex 入門](https://developers.openai.com/codex/quickstart)。想直接打字又能讓 Discord 喚醒原對話，請使用桌面版。 | `codex --version`，再執行 `codex plugin --help` |
+| Claude Code | [Windows 安裝指南](https://code.claude.com/docs/en/setup)。使用終端機的 Claude Code 或桌面版的 Code 分頁。 | `claude --version`，再執行 `claude plugin --help` |
+
+按 Windows 鍵，搜尋 **PowerShell** 並開啟。看到版本號和外掛指令說明後，就能用命令列安裝。如果找不到指令，安裝對應的命令列工具後重開 PowerShell。只有 Claude Code 介面時，可走[對話內安裝](#claude-code)。能顯示版本但沒有 `plugin` 子命令時，先更新該平台。
+
+**想用管理中心**，再檢查 Python。在 PowerShell 分別執行以下兩行。
+
+```powershell
+Get-Command python.exe -All | Select-Object -ExpandProperty Source
+python --version
+```
+
+要有 Python 3.9 以上的可用程式。若第一行只列出 `\WindowsApps\` 的路徑，管理中心會略過這個入口。若找不到 Python、跳到商店或版本太舊，請直接走[先裝外掛](#先裝外掛)，用原設定面板準備專用 Python。
 
 ## 選一種安裝方式
 
@@ -20,11 +40,30 @@
 1. [下載 main 的 ZIP](https://github.com/jounjieli/ai-room/archive/refs/heads/main.zip)，在檔案總管選「解壓縮全部」。若解開後還有同名資料夾，開到直接看見 `manage.cmd`、`README.md`、`plugins` 和 `tools` 的那一層。
 2. 將整個資料夾放在要長期保留的位置，再雙擊 `manage.cmd`。管理中心會呼叫 Codex 或 Claude 的命令列工具，請先安裝你要用的平台。首次安裝可把此資料夾登記為 `ai-room` 市集來源，之後請勿搬移或刪除。
 3. 選 **安裝與設定 → Codex 或 Claude → 安裝或更新**。確認畫面顯示的對象，再執行。已經有同名市集時，先核對來源，避免同時登記兩份。
-4. [重新載入外掛](#載入外掛)，再按「讀取設定進度」。右邊顯示下一步，左邊有操作按鈕。視窗較矮時，左欄可向下捲動。圖中選的是 Claude。
+4. [重新載入外掛](#載入外掛)，回到同一平台按「讀取設定進度」。右邊顯示下一步，左邊有操作按鈕。視窗較矮時，左欄可向下捲動。
+
+**安裝前**　第一次開啟「查看設定」若看到紅字「未找到對應版本」，先看總覽。全新電腦尚未安裝時，按下圖左欄第 1 步的「安裝或更新」。若已裝過，請先到「更新與移除」比對版本。
+
+![空白設定的 Codex 頁，右欄顯示未找到對應版本，左欄第 1 步可安裝外掛](images/first-empty.png)
+
+**安裝後**　建置 124 可能提示「啟用新版收件」。這是給已設定的使用者用的。**第一次請先重新載入外掛，按「讀取設定進度」**。下圖 Claude 顯示「首次設定」和「請繼續第 1 步」，接著按「開始設定」。若遇到「第一次使用，請先在該對話開啟設定面板」，直接[開啟原面板](#載入外掛)，不用重裝。
+
+![安裝後的 Claude 頁，左上角讀取設定進度和開始設定，右側顯示首次設定](images/first-installed.png)
+
+以下是有步驟編號的介面導覽。右上角的指令要貼到**想讓 Discord 喚醒的那個對話**。
 
 ![管理中心的安裝與設定。先選平台，再讀取設定進度，右上角可複製要在原對話送出的指令。](images/manager-setup.png)
 
-如果 Windows 拒絕執行腳本，先確認來源是 [jounjieli/ai-room](https://github.com/jounjieli/ai-room)，並核對 [SHA256SUMS](../SHA256SUMS)。請依電腦的管理原則操作，也可用下方外掛市集安裝方式。只下載 `manage.cmd` 一個檔案無法啟動。
+### Windows 擋下啟動時
+
+- 看不到 `manage.cmd`？在檔案總管開啟「檢視 → 顯示 → 副檔名」。確認已解壓縮**整包**，且同層有 `tools` 和 `plugins`。
+- 若出現「未經數位簽署」，先核對 ZIP 來源是 [jounjieli/ai-room](https://github.com/jounjieli/ai-room)。在解壓縮後含有 `manage.cmd` 的資料夾，點檔案總管的網址列，輸入 `powershell` 再按 Enter。以下指令用來核對啟動腳本。
+
+```powershell
+Get-FileHash .\tools\RoomControl.ps1 -Algorithm SHA256
+```
+
+比對 [GitHub 同版 SHA256SUMS](../SHA256SUMS) 的 `tools/RoomControl.ps1` 那一行。若不同，先停止執行，確認下載版本及來源。這只檢查指定檔案。確認信任整包且電腦管理原則允許時，對原 ZIP 按右鍵 → 內容 → 一般，若有「解除封鎖」選項，勾選並套用，再解壓縮到新資料夾。若受組織政策限制，請交由管理員處理。無須調低整台電腦的執行原則。[Microsoft 執行原則說明](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies)
 
 ## 先裝外掛
 
@@ -41,14 +80,20 @@ codex plugin marketplace add jounjieli/ai-room
 codex plugin add discord-ai-room@ai-room
 ```
 
-沒有 Git 時，先[下載並解壓縮](#管理中心安裝)，改用這兩行。請把範例資料夾換成實際位置。
+沒有 Git 時，先[下載並解壓縮](#管理中心安裝)，改用這兩行。請把範例資料夾換成實際位置，保留雙引號，路徑中有中文或空格也能使用。
 
 ```powershell
 codex plugin marketplace add "C:\ai-room-main"
 codex plugin add discord-ai-room@ai-room
 ```
 
-若 PowerShell 找不到 `codex`，先確認命令列工具已安裝。若本機存在 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`，可把每行開頭的 `codex` 改成 `& "$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin\codex.exe"`。
+**只裝了桌面版，PowerShell 找不到 Codex**，請先確認命令列工具是否已安裝。用下面這行查目前電腦實際可用的程式位置，找不到就回到[安裝前檢查](#安裝前檢查)。
+
+```powershell
+Get-Command codex.exe -All -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+```
+
+若命令列工具安裝在未加入 PATH 的位置，可用已確認的完整路徑。例如，只有在本機確實有此檔案時，才把指令開頭的 `codex` 換成 `& "$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin\codex.exe"`。
 
 ### Claude Code
 
@@ -59,14 +104,14 @@ codex plugin add discord-ai-room@ai-room
 /plugin install discord-ai-room@ai-room
 ```
 
-沒有 Git 時，改用已解壓縮的資料夾。
+沒有 Git 時，改在 **PowerShell** 執行，將雙引號裡的路徑換成實際解壓位置。含空格或中文的路徑也要保留雙引號。
 
-```text
-/plugin marketplace add C:\ai-room-main
-/plugin install discord-ai-room@ai-room
+```powershell
+claude plugin marketplace add "C:\ai-room-main"
+claude plugin install discord-ai-room@ai-room
 ```
 
-也可在 PowerShell 依序執行 `claude plugin marketplace add jounjieli/ai-room` 和 `claude plugin install discord-ai-room@ai-room`。
+若有 Git 且偏好 PowerShell，也可依序執行 `claude plugin marketplace add jounjieli/ai-room` 和 `claude plugin install discord-ai-room@ai-room`。
 
 ## 載入外掛
 
@@ -85,9 +130,16 @@ codex plugin add discord-ai-room@ai-room
 
 ### 1 到 3　準備環境和機器人
 
+[開啟 Discord 截圖教學](discord.md)可逐張對照。**第 2 步在 Discord 選伺服器，第 3 步換到瀏覽器建立機器人。**
+
 1. **檢查環境**。確認外掛已載入。若右欄顯示已有設定，從提示的步驟繼續。需要建立新設定才按「開始設定」。
-2. **指定伺服器**。在 Discord 建立或選取私人伺服器，複製其中一個頻道的連結，填到第 2 步按「指定伺服器」。也可填伺服器編號。這一步不填機器人邀請連結。
-3. **建立機器人**。按「開啟 Discord 開發者頁面」或前往 [Developer Portal](https://discord.com/developers/applications)，用 **New Application** 建立應用程式，完成畫面要求的驗證。依下表設定，每頁儲存變更。
+2. **指定伺服器**。在 Discord 左欄按 ＋ → Create My Own，或選自己的私人伺服器。在文字頻道名稱上按右鍵複製連結，填到第 2 步按「指定伺服器」。找不到選單時改用[伺服器 ID 動圖教學](discord.md#取出伺服器資料)。
+
+![Discord 官方畫面，選最上面的 Create My Own 新增伺服器](https://support.discord.com/hc/article_attachments/23818123718167)
+
+[Discord 官方建服說明](https://support.discord.com/hc/zh-tw/articles/204849977) · [看新伺服器與頻道位置](discord.md#建立伺服器)
+
+3. **建立機器人**。按「開啟 Discord 開發者頁面」或前往 [Developer Portal](https://discord.com/developers/applications)，用 **New Application** 建立應用程式，完成畫面要求的驗證。依下表設定，每頁儲存變更。[看 New Application 和 Bot 的實際位置](discord.md#建立機器人)
 
 ![機器人設定示意。先將 Install Link 設成 None 並儲存，再關閉 Public Bot、開啟 Message Content Intent。](images/bot-settings.png)
 
@@ -99,25 +151,37 @@ codex plugin add discord-ai-room@ai-room
 
 ### 4 到 6　讓機器人進入私人頻道
 
-4. **輸入金鑰**。第一次建立機器人時，在 Bot 頁取得 Token。回到第 4 步按「開啟金鑰專用視窗」，只在該視窗貼上，再按「核對金鑰」。既有機器人已正常收件時不必重設 Token，重設會讓舊金鑰失效。
-5. **邀請機器人**。需要斜線指令和名牌身分組時，先選擇由哪一邊兼任常駐小程式，再取得邀請連結。核對伺服器和權限，在 Discord 完成授權，回來按「核對邀請」。
+| 要完成的事 | 管理中心 | Claude 原設定面板 |
+|---|---|---|
+| [貼金鑰](discord.md#取得金鑰) | 開啟金鑰專用視窗 | 打開金鑰視窗 |
+| [邀請與授權](discord.md#邀請機器人) | 取得邀請連結 → 核對邀請 | 打開邀請連結 → 邀請好了，再檢查 |
+| [建頻道與認人](discord.md#確認本人) | 建立或尋找頻道 → 核對 | 建 #ai-room 頻道 → 是我 |
+| 登記與開始收件 | 複製指令到原對話 → 預覽啟動與驗收 | 登記這個對話 → 啟動收件程式 |
+
+4. **輸入金鑰**。第一次建立機器人時，先按「開啟金鑰專用視窗」，在 Bot 頁取得 Token 後只在該視窗貼上，再按「核對金鑰」。既有機器人已正常收件時不必重設 Token，重設會讓舊金鑰失效。
+5. **邀請機器人**。只測文字收件可先略過斜線指令。若需要斜線指令和名牌身分組，在管理中心先選負責的平台，勾「一併設定斜線指令與名牌身分組」再取得邀請連結。核對伺服器和權限，在 Discord 完成授權，回來按「核對邀請」。Claude 原面板在邀請時也能選擇，第 8 步可能再出現常駐小程式選項。
+
+![Discord 授權後可在伺服器右側成員清單找到機器人，紅框是範例位置](https://support.discord.com/hc/article_attachments/22010331765911)
+
+上圖出自 [Discord 官方應用程式指南](https://support.discord.com/hc/en-us/articles/21334461140375-Using-Apps-on-Discord)。請找自己建立的機器人名稱，授權完成時它可能尚未上線。
+
 6. **核對頻道與身分**。新房間按「建立或尋找頻道」。已有私人頻道時貼頻道連結或編號，按「指定頻道」。看到機器人的確認提示後，用自己的 Discord 帳號在該頻道送出一則只有 `!我` 的訊息。回面板核對帳號，確定是本人再確認。
 
 > [!WARNING]
 > 金鑰只給專用視窗。請別把 Token、設定檔或含有金鑰的畫面傳給助手。若金鑰已外洩，請在 Discord 重設該機器人的 Token，再回第 4 步更新。
 
-### 7 到 8　登記原對話並驗收
+### 登記原對話並驗收
 
 7. **登記**。用右上角「複製」把指令貼到目標對話。Codex 用 `$dcroom-setup`，Claude 用 `/dcroom-setup`。依提示登記並記下名牌。若管理中心說「尚未指定驗收對話」，先在這個對話完成第 7 步。
 8. **啟動並驗收**。可在原面板完成，或在管理中心按「預覽啟動與驗收」，核對名牌再確認。這一步可能啟動收件、設定登入啟動並送出 Discord 測試。若 Codex 面板合併第 7、8 步，照畫面提示在原對話送一句話，等它回完再看測試。
 
-**再試一次**。保持 App 開啟，等這一輪完全結束。到已加入的討論串，將下例換成剛登記的名牌和新的測試代號。
+**再試一次**。Codex 桌面程式保持開啟。Claude Code 請保留原對話的終端機或 Code 分頁，若重開過，先接回該對話。等這一輪完全結束。先在 Discord 的 `#ai-room` 主頻道打 `!名冊`，把下例的名牌換成剛登記的完整名牌，再送到該頻道。
 
 ```text
-@Codex-後端 請在這個討論串回覆「測試 B2」，只回一次。
+@Codex-後端 請在這個頻道只回覆一次「連線成功 A7」。
 ```
 
-確認原對話自動啟動、讀取新訊息，而且原串出現相符的回覆。若測試時還在工作，本次只能證明忙碌時可收件。若要驗證待命喚醒，等它回完後再用新代號測。[查看待命與排錯](manager.md#收到了卻沒有回覆)
+確認原對話自動啟動、讀取新訊息，而且同一頻道出現相符的回覆。通過後再[換代號測試討論串](discord.md#測試討論串)。若測試時還在工作，本次只能證明忙碌時可收件。若要驗證待命喚醒，等它回完後再用新代號測。[查看待命與排錯](manager.md#收到了卻沒有回覆)
 
 ## 登記其他對話
 

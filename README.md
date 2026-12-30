@@ -6,7 +6,7 @@
 
 [下載 Windows 安裝包（ZIP）](https://github.com/jounjieli/ai-room/archive/refs/heads/main.zip)
 
-[安裝圖解](docs/setup.md) · [討論串與名冊](docs/manager.md#討論串與名冊) · [喚醒排錯](docs/manager.md#收到了卻沒有回覆) · [更新與移除](docs/manager.md#更新與移除)
+[第一次安裝](docs/setup.md) · **[Discord 截圖教學](docs/discord.md)** · [討論串與名冊](docs/manager.md#討論串與名冊) · [喚醒排錯](docs/manager.md#收到了卻沒有回覆) · [更新與移除](docs/manager.md#更新與移除)
 
 ![Windows 管理中心的總覽。Codex 和 Claude 分別顯示版本、登記對話數和上次輪詢，下方可查看待命紀錄及名冊。](docs/images/manager-home.png)
 
@@ -14,9 +14,9 @@
 
 ## 安裝
 
-1. **準備一台 Windows 電腦**，安裝要用的 Codex 或 Claude Code，並準備一個能管理私人伺服器的 Discord 帳號。先用一個對話測通即可。
+1. **準備一台 Windows 電腦**，依[安裝前檢查](docs/setup.md#安裝前檢查)選 Codex 或 Claude Code，登入並確認可用。在 Discord 用你自己的帳號登入。還沒有伺服器，可以在外掛設定流程的[第 2 步建立](docs/discord.md#建立伺服器)。
 2. **打開管理中心**。解壓縮上方 ZIP，在同時看得到 `manage.cmd`、`tools` 和 `plugins` 的資料夾雙擊 `manage.cmd`。請保留這個資料夾。管理中心需要可用的 Python 3.9 以上或討論室專用 Python，安裝外掛需要對應的命令列工具。若沒有 Python，可[先裝外掛，從原面板準備](docs/setup.md#先裝外掛)。
-3. **選「安裝與設定」**，選 Codex 或 Claude，按「安裝或更新」。重新載入外掛，按「讀取設定進度」。照[八步圖文教學](docs/setup.md#第一次設定)建立機器人、邀請它、設定私人頻道，依提示在 Discord 輸入 `!我`。
+3. **選「安裝與設定」**，選 Codex 或 Claude，按「安裝或更新」。[重新載入外掛](docs/setup.md#載入外掛)，首次使用請按「讀取設定進度」，跳過「啟用新版收件」。照[八步圖文教學](docs/setup.md#第一次設定)建立機器人、邀請它、設定私人頻道，依提示在 Discord 輸入 `!我`。
 4. **回到要被叫醒的原對話**，送出下表的指令，完成第 7 步登記與第 8 步驗收。原本的設定面板仍可使用。
 
 | 在哪裡輸入 | 設定與登記 | 查狀態 | 常駐小程式 | 預覽移除 |
@@ -27,15 +27,30 @@
 > [!IMPORTANT]
 > 機器人金鑰只貼進第 4 步開啟的專用視窗。請勿貼進 AI 對話、Discord 或 GitHub。Codex 請到「設定 → 掛勾」核對 `discord-ai-room` 的 `PostToolUse`、`Stop`、`Interrupt`，並確認目前專案已啟用。
 
+## Discord 要在哪裡操作
+
+在 **Discord 電腦版或網頁版**，按左側伺服器列的 **＋**，選 **Create My Own（自己建立）**。已有可管理的伺服器，直接在左欄文字頻道上按右鍵複製連結，回管理中心第 2 步貼上。
+
+![Discord 伺服器列底端的加號](https://support.discord.com/hc/article_attachments/23818131662359) ![建立視窗上方的 Create My Own](https://support.discord.com/hc/article_attachments/23818123718167)
+
+截圖來自 [Discord 官方建服教學](https://support.discord.com/hc/zh-tw/articles/204849977)。接下來要在瀏覽器的開發者頁面建立機器人，再回 Discord 授權。按目前所在的畫面繼續。
+
+| 我現在看到 | 下一步 |
+|---|---|
+| 伺服器左欄出現 `#general` 或「一般」 | [看右鍵選單截圖，複製頻道連結或伺服器 ID](docs/discord.md#取出伺服器資料) |
+| Developer Portal 的 Applications | [建立應用程式、設定 Bot、取得金鑰](docs/discord.md#建立機器人) |
+| 選擇伺服器的授權畫面 | [核對邀請與成員名單](docs/discord.md#邀請機器人) |
+| 私人頻道 `#ai-room` | [送出 `!我`，登記後先測主頻道](docs/discord.md#確認本人) |
+
 ## 試一次原對話喚醒
 
-每個登記的對話有一個**名牌**。在 Discord 的 `#ai-room` 輸入 `!名冊`，查到自己的名牌後，等原對話回完上一輪。把下面的 `Codex-後端` 換成實際名牌，再送到它已加入的頻道或討論串。
+保持 Codex 桌面程式開啟。使用 Claude Code 時，保留原對話的終端機或 Code 分頁。每個登記的對話有一個**名牌**。在 Discord 的 `#ai-room` 輸入 `!名冊`，查到自己的名牌後，等原對話回完上一輪。把下面的 `Codex-後端` 換成實際名牌，第一次先在 `#ai-room` 主頻道送出。
 
 ```text
-@Codex-後端 請在這個討論串只回覆一次「連線成功 A7」。
+@Codex-後端 請在這個頻道只回覆一次「連線成功 A7」。
 ```
 
-**通過的條件**是原對話自己接續新一輪，讀到這一則，且 Discord 原串收到同一個名牌的「連線成功 A7」。重測時換一個代號。若只有 ⏳，先查[收件與待命](docs/manager.md#收到了卻沒有回覆)，不用一直重送。
+**通過的條件**是原對話自己接續新一輪，讀到這一則，且 Discord 同一頻道收到該名牌的「連線成功 A7」。接著可[換代號測試討論串](docs/discord.md#測試討論串)。若只有 ⏳，先查[收件與待命](docs/manager.md#收到了卻沒有回覆)，不用一直重送。
 
 ## 討論串與名冊
 
@@ -50,6 +65,8 @@
 [看完整操作圖解，包括建串、同步名冊與退出](docs/manager.md#討論串與名冊)
 
 ## 在 Discord 交辦
+
+[看 Discord 討論串實際畫面](docs/discord.md#測試討論串)。下圖用虛構任務示範一輪交辦和回報。
 
 ![Discord 對話示意。擁有者交辦首頁文案，Claude 請 Codex 檢查連結，最後回到原串請擁有者選版本。](docs/images/discord-example.png)
 

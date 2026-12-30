@@ -26,6 +26,12 @@ powershell.exe -NoProfile -STA -File docs/images/src/manager.ps1
 
 重新產圖時，先核對範例版號、操作名稱和實際程式相符。`manager.ps1` 以帶 BOM 的 UTF-8 儲存，讓 Windows PowerShell 能正確讀取中文。版面變更後請逐張檢查標記位置，尤其是捲動區域。請勿以真實工作階段截圖覆蓋示範資料。
 
+## 首次安裝與 Discord
+
+[安裝前的 Codex](first-empty.png) 與[安裝後的 Claude](first-installed.png) 是 Windows 在獨立空白使用者設定目錄下，從建置 124 的 WPF 畫面直接輸出。電腦名稱使用 DEMO。先開啟尚未安裝的平台，再以管理中心的安裝流程安裝外掛、重新讀取設定進度。兩張圖均未接入 Discord，請勿用日常使用的名冊或金鑰重製。
+
+[Discord 截圖教學](../discord.md)的截圖與動圖透過原站網址載入，來源為 Discord 說明中心、Discord 開發者支援和 discord.py 文件。各段附原文連結。更新時請用 GitHub 頁面核對圖片、說明和現行按鈕位置，也請檢查 README 和安裝指南中重複引用的圖片。下方的重製工具只處理本庫自製的圖。
+
 ## 說明圖
 
 以下五張是 HTML 繪製的示意圖，採用 [fig.css](src/fig.css) 共用樣式。產圖使用 [render.py](src/render.py)、Chrome 和 Python 的 Pillow。Chrome 不在預設位置時，設定 `CHROME` 環境變數。
