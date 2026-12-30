@@ -21,6 +21,23 @@
 
 ## 測試
 
+### 完整設定流程與舊版相容性
+
+用 ZIP 安裝外掛不需要 Git 歷史。要跑完整的 `tests.test_setup`，請用有 Git 歷史的工作目錄。這套離線測試會從 `4e30a53` 取出 1.9.10 的核心，比對收件鎖和跨機名冊行為。GitHub 的下載 ZIP 不包含這段歷史，淺層複製也可能缺少它。
+
+已有完整儲存庫可跳過前兩行。在儲存庫根目錄執行第三行，看到 `blob` 後再執行測試。加 `-v` 可看到目前執行的案例。
+
+```powershell
+git clone https://github.com/jounjieli/ai-room.git
+Set-Location -LiteralPath .\ai-room
+git cat-file -t "4e30a53:core/ai_room.py"
+python -B -m unittest -v tests.test_setup
+```
+
+如果失敗訊息提到 `the real 1.9.10 core` 或 `older than any core with a version`，請先檢查上述 Git 物件是否可讀，回到有完整歷史的儲存庫重測。這一組使用模擬的 Discord 回應。實際喚醒請按[主頻道測試](discord.md#先測主頻道)和[討論串測試](discord.md#測試討論串)核對。
+
+### 核心與常駐小程式
+
 執行管理程式測試前，將 `core/ai_room.py` 和 `manager/ai_room_manager.py` 複製到同一個測試資料夾，並把下列範例路徑換成該資料夾。
 
 ```powershell
